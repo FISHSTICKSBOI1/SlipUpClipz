@@ -4,6 +4,7 @@ import { NavLink } from 'react-router-dom'
 import { useAppSettings } from '../context/AppSettingsContext'
 import { useLicense } from '../context/LicenseContext'
 import { QUICK_TIP_ROTATE_MS, QUICK_TIPS } from '../data/quickTips'
+import { isMicrosoftStoreApp } from '../lib/storeEdition'
 import {
   HomeIcon,
   FilmIcon,
@@ -22,17 +23,22 @@ export function Sidebar() {
   const { settings } = useAppSettings()
   const { access } = useLicense()
   const compact = settings.compactSidebar
+  const tips = isMicrosoftStoreApp()
+    ? QUICK_TIPS.map((tip) =>
+        tip.startsWith('Pro adds AI') ? 'Pro adds 50 soundboard pads and Pro Cut.' : tip,
+      )
+    : QUICK_TIPS
   const [tipIndex, setTipIndex] = useState(0)
 
   useEffect(() => {
-    if (compact || QUICK_TIPS.length <= 1) return
+    if (compact || tips.length <= 1) return
     const timer = window.setInterval(() => {
-      setTipIndex((current) => (current + 1) % QUICK_TIPS.length)
+      setTipIndex((current) => (current + 1) % tips.length)
     }, QUICK_TIP_ROTATE_MS)
     return () => window.clearInterval(timer)
-  }, [compact])
+  }, [compact, tips.length])
 
-  const tip = QUICK_TIPS[tipIndex] ?? QUICK_TIPS[0]
+  const tip = tips[tipIndex] ?? tips[0]
   const appVersion = useAppVersion()
 
   return (

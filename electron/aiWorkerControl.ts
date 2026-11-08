@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
+import { WEBSITE_AI_MISSING_MESSAGE } from '../shared/storeEdition.js'
 
 const SESSION_TEMP_WAV = /^tmp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-[0-9a-f]{32}\.wav$/i
 
@@ -423,7 +424,7 @@ export class AiWorkerController {
     if (!this.hooks.canStart()) {
       return {
         ready: false,
-        message: 'AI Voice Clip Cloning is not installed. The rest of SlipUpClipz still works. Install the voice engine from Settings on a website installation, or use the Microsoft Store package that includes it.',
+        message: WEBSITE_AI_MISSING_MESSAGE,
       }
     }
     return { ready: true }

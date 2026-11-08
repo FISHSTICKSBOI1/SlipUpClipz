@@ -13,6 +13,7 @@ import { DeleteClipDialog } from './DeleteClipDialog'
 import { HotkeyDialog } from './HotkeyDialog'
 import { RecorderPanel } from './RecorderPanel'
 import { TOUR_TARGET } from '../../lib/onboardingTour'
+import { isMicrosoftStoreApp } from '../../lib/storeEdition'
 
 export function ClipLibrary() {
   const {
@@ -35,6 +36,7 @@ export function ClipLibrary() {
 
   const navigate = useNavigate()
   const { isPro } = useLicense()
+  const storeEdition = isMicrosoftStoreApp()
   const [hotkeyTarget, setHotkeyTarget] = useState<string | null>(null)
   const [aiTarget, setAiTarget] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
@@ -187,7 +189,9 @@ export function ClipLibrary() {
                   onAssignHotkey={() => setHotkeyTarget(clip.id)}
                   onExport={() => void exportClip(clip.id)}
                   onTrim={() => void openClipEditor(clip.id)}
+                  showAiClone={!storeEdition}
                   onAIClone={() => {
+                    if (storeEdition) return
                     if (!isPro) {
                       navigate('/settings', { state: upgradeNavigationState() })
                       return
@@ -201,7 +205,7 @@ export function ClipLibrary() {
         </div>
       </section>
 
-      {aiClip && (
+      {aiClip && !storeEdition && (
         <AIVoiceDialog
           clip={aiClip}
           existingNames={clips.map((clip) => clip.name)}

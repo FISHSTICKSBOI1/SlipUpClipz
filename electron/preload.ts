@@ -4,6 +4,7 @@ import type {
   HotkeyBinding,
   LicenseSnapshot,
 } from '../shared/appTypes.js'
+import { isMicrosoftStorePackage } from '../shared/updateChannel.js'
 
 export type SettingsPatch = Partial<AppSettings>
 
@@ -56,6 +57,9 @@ type UpdateState = {
 contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
   platform: process.platform,
+  distribution: isMicrosoftStorePackage(process.windowsStore, process.execPath)
+    ? 'microsoft-store'
+    : 'website',
 
   ai: {
     health: (): Promise<{ ready: boolean; message?: string }> => ipcRenderer.invoke('ai:health'),
