@@ -61,3 +61,28 @@ test('private PostgreSQL grants require the exact approved scope before insertin
   assert.deepEqual(calls[insert].args, ['synthetic-ref', 'alice', consentId, digest, scope, writeId, new Date(at + 100)])
   assert.equal(calls.at(-1).sql, 'COMMIT')
 })
+
+test('PostgreSQL upload retry accepts only an exact ready record when finalization no longer writes', async () => {
+  const pool = new EventEmitter()
+  let lookup, allowReplay = true
+  pool.connect = async () => ({
+    async query(sql, args) {
+      if (sql.includes('finish_reference_upload')) return { rows: [{ ok: false }] }
+      if (sql.includes('JOIN cloud_ai.media_references')) {
+        lookup = { sql, args }
+        return { rows: allowReplay ? [{}] : [] }
+      }
+      return { rows: [] }
+    },
+    release() {},
+  })
+  const repo = createPostgresRepository({ config, pool, privateReferences: true })
+  const input = { owner: 'alice', referenceId: 'synthetic-ref', writeId: '58c639fd-1683-43bf-9f53-c92792950d66',
+    bytes: 48044, durationMs: 1000, at: 1_000_000 }
+  await repo.finishReference(input)
+  assert.match(lookup.sql, /u\.reference_id=\$1 AND u\.account_id=\$2 AND u\.write_id=\$3 AND u\.state='ready'/)
+  assert.match(lookup.sql, /m\.byte_length=\$4 AND m\.duration_ms=\$5 AND u\.expires_at>\$6 AND c\.status='verified' AND c\.expires_at>\$6/)
+  assert.deepEqual(lookup.args, [input.referenceId, input.owner, input.writeId, input.bytes, input.durationMs, new Date(input.at)])
+  allowReplay = false
+  await assert.rejects(repo.finishReference(input), { code: 'reference_not_available' })
+})

@@ -105,6 +105,7 @@ test('timed-out PUT cannot land after a restarted sweep confirms permanent fence
   const pending = h.service.stageReference('alice-token', grant.referenceId, h.audio)
   await started.promise
   await assert.rejects(pending, { code: 'storage_timeout' })
+  await h.service.releaseUnclaimed('alice-token', grant.referenceId)
   await h.start().sweep()
   assert.equal(h.repository.snapshot().uploads.get(grant.referenceId).state, 'deleted')
   unblock.resolve()
@@ -242,4 +243,126 @@ test('an exact retry finds a job that commits and deletes its reference after th
   resume.resolve()
   assert.equal((await retry).id, original.id)
   assert.deepEqual(h.repository.snapshot().ledger.map(e => e.kind), ['purchase', 'reserve', 'capture'])
+})
+
+test('a lost PUT response can be retried across service instances without allocating a new write', async () => {
+  const h = await harness()
+  const grant = await h.grant()
+  const put = h.storage.put
+  h.storage.put = async (...args) => {
+    await put(...args)
+    throw Error('synthetic lost storage response')
+  }
+  await assert.rejects(h.service.stageReference('alice-token', grant.referenceId, h.audio), { code: 'storage_unavailable' })
+  const [ciphertext] = h.storage.objects.values()
+  const restarted = h.start()
+  assert.deepEqual(await restarted.authorizeReference('alice-token', h.proof), grant)
+  h.storage.put = put
+  await Promise.all([
+    restarted.stageReference('alice-token', grant.referenceId, h.audio),
+    h.start().stageReference('alice-token', grant.referenceId, h.audio),
+  ])
+  assert.equal(h.storage.objects.size, 1)
+  assert.equal([...h.storage.objects.values()][0], ciphertext)
+  const job = await h.submit(grant)
+  await restarted.runJob(job.id)
+  assert.deepEqual(h.repository.snapshot().ledger.map(e => e.kind), ['purchase', 'reserve', 'capture'])
+})
+
+test('delete success without verified erasure leaves a tombstone and preserves unrelated audio', async () => {
+  const h = await harness()
+  const grant = await h.grant()
+  await h.service.stageReference('alice-token', grant.referenceId, h.audio)
+  const saved = { owner: 'bob', referenceId: 'saved', writeId: 'ed240e6b-063b-4416-8c4e-94a9fb186f52',
+    objectKey: 'tmp/references/saved' }
+  await h.storage.put(saved, h.audio)
+  const remove = h.storage.delete
+  h.storage.delete = async () => ({ absent: true })
+  await h.service.releaseUnclaimed('alice-token', grant.referenceId)
+  await h.start().sweep()
+  assert.equal(h.repository.snapshot().uploads.get(grant.referenceId).state, 'retired')
+  assert.equal(h.storage.objects.size, 2)
+  h.storage.delete = remove
+  h.advance(60_000)
+  await h.start().sweep()
+  assert.equal(h.repository.snapshot().uploads.get(grant.referenceId).state, 'deleted')
+  assert.deepEqual(await h.storage.read(saved), h.audio)
+})
+
+test('unverified erasure after deletion retries the same fence on restart', async () => {
+  const h = await harness()
+  const grant = await h.grant()
+  await h.service.stageReference('alice-token', grant.referenceId, h.audio)
+  const verify = h.storage.verifyErasure
+  const fences = []
+  const fence = h.storage.fence
+  h.storage.fence = async (...args) => {
+    const receipt = await fence(...args)
+    fences.push(receipt.fenceId)
+    return receipt
+  }
+  h.storage.verifyErasure = async (...args) => ({ ...await verify(...args), pendingUploads: 1 })
+  await h.service.releaseUnclaimed('alice-token', grant.referenceId)
+  await h.start().sweep()
+  assert.equal(h.storage.objects.size, 0)
+  assert.equal(h.repository.snapshot().uploads.get(grant.referenceId).state, 'retired')
+  h.advance(60_000)
+  h.storage.verifyErasure = async (...args) => ({ ...await verify(...args), owner: 'bob' })
+  await h.start().sweep()
+  assert.equal(h.repository.snapshot().uploads.get(grant.referenceId).state, 'retired')
+  h.advance(60_000)
+  h.storage.verifyErasure = verify
+  await h.start().sweep()
+  assert.equal(h.repository.snapshot().uploads.get(grant.referenceId).state, 'deleted')
+  assert.equal(fences.length, 3)
+  assert.equal(new Set(fences).size, 1)
+})
+
+test('deletion acknowledgement lost after erasure is retried without changing a completed charge', async () => {
+  const h = await harness()
+  const grant = await h.grant()
+  await h.service.stageReference('alice-token', grant.referenceId, h.audio)
+  const job = await h.submit(grant)
+  const tx = h.repository.transaction
+  const verify = h.storage.verifyErasure
+  h.storage.verifyErasure = async (...args) => {
+    const result = await verify(...args)
+    h.repository.transaction = () => Promise.reject(Error('synthetic database outage'))
+    return result
+  }
+  await h.service.runJob(job.id)
+  assert.equal(h.storage.objects.size, 0)
+  assert.equal(h.repository.snapshot().jobs.get(job.id).cleanup.referencePending, true)
+  h.repository.transaction = tx
+  h.storage.verifyErasure = verify
+  await h.start().sweep()
+  assert.equal(h.repository.snapshot().jobs.get(job.id).cleanup.referencePending, false)
+  assert.deepEqual(h.repository.snapshot().ledger.map(e => e.kind), ['purchase', 'reserve', 'capture'])
+})
+
+test('late erasure evidence after a timeout cannot acknowledge cleanup', async () => {
+  const h = await harness({ policy: { storageTimeoutMs: 30 } })
+  const grant = await h.grant()
+  await h.service.stageReference('alice-token', grant.referenceId, h.audio)
+  await h.service.releaseUnclaimed('alice-token', grant.referenceId)
+  const verify = h.storage.verifyErasure
+  const entered = deferred(), resume = deferred(), finished = deferred()
+  h.storage.verifyErasure = async (...args) => {
+    entered.resolve()
+    await resume.promise
+    const proof = await verify(...args)
+    finished.resolve()
+    return proof
+  }
+  const interrupted = h.start().sweep()
+  await entered.promise
+  await interrupted
+  assert.equal(h.repository.snapshot().uploads.get(grant.referenceId).state, 'retired')
+  resume.resolve()
+  await finished.promise
+  assert.equal(h.repository.snapshot().uploads.get(grant.referenceId).state, 'retired')
+  h.storage.verifyErasure = verify
+  h.advance(60_000)
+  await h.start().sweep()
+  assert.equal(h.repository.snapshot().uploads.get(grant.referenceId).state, 'deleted')
 })

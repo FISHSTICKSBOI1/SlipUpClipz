@@ -15,7 +15,7 @@ function referenceMemory(tx) {
       s.uploads ??= new Map()
       const prior = [...s.uploads.values()].find(upload => upload.consentId === r.consentId)
       if (prior) {
-        if (!['issued', 'ready'].includes(prior.state) || prior.expiresAt <= at) fail('reference_not_available', 409)
+        if (!['issued', 'writing', 'ready'].includes(prior.state) || prior.expiresAt <= at) fail('reference_not_available', 409)
         return prior
       }
       r.expiresAt = Math.min(r.expiresAt, s.consents.get(r.consentId).expiresAt)
@@ -27,20 +27,22 @@ function referenceMemory(tx) {
       const r = get(s, referenceId)
       if (!r || r.owner !== owner || r.sha256 !== sha256 || r.expiresAt <= at) fail('invalid_reference')
       if (!consent(s, r, at)) fail('verified_permission_required', 403)
-      if (!['issued', 'ready'].includes(r.state)) fail('reference_not_available', 409)
+      if (!['issued', 'writing', 'ready'].includes(r.state)) fail('reference_not_available', 409)
       if (r.state === 'issued') r.state = 'writing'
       return r
     }),
-    finishReference: ({ referenceId, writeId, bytes, durationMs, at }) => tx(s => {
+    finishReference: ({ owner, referenceId, writeId, bytes, durationMs, at }) => tx(s => {
       const r = get(s, referenceId)
-      if (r?.writeId !== writeId || r.state !== 'writing' || r.expiresAt <= at ||
+      if (r?.writeId !== writeId || r.owner !== owner || !['writing', 'ready'].includes(r.state) || r.expiresAt <= at ||
         !consent(s, r, at)) fail('reference_not_available', 409)
+      if (r.state === 'ready' && (r.bytes !== bytes || r.durationMs !== durationMs)) fail('reference_not_available', 409)
       Object.assign(r, { state: 'ready', bytes, durationMs, immutable: true, version: writeId })
     }),
-    retireReference: ({ owner, referenceId, writingOnly, at }) => tx(s => {
+    retireReference: ({ owner, referenceId, at }) => tx(s => {
       const r = get(s, referenceId)
-      if (r?.owner === owner && ['issued', 'writing', 'ready'].includes(r.state) &&
-        (!writingOnly || r.state === 'writing')) Object.assign(r, { state: 'retired', cleanupAt: at })
+      if (r?.owner === owner && ['issued', 'writing', 'ready'].includes(r.state)) {
+        Object.assign(r, { state: 'retired', cleanupAt: at })
+      }
     }),
     dueReferences: ({ at }) => tx(s => {
       const due = [...(s.uploads?.values() ?? [])].filter(r => r.state === 'retired'

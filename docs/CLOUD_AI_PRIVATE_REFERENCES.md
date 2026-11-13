@@ -24,13 +24,23 @@ test double.
    returning audio to the simulated provider.
 3. Unclaimed releases, expired grants, revoked consent and uncertain PUTs
    are reconciled by `sweep()`. Claimed references use existing job cleanup
-   and stay in storage while provider occupancy is uncertain. Reference
-   cleanup fences the exact write ID before confirming absence. The repository
-   retains a tombstone and retries if either acknowledgement is missing.
+   and stay in storage while provider occupancy is uncertain. Cleanup obtains
+   a durable fence for the exact object and write ID, then deletes and performs
+   a separate authoritative erasure check with that fence. The repository
+   retains cleanup intent until the check confirms zero payload versions and
+   zero outstanding uploads. A retry reuses the same fence.
    Saved clips and generated outputs use different paths.
 
+Before expiry or explicit release, an exact upload retry can recover a lost
+write response using the same ID and digest. The storage adapter must return the
+original immutable write receipt for identical bytes and reject any replacement.
+The adapter's fence and erasure proof refer to its authoritative storage
+namespace. Backups, replicas, worker caches and physical-media retention need
+separate policies and verification.
+
 Migration `003_private_references.sql` is prepared separately from the applied
-migration chain. It needs review and a separately authorized PostgreSQL test.
+migration chain. See [the migration review and test plan](CLOUD_AI_MIGRATION_003_REVIEW.md)
+for blockers and the separately authorized PostgreSQL test.
 It leaves existing migration checksums and data alone. The private PostgreSQL
 adapter is opt-in and requires 003; the existing adapter defaults are preserved.
 The runtime role cannot write the verified consent or its request scope.

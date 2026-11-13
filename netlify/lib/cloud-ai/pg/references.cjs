@@ -25,7 +25,7 @@ function postgresReferences(tx, one, date) {
         VALUES($1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT (consent_id) DO NOTHING`,
       [referenceId, owner, consentId, sha256, requestDigest, writeId, deadline])
       const r = upload(await one(c, 'SELECT * FROM cloud_ai.reference_uploads WHERE consent_id=$1', [consentId]))
-      if (!r || !['issued', 'ready'].includes(r.state) || r.expiresAt <= at) fail('reference_not_available', 409)
+      if (!r || !['issued', 'writing', 'ready'].includes(r.state) || r.expiresAt <= at) fail('reference_not_available', 409)
       return r
     }),
     startReference: ({ owner, referenceId, sha256, at }) => tx(async c => {
@@ -36,7 +36,7 @@ function postgresReferences(tx, one, date) {
       const consent = await one(c, "SELECT 1 FROM cloud_ai.consents WHERE consent_id=$1 AND status='verified' AND expires_at>$2",
         [r.consentId, date(at)])
       if (!consent) fail('verified_permission_required', 403)
-      if (!['issued', 'ready'].includes(r.state)) fail('reference_not_available', 409)
+      if (!['issued', 'writing', 'ready'].includes(r.state)) fail('reference_not_available', 409)
       if (r.state === 'issued') {
         await c.query("UPDATE cloud_ai.reference_uploads SET state='writing' WHERE reference_id=$1", [referenceId])
         r.state = 'writing'
@@ -46,12 +46,18 @@ function postgresReferences(tx, one, date) {
     finishReference: ({ owner, referenceId, writeId, bytes, durationMs, at }) => tx(async c => {
       const r = await one(c, 'SELECT cloud_ai.finish_reference_upload($1,$2,$3,$4,$5,$6) AS ok',
         [referenceId, owner, writeId, bytes, durationMs, date(at)])
-      if (r?.ok !== true) fail('reference_not_available', 409)
+      if (r?.ok === true) return
+      const ready = await one(c, `SELECT 1 FROM cloud_ai.reference_uploads u
+        JOIN cloud_ai.media_references m USING(reference_id) JOIN cloud_ai.consents c USING(consent_id)
+        WHERE u.reference_id=$1 AND u.account_id=$2 AND u.write_id=$3 AND u.state='ready'
+        AND m.account_id=u.account_id AND m.sha256=u.sha256 AND m.immutable_version='private:'||u.write_id::text
+        AND m.byte_length=$4 AND m.duration_ms=$5 AND u.expires_at>$6 AND c.status='verified' AND c.expires_at>$6`,
+      [referenceId, owner, writeId, bytes, durationMs, date(at)])
+      if (!ready) fail('reference_not_available', 409)
     }),
-    retireReference: ({ owner, referenceId, writingOnly = false, at }) => tx(c => c.query(`UPDATE cloud_ai.reference_uploads
+    retireReference: ({ owner, referenceId, at }) => tx(c => c.query(`UPDATE cloud_ai.reference_uploads
       SET state='retired',cleanup_at=$3 WHERE reference_id=$1 AND account_id=$2
-      AND (state='writing' OR (NOT $4::boolean AND state IN ('issued','ready')))`,
-    [referenceId, owner, date(at), writingOnly])),
+      AND state IN ('issued','writing','ready')`, [referenceId, owner, date(at)])),
     dueReferences: ({ at }) => tx(async c => (await c.query(`WITH due AS (
         SELECT u.reference_id FROM cloud_ai.reference_uploads u JOIN cloud_ai.consents c USING(consent_id)
         WHERE (u.state='retired' AND u.cleanup_at<=$1) OR
