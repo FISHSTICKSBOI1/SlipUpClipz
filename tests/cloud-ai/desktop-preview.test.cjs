@@ -11,7 +11,8 @@ test('desktop preview uses the existing job and credit contract with a fixed WAV
   let execute
   const dispatch = await createDesktopPreview(sample, run => { execute = run })
   assert.deepEqual(body(await dispatch('GET', '/cloud-ai/balance')), { available: 10, reserved: 0 })
-  const { id } = body(await dispatch('POST', '/cloud-ai/jobs'))
+  assert.equal((await dispatch('POST', '/cloud-ai/jobs')).statusCode, 403)
+  const { id } = body(await dispatch('POST', '/cloud-ai/jobs', true))
   assert.equal(body(await dispatch('GET', `/cloud-ai/jobs/${id}`)).status, 'queued')
   assert.deepEqual(body(await dispatch('GET', '/cloud-ai/balance')), { available: 9, reserved: 1 })
   await execute()
@@ -25,7 +26,7 @@ test('desktop preview uses the existing job and credit contract with a fixed WAV
 test('cancelling a queued preview releases the simulated hold and suppresses late work', async () => {
   let execute
   const dispatch = await createDesktopPreview(sample, run => { execute = run })
-  const { id } = body(await dispatch('POST', '/cloud-ai/jobs'))
+  const { id } = body(await dispatch('POST', '/cloud-ai/jobs', true))
   assert.equal(body(await dispatch('DELETE', `/cloud-ai/jobs/${id}`)).status, 'cancelled')
   await execute()
   assert.notEqual((await dispatch('GET', `/cloud-ai/jobs/${id}/audio`)).statusCode, 200)

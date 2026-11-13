@@ -55,7 +55,8 @@ export default defineConfig(({ command }) => {
               return res.end()
             }
             try {
-              const reply = await dispatch(req.method, req.url.slice(prefix.length))
+              const reply = await dispatch(req.method, req.url.slice(prefix.length),
+                req.headers['x-slipupclipz-preview-consent'] === 'synthetic-reference')
               res.writeHead(reply.statusCode, { ...reply.headers, 'Cache-Control': 'no-store' })
               res.end(reply.isBase64Encoded ? Buffer.from(reply.body, 'base64') : reply.body)
             } catch {

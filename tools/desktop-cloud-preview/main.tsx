@@ -26,17 +26,30 @@ Object.defineProperty(window, 'electronAPI', {
 async function request(path: string, method = 'GET') {
   const response = await fetch(`/__desktop-cloud-preview/cloud-ai${path}`, {
     method, credentials: 'omit', signal: AbortSignal.timeout(3000),
+    ...(method === 'POST' && { headers: { 'X-SlipUpClipz-Preview-Consent': 'synthetic-reference' } }),
+  }).catch(() => {
+    throw new Error(method === 'POST' ? 'submission_unconfirmed' : 'Simulation request failed')
   })
-  if (!response.ok) throw new Error('Simulation request failed')
+  if (!response.ok) {
+    const error = await response.json().catch(() => null)
+    throw new Error(error?.error === 'submission_unconfirmed' ? error.error : 'Simulation request failed')
+  }
   return response
 }
 
 const client: CloudAiPreview = {
   balance: async () => (await (await request('/balance')).json()).available,
-  submit: async () => (await (await request('/jobs', 'POST')).json()).id,
+  submit: async () => {
+    const response = await request('/jobs', 'POST')
+    const job = await response.json().catch(() => null)
+    if (typeof job?.id !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/.test(job.id)) {
+      throw new Error('submission_unconfirmed')
+    }
+    return job.id
+  },
   status: async jobId => (await (await request(`/jobs/${jobId}`)).json()).status,
   audio: async jobId => (await request(`/jobs/${jobId}/audio`)).blob(),
-  cancel: async jobId => { await request(`/jobs/${jobId}`, 'DELETE') },
+  cancel: async jobId => (await (await request(`/jobs/${jobId}`, 'DELETE')).json()).status,
 }
 
 function Preview() {

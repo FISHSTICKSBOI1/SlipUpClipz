@@ -8,10 +8,13 @@ const origin = 'http://127.0.0.1:5178'
 const browserOrigin = 'https://desktop-preview.invalid'
 const url = `${browserOrigin}/tools/desktop-cloud-preview/`
 
-function localRequest(path, method = 'GET') {
+function localRequest(path, method = 'GET', consent = false) {
   return new Promise((resolve, reject) => {
     const req = http.request(origin + path, {
-      method, agent: false, headers: { 'Sec-Fetch-Site': 'same-origin' },
+      method, agent: false, headers: {
+        'Sec-Fetch-Site': 'same-origin',
+        ...(consent && { 'X-SlipUpClipz-Preview-Consent': 'synthetic-reference' }),
+      },
     }, response => {
       const chunks = []
       response.on('data', chunk => chunks.push(chunk))
@@ -57,6 +60,9 @@ async function test() {
           if (typeof input !== 'string' || !input.startsWith('/__desktop-cloud-preview/')) return original(input, options)
           if (input.endsWith('/balance')) return Response.json({ available: balance })
           if (options?.method === 'POST') {
+            if (options.headers?.['X-SlipUpClipz-Preview-Consent'] !== 'synthetic-reference') {
+              return Response.json({ error: 'cloud_consent_required' }, { status: 403 })
+            }
             balance -= 1
             state = 'queued'
             submitted += 1
@@ -72,10 +78,15 @@ async function test() {
           return Response.json({ status: state })
         }
       }, sample)
+      const ready = await localRequest(new URL(url).pathname)
+      assert.equal(ready.status, 200)
       await page.route('**/*', async route => {
         const request = route.request()
         const address = new URL(request.url())
         if (address.origin !== browserOrigin) return route.abort()
+        if (request.resourceType() === 'document' && address.pathname === new URL(url).pathname) {
+          return route.fulfill(ready)
+        }
         // Send only localhost requests through the test process. This also works
         // when the browser process cannot reach the development server directly.
         try {
@@ -86,17 +97,16 @@ async function test() {
           await route.abort()
         }
       })
-      const ready = await localRequest(new URL(url).pathname)
-      assert.equal(ready.status, 200)
       const balance = await localRequest('/__desktop-cloud-preview/cloud-ai/balance')
       assert.equal(balance.status, 200)
       assert.equal(JSON.parse(balance.body).available, 10)
-      const created = await localRequest('/__desktop-cloud-preview/cloud-ai/jobs', 'POST')
+      assert.equal((await localRequest('/__desktop-cloud-preview/cloud-ai/jobs', 'POST')).status, 403)
+      const created = await localRequest('/__desktop-cloud-preview/cloud-ai/jobs', 'POST', true)
       assert.equal(created.status, 200)
       const jobPath = '/__desktop-cloud-preview/cloud-ai/jobs/' + JSON.parse(created.body).id
       const cancelled = await localRequest(jobPath, 'DELETE')
       assert.equal(JSON.parse(cancelled.body).status, 'cancelled')
-      const other = await localRequest('/__desktop-cloud-preview/cloud-ai/jobs', 'POST')
+      const other = await localRequest('/__desktop-cloud-preview/cloud-ai/jobs', 'POST', true)
       const otherJob = '/__desktop-cloud-preview/cloud-ai/jobs/' + JSON.parse(other.body).id
       let state
       for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -122,6 +132,8 @@ async function test() {
       await page.getByRole('button', { name: 'Save AI clip to library' }).waitFor()
       await cloud.check()
       assert.equal(await target.isVisible(), false)
+      assert.equal(await page.getByRole('button', { name: 'Simulate generation', exact: true }).isDisabled(), true)
+      await page.getByRole('checkbox', { name: /process the synthetic reference/ }).check()
       await page.getByRole('button', { name: 'Simulate generation', exact: true }).click()
       await page.getByRole('button', { name: 'Stop preview' }).click()
       await page.getByText('Preview stopped', { exact: true }).first().waitFor()

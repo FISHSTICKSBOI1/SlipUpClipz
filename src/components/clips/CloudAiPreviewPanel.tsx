@@ -5,7 +5,7 @@ export type CloudAiPreview = {
   submit: () => Promise<string>
   status: (id: string) => Promise<'queued' | 'running' | 'succeeded' | 'cancelled' | 'failed'>
   audio: (id: string) => Promise<Blob>
-  cancel: (id: string) => Promise<void>
+  cancel: (id: string) => Promise<'queued' | 'running' | 'succeeded' | 'cancelled' | 'failed'>
 }
 
 type PreviewTake = { id: string; url: string }
@@ -21,6 +21,8 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [canCancel, setCanCancel] = useState(false)
+  const [consent, setConsent] = useState(false)
+  const [submissionUnconfirmed, setSubmissionUnconfirmed] = useState(false)
   const [takes, setTakes] = useState<PreviewTake[]>([])
   const pending = useRef<PreviewAttempt | null>(null)
   const urls = useRef<string[]>([])
@@ -58,7 +60,7 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
   }, [active, client])
 
   async function generate() {
-    if (pending.current || balance === null || balance < 1) return
+    if (!consent || submissionUnconfirmed || pending.current || balance === null || balance < 1) return
     const attempt: PreviewAttempt = { cancelled: false }
     pending.current = attempt
     setBusy(true)
@@ -88,16 +90,26 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
         await new Promise(resolve => setTimeout(resolve, 250))
       }
       if (attempt.cancelled) {
-        await client.cancel(id)
-        if (alive.current) setStatus('Preview stopped')
+        const result = await client.cancel(id)
+        if (result === 'queued' || result === 'running') throw new Error('Cancellation unconfirmed')
+        if (alive.current) {
+          setStatus(result === 'succeeded' ? 'The preview completed before it could be stopped.' : 'Preview stopped')
+        }
       } else {
         throw new Error('The simulated job timed out.')
       }
-    } catch {
-      if (attempt.id) await client.cancel(attempt.id).catch(() => {})
+    } catch (caught) {
+      let unconfirmed = caught instanceof Error && caught.message === 'submission_unconfirmed'
+      if (attempt.id) {
+        const state = await client.cancel(attempt.id).catch(() => null)
+        unconfirmed ||= !state || state === 'queued' || state === 'running'
+      }
       if (alive.current) {
         setStatus('')
-        setError('The preview could not finish. Earlier samples are still available.')
+        if (unconfirmed) setSubmissionUnconfirmed(true)
+        setError(unconfirmed
+          ? 'The job outcome could not be confirmed. Restart the offline preview server to reset the simulation.'
+          : 'The preview could not finish. Earlier samples are still available.')
       }
     } finally {
       const value = await client.balance().catch(() => null)
@@ -121,11 +133,16 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
           <div><dt className="text-xs text-ink-muted">Simulated cost</dt><dd>1 test credit</dd></div>
         </dl>
       </div>
+      <label className="flex items-start gap-2 text-sm text-ink-soft">
+        <input type="checkbox" className="mt-1 accent-accent" checked={consent} disabled={busy}
+          onChange={event => setConsent(event.target.checked)} />
+        <span>I agree to process the synthetic reference in this Cloud AI simulation.</span>
+      </label>
       <p className="sr-only" role="status">{status}</p>
       {status && <p className="helper-text" aria-hidden="true">{status}</p>}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn-primary" disabled={busy || balance === null || balance < 1}
+        <button type="button" className="btn-primary" disabled={!consent || submissionUnconfirmed || busy || balance === null || balance < 1}
           onClick={() => void generate()}>
           {takes.length ? 'Simulate another generation' : 'Simulate generation'}
         </button>
