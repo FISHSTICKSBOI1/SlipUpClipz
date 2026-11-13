@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { MAX_REFERENCE_TEXT_CHARS, MAX_WAV_BYTES, referenceDurationMsAllowed } from '../shared/aiReference.ts'
+import type { CloudRecovery, RecoveryEntry } from './cloudAiRecovery.ts'
 
 export type CloudJobStatus = 'queued' | 'running' | 'succeeded' | 'cancelled' | 'failed'
 type CloudJob = { id: string; status: CloudJobStatus; reservedCredits: number; chargedCredits: number }
-type CloudSession = { token: string; expiresAt: number }
+// The account is an immutable subject from the trusted session issuer.
+type CloudSession = { token: string; expiresAt: number; account?: string }
 type ReferenceGrant = { referenceId: string; consentId: string; sha256: string; expiresAt: number }
-type Request = {
+export type CloudRequest = {
   path: string
   method: 'GET' | 'POST' | 'DELETE'
   headers: { authorization: string; 'Content-Type'?: string }
@@ -15,7 +17,8 @@ type Request = {
 type Options = {
   enabled?: boolean
   session: () => CloudSession | null
-  request: (request: Request) => Promise<Response>
+  request: (request: CloudRequest) => Promise<Response>
+  recovery?: CloudRecovery
   // These are trusted, authenticated ports. No upload or consent route exists yet.
   authorizeReference: (session: CloudSession, digest: string, signal: AbortSignal) => Promise<ReferenceGrant>
   stageReference: (session: CloudSession, grant: ReferenceGrant, audio: Uint8Array, signal: AbortSignal) => Promise<void>
@@ -146,10 +149,16 @@ export function createCloudAiClient(options: Options) {
     requireValue(session && typeof session.token === 'string'
       && /^[\x21-\x7e]{1,4096}$/.test(session.token) && Number.isFinite(session.expiresAt)
       && session.expiresAt > Date.now(), 'unauthenticated')
+    if (options.recovery) identifier(session.account)
     return { ...session }
   }
 
-  async function send(session: CloudSession, method: Request['method'], path: string, body?: string, audio = false) {
+  function stillAuthorized(session: CloudSession) {
+    const current = currentSession()
+    requireValue(current.token === session.token && current.account === session.account, 'unauthenticated')
+  }
+
+  async function send(session: CloudSession, method: CloudRequest['method'], path: string, body?: string, audio = false) {
     return bounded(async signal => {
       const response = await options.request({
         path, method, body, signal,
@@ -170,76 +179,166 @@ export function createCloudAiClient(options: Options) {
   }
 
   const jobPath = (id: string) => `/cloud-ai/jobs/${identifier(id)}`
+  const terminal = (job: CloudJob) => !['queued', 'running'].includes(job.status)
+
+  async function journal<T>(operation: (store: CloudRecovery) => Promise<T>) {
+    requireValue(options.recovery, 'recovery_unavailable')
+    try {
+      return await operation(options.recovery)
+    } catch {
+      throw new CloudDesktopError('recovery_unavailable')
+    }
+  }
+
+  async function recordJob(session: CloudSession, entry: RecoveryEntry, job: CloudJob) {
+    if (terminal(job) && job.status !== 'succeeded') {
+      await journal(store => store.clear(session.account!))
+    } else if (entry.jobId !== job.id || (entry.cancelPending && terminal(job))) {
+      await journal(store => store.write(session.account!, { body: entry.body, jobId: job.id,
+        ...(!terminal(job) && entry.cancelPending && { cancelPending: true }) }))
+    }
+    return job
+  }
+
+  // Serialize submit/recovery/cancellation and journal updates in the main process.
+  async function exclusive<T>(operation: () => Promise<T>) {
+    requireValue(!submitting, 'submission_in_progress')
+    submitting = true
+    try { return await operation() } finally { submitting = false }
+  }
 
   return {
     async balance() {
-      const payload = await send(currentSession(), 'GET', '/cloud-ai/balance') as { available?: unknown; reserved?: unknown }
+      const session = currentSession()
+      const payload = await send(session, 'GET', '/cloud-ai/balance') as { available?: unknown; reserved?: unknown }
+      stillAuthorized(session)
       return { available: creditCount(payload?.available), reserved: creditCount(payload?.reserved) }
     },
     async submit(input: { consent: boolean; audioWav: Uint8Array; text: string; refText: string }) {
       const session = currentSession()
       requireValue(input?.consent === true, 'cloud_consent_required')
-      requireValue(!submissionUnconfirmed, 'submission_unconfirmed')
-      requireValue(!submitting, 'submission_in_progress')
       const audio = wavBytes(input.audioWav, true)
       const target = text(input.text, 500)
       const transcript = text(input.refText, MAX_REFERENCE_TEXT_CHARS)
       const digest = createHash('sha256').update(audio).digest('hex')
-      submitting = true
-      let grant: ReferenceGrant | undefined
-      let admissionAttempted = false
-      const stillAuthorized = () => requireValue(currentSession().token === session.token, 'unauthenticated')
-      try {
-        grant = await bounded(signal => options.authorizeReference(session, digest, signal))
-        const approved = grant
-        requireValue(approved?.sha256 === digest && Number.isFinite(approved.expiresAt)
-          && approved.expiresAt > Date.now(), 'verified_permission_required')
-        identifier(approved.referenceId)
-        identifier(approved.consentId)
-        const body = JSON.stringify({
-          idempotencyKey: randomUUID(), referenceId: approved.referenceId, consentId: approved.consentId,
-          text: target, refText: transcript,
-        })
-        requireValue(Buffer.byteLength(body) <= 4096, 'invalid_request')
-        stillAuthorized()
-        requireValue(approved.expiresAt > Date.now(), 'verified_permission_required')
-        await bounded(signal => options.stageReference(session, approved, audio, signal))
-        stillAuthorized()
-        requireValue(approved.expiresAt > Date.now(), 'verified_permission_required')
-        admissionAttempted = true
+      return exclusive(async () => {
+        requireValue(!submissionUnconfirmed, 'submission_unconfirmed')
+        if (options.recovery) {
+          requireValue(!await journal(store => store.read(session.account!)), 'cloud_recovery_required')
+        }
+        let grant: ReferenceGrant | undefined
+        let admissionAttempted = false
         try {
-          return jobView(await send(session, 'POST', '/cloud-ai/jobs', body))
-        } catch (error) {
-          if (error instanceof CloudDesktopError && error.status && error.status >= 400 && error.status < 500) {
-            // The backend rejected admission. Release only if the reference is still unclaimed.
-            admissionAttempted = false
-            throw error
+          stillAuthorized(session)
+          grant = await bounded(signal => options.authorizeReference(session, digest, signal))
+          const approved = grant
+          requireValue(approved?.sha256 === digest && Number.isFinite(approved.expiresAt)
+            && approved.expiresAt > Date.now(), 'verified_permission_required')
+          identifier(approved.referenceId)
+          identifier(approved.consentId)
+          const body = JSON.stringify({
+            idempotencyKey: randomUUID(), referenceId: approved.referenceId, consentId: approved.consentId,
+            text: target, refText: transcript,
+          })
+          requireValue(Buffer.byteLength(body) <= 4096, 'invalid_request')
+          stillAuthorized(session)
+          requireValue(approved.expiresAt > Date.now(), 'verified_permission_required')
+          await bounded(signal => options.stageReference(session, approved, audio, signal))
+          stillAuthorized(session)
+          requireValue(approved.expiresAt > Date.now(), 'verified_permission_required')
+          const entry = { body }
+          if (options.recovery) {
+            await journal(store => store.write(session.account!, entry))
           }
+          admissionAttempted = true
+          let job: CloudJob
           try {
-            stillAuthorized()
-            return jobView(await send(session, 'POST', '/cloud-ai/jobs', body))
-          } catch {
-            // A request may have committed. Never delete its reference or invent a fresh key.
-            submissionUnconfirmed = true
-            throw new CloudDesktopError('submission_unconfirmed')
+            stillAuthorized(session)
+            job = jobView(await send(session, 'POST', '/cloud-ai/jobs', body))
+          } catch (error) {
+          if (error instanceof CloudDesktopError && error.status && error.status >= 400
+            && error.status < 500 && error.status !== 408) {
+              // The backend rejected admission. Release only if the reference is still unclaimed.
+              if (options.recovery) await journal(store => store.clear(session.account!))
+              admissionAttempted = false
+              throw error
+            }
+            try {
+              stillAuthorized(session)
+              job = jobView(await send(session, 'POST', '/cloud-ai/jobs', body))
+            } catch {
+              // A request may have committed. Never delete its reference or invent a fresh key.
+              if (!options.recovery) submissionUnconfirmed = true
+              throw new CloudDesktopError('submission_unconfirmed')
+            }
+          }
+          if (options.recovery) await recordJob(session, entry, job)
+          stillAuthorized(session)
+          return job
+        } finally {
+          if (grant && !admissionAttempted) {
+            const unused = grant
+            await bounded(signal => options.releaseUnclaimed(session, unused, signal)).catch(() => {})
           }
         }
-      } finally {
-        if (grant && !admissionAttempted) {
-          const unused = grant
-          await bounded(signal => options.releaseUnclaimed(session, unused, signal)).catch(() => {})
-        }
-        submitting = false
-      }
+      })
+    },
+    async recover(retryUncertain = false) {
+      const session = currentSession()
+      return exclusive(async () => {
+        const entry = await journal(store => store.read(session.account!))
+        stillAuthorized(session)
+        if (!entry) return { state: 'none' as const }
+        if (!entry.jobId && !retryUncertain) return { state: 'submission_unconfirmed' as const }
+        if (entry.jobId && retryUncertain) throw new CloudDesktopError('invalid_request')
+        const job = entry.jobId
+          ? jobView(await send(session, entry.cancelPending ? 'DELETE' : 'GET', jobPath(entry.jobId)), entry.jobId)
+          : jobView(await send(session, 'POST', '/cloud-ai/jobs', entry.body))
+        await recordJob(session, entry, job)
+        stillAuthorized(session)
+        return { state: 'job' as const, job }
+      })
     },
     async status(id: string) {
-      return jobView(await send(currentSession(), 'GET', jobPath(id)), id)
+      const session = currentSession()
+      const job = jobView(await send(session, 'GET', jobPath(id)), id)
+      stillAuthorized(session)
+      return job
     },
     async cancel(id: string) {
-      return jobView(await send(currentSession(), 'DELETE', jobPath(id)), id)
+      const session = currentSession()
+      const path = jobPath(id)
+      return exclusive(async () => {
+        const entry = options.recovery ? await journal(store => store.read(session.account!)) : null
+        if (options.recovery) {
+          requireValue(entry?.jobId === id, 'cloud_recovery_required')
+          await journal(store => store.write(session.account!, { ...entry, cancelPending: true }))
+        }
+        stillAuthorized(session)
+        const job = jobView(await send(session, 'DELETE', path), id)
+        if (entry) await recordJob(session, { ...entry, cancelPending: true }, job)
+        stillAuthorized(session)
+        return job
+      })
     },
     async audio(id: string) {
-      return send(currentSession(), 'GET', jobPath(id) + '/audio', undefined, true) as Promise<Uint8Array>
+      const session = currentSession()
+      const bytes = await send(session, 'GET', jobPath(id) + '/audio', undefined, true) as Uint8Array
+      stillAuthorized(session)
+      return bytes
+    },
+    async forgetCompleted(id: string) {
+      const session = currentSession()
+      const path = jobPath(id)
+      return exclusive(async () => {
+        const entry = await journal(store => store.read(session.account!))
+        requireValue(entry?.jobId === id, 'cloud_recovery_required')
+        stillAuthorized(session)
+        const job = jobView(await send(session, 'GET', path), id)
+        requireValue(terminal(job), 'cloud_job_active')
+        stillAuthorized(session)
+        await journal(store => store.clear(session.account!))
+      })
     },
   }
 }
