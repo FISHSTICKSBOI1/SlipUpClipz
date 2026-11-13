@@ -1,0 +1,148 @@
+import { useEffect, useRef, useState } from 'react'
+
+export type CloudAiPreview = {
+  balance: () => Promise<number>
+  submit: () => Promise<string>
+  status: (id: string) => Promise<'queued' | 'running' | 'succeeded' | 'cancelled' | 'failed'>
+  audio: (id: string) => Promise<Blob>
+  cancel: (id: string) => Promise<void>
+}
+
+type PreviewTake = { id: string; url: string }
+type PreviewAttempt = { id?: string; cancelled: boolean }
+
+export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
+  client: CloudAiPreview
+  active: boolean
+  onBusyChange: (busy: boolean) => void
+}) {
+  const [balance, setBalance] = useState<number | null>(null)
+  const [status, setStatus] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [canCancel, setCanCancel] = useState(false)
+  const [takes, setTakes] = useState<PreviewTake[]>([])
+  const pending = useRef<PreviewAttempt | null>(null)
+  const urls = useRef<string[]>([])
+  const alive = useRef(true)
+  const mountedClient = useRef(client)
+  const panel = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    alive.current = true
+    const ownedUrls = urls.current
+    return () => {
+      alive.current = false
+      const attempt = pending.current
+      if (attempt) {
+        attempt.cancelled = true
+        if (attempt.id) void mountedClient.current.cancel(attempt.id).catch(() => {})
+      }
+      for (const url of ownedUrls) URL.revokeObjectURL(url)
+      ownedUrls.length = 0
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!active) {
+      panel.current?.querySelectorAll('audio').forEach(player => player.pause())
+      return
+    }
+    let current = true
+    void client.balance().then(value => {
+      if (current) setBalance(value)
+    }).catch(() => {
+      if (current) setError('Could not load the simulated balance.')
+    })
+    return () => { current = false }
+  }, [active, client])
+
+  async function generate() {
+    if (pending.current || balance === null || balance < 1) return
+    const attempt: PreviewAttempt = { cancelled: false }
+    pending.current = attempt
+    setBusy(true)
+    onBusyChange(true)
+    setCanCancel(true)
+    setError('')
+    setStatus('Submitting preview…')
+    try {
+      const id = await client.submit()
+      attempt.id = id
+      for (let poll = 0; poll < 40 && !attempt.cancelled; poll += 1) {
+        const state = await client.status(id)
+        if (attempt.cancelled) break
+        if (state === 'succeeded') {
+          const audio = await client.audio(id)
+          if (!alive.current || attempt.cancelled) break
+          const url = URL.createObjectURL(audio)
+          urls.current.push(url)
+          setTakes(current => [...current, { id, url }])
+          setStatus('Sample ready')
+          return
+        }
+        if (state !== 'queued' && state !== 'running') {
+          throw new Error('The simulated job did not complete.')
+        }
+        setStatus(state === 'queued' ? 'Queued in simulation…' : 'Running in simulation…')
+        await new Promise(resolve => setTimeout(resolve, 250))
+      }
+      if (attempt.cancelled) {
+        await client.cancel(id)
+        if (alive.current) setStatus('Preview stopped')
+      } else {
+        throw new Error('The simulated job timed out.')
+      }
+    } catch {
+      if (attempt.id) await client.cancel(attempt.id).catch(() => {})
+      if (alive.current) {
+        setStatus('')
+        setError('The preview could not finish. Earlier samples are still available.')
+      }
+    } finally {
+      const value = await client.balance().catch(() => null)
+      if (pending.current === attempt) pending.current = null
+      if (alive.current) {
+        setBalance(value)
+        setBusy(false)
+        setCanCancel(false)
+        onBusyChange(false)
+      }
+    }
+  }
+
+  return (
+    <div ref={panel} hidden={!active} className="mt-5 space-y-4">
+      <div className="panel-inset space-y-2 p-4">
+        <p className="text-sm font-semibold text-white">Cloud AI simulation</p>
+        <p className="helper-text">Cloud AI will use prepaid credits. This preview plays a fixed synthetic sample using test credits.</p>
+        <dl className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-ink-soft">
+          <div><dt className="text-xs text-ink-muted">Test balance</dt><dd>{balance ?? 'Unavailable'}</dd></div>
+          <div><dt className="text-xs text-ink-muted">Simulated cost</dt><dd>1 test credit</dd></div>
+        </dl>
+      </div>
+      <p className="sr-only" role="status">{status}</p>
+      {status && <p className="helper-text" aria-hidden="true">{status}</p>}
+      {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-primary" disabled={busy || balance === null || balance < 1}
+          onClick={() => void generate()}>
+          {takes.length ? 'Simulate another generation' : 'Simulate generation'}
+        </button>
+        {busy && (
+          <button type="button" className="btn-secondary" disabled={!canCancel} onClick={() => {
+            if (pending.current) pending.current.cancelled = true
+            setCanCancel(false)
+            setStatus('Stopping preview…')
+          }}>Stop preview</button>
+        )}
+      </div>
+      {takes.map((take, index) => (
+        <div key={take.id} className="panel-inset space-y-2 p-3">
+          <p className="text-sm text-white">Synthetic sample {index + 1}</p>
+          <audio className="w-full" src={take.url} controls preload="metadata" aria-label={`Synthetic sample ${index + 1}`} />
+        </div>
+      ))}
+    </div>
+  )
+}

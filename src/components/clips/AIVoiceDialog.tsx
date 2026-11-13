@@ -6,6 +6,7 @@ import { customerAiMessage } from '@shared/customerAiMessage'
 import { acceptGenerationResult, aiCloseAction } from '../../lib/aiDialogClose'
 import { inspectReferencePcm, transcriptAccuracyWarning, type ReferenceWarning } from '@shared/referenceCheck'
 import { GenerationProgress } from './GenerationProgress'
+import { CloudAiPreviewPanel, type CloudAiPreview } from './CloudAiPreviewPanel'
 import { type GenerationPhase } from '@shared/generationProgress'
 import { audioClipToWav, decodeClipPcm } from '../../lib/aiVoice'
 import { captureGenerationRequest, generationAgainRequest, type GenerationRequestSnapshot } from '../../lib/generationRequest'
@@ -20,6 +21,8 @@ type AIVoiceDialogProps = {
   existingNames: string[]
   onClose: () => void
   onSave: (wav: Blob, name: string) => Promise<void>
+  /** Only the separate development preview supplies a simulated client. */
+  cloudPreview?: CloudAiPreview
 }
 
 type TranscriptStatus = 'idle' | 'transcribing' | 'ready' | 'review' | 'truncated' | 'no-speech' | 'failed'
@@ -49,7 +52,11 @@ function transcriptStatusMessage(status: TranscriptStatus): string | null {
   }
 }
 
-export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceDialogProps) {
+export function AIVoiceDialog({ clip, existingNames, onClose, onSave, cloudPreview }: AIVoiceDialogProps) {
+  const preview = import.meta.env.DEV ? cloudPreview : undefined
+  const [mode, setMode] = useState<'local' | 'cloud'>('local')
+  const [cloudBusy, setCloudBusy] = useState(false)
+  const localActive = !preview || mode === 'local'
   const [referenceText, setReferenceText] = useState('')
   const [targetText, setTargetText] = useState('')
   const [permission, setPermission] = useState(false)
@@ -85,6 +92,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
   const [transcriptStatus, setTranscriptStatus] = useState<TranscriptStatus>('idle')
   const [seenClipId, setSeenClipId] = useState(clip.id)
   const userEditedTranscript = useRef(false)
+  const autoTranscriptClip = useRef<string | null>(null)
   const transcribeRequestId = useRef(0)
   const saveInFlight = useRef(false)
   const savedNames = useRef(new Set<string>())
@@ -104,7 +112,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key !== 'Escape' || confirmStop) return
+      if (event.key !== 'Escape' || confirmStop || cloudBusy) return
       event.preventDefault()
       const action = aiCloseAction({ generating: busy || job !== null, confirmOpen: false, choice: 'escape' })
       if (action === 'ask') setConfirmStop(true)
@@ -112,7 +120,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [busy, confirmStop, job, onClose])
+  }, [busy, cloudBusy, confirmStop, job, onClose])
 
   useEffect(() => {
     if (!confirmStop) return
@@ -129,6 +137,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
   if (seenClipId !== clip.id) {
     setSeenClipId(clip.id)
     userEditedTranscript.current = false
+    autoTranscriptClip.current = null
     transcribeRequestId.current += 1
     setReferenceText('')
     setTargetText('')
@@ -161,10 +170,10 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
   }, [])
 
   useEffect(() => {
-    if (!permission || available !== true || !durationValid || !window.electronAPI?.ai) {
+    if (!localActive || !permission || available !== true || !durationValid || !window.electronAPI?.ai) {
       return
     }
-    if (userEditedTranscript.current) {
+    if (userEditedTranscript.current || (preview && autoTranscriptClip.current === clip.id)) {
       return
     }
 
@@ -181,6 +190,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
         if (cancelled || requestId !== transcribeRequestId.current || userEditedTranscript.current) {
           return
         }
+        autoTranscriptClip.current = clip.id
         const text = result.text.trim()
         if (result.noSpeech || !text) {
           setTranscriptStatus('no-speech')
@@ -205,7 +215,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
     return () => {
       cancelled = true
     }
-  }, [permission, available, clip.id, durationValid])
+  }, [localActive, permission, available, clip.id, durationValid, preview])
 
   useEffect(() => {
     let cancelled = false
@@ -269,7 +279,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
     return requestId
   }
 
-  const canGenerate = available && durationValid && permission && referenceText.trim() && targetText.trim() && !busy
+  const canGenerate = localActive && available && durationValid && permission && referenceText.trim() && targetText.trim() && !busy
 
   function rememberTake(bytes: Uint8Array) {
     const copy = new Uint8Array(bytes.length)
@@ -346,7 +356,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
 
   async function handleGenerateAgain() {
     const snapshot = generationSnapshot.current
-    if (!snapshot || !permission || available !== true || !window.electronAPI?.ai || job || generationLock.current) return
+    if (!localActive || !snapshot || !permission || available !== true || !window.electronAPI?.ai || job || generationLock.current) return
     generationLock.current = true
     const requestId = beginGeneration('Generating voice...', 0, 1, snapshot.targetText.length)
     setBusy(true)
@@ -502,10 +512,29 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave }: AIVoiceD
             <h2 id="ai-voice-title" className="text-lg font-semibold text-white">AI Voice Clone</h2>
             <p className="mt-1 break-words text-sm text-gray-400">Reference: {clip.name} ({(clip.durationMs / 1000).toFixed(1)} sec)</p>
           </div>
-          <button type="button" onClick={requestClose} className="shrink-0 text-sm text-gray-400 hover:text-white">Close</button>
+          <button type="button" disabled={cloudBusy} onClick={requestClose} className="shrink-0 text-sm text-gray-400 hover:text-white disabled:opacity-50">Close</button>
         </div>
 
-        <div className="mt-5 space-y-4">
+        {preview && (
+          <fieldset className="mt-5 grid grid-cols-1 gap-2 sm:grid-cols-2" disabled={generationBusy || cloudBusy || restarting || transcriptStatus === 'transcribing'}>
+            <legend className="mb-2 text-xs font-medium text-ink-muted">Voice generation mode</legend>
+            {(['local', 'cloud'] as const).map(option => (
+              <label key={option} className={`flex items-start gap-2 rounded-lg border p-3 text-sm ${mode === option ? 'border-accent bg-accent/10' : 'border-white/10 bg-surface'}`}>
+                <input type="radio" name="voice-generation-mode" checked={mode === option} className="mt-1 accent-accent"
+                  onChange={() => {
+                    for (const player of previewPlayers.current) player.pause()
+                    setMode(option)
+                  }} />
+                <span>
+                  <span className="block font-semibold text-white">{option === 'local' ? 'Local AI' : 'Cloud AI'}</span>
+                  <span className="block text-xs text-ink-muted">{option === 'local' ? 'On this computer' : 'Prepaid credits · Simulation'}</span>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {preview && <CloudAiPreviewPanel client={preview} active={!localActive} onBusyChange={setCloudBusy} />}
+        <div hidden={!localActive} className="mt-5 space-y-4">
           {available === null && <p className="helper-text">Checking your local AI engine…</p>}
           {available === false && (
             <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">
