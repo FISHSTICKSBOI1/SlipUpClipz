@@ -1,0 +1,199 @@
+'use strict'
+const { createHash, randomUUID } = require('node:crypto')
+const { ACTIVE, CloudError, fail, identifier, view, terminalAck } = require('./domain.cjs')
+const { memoryPort } = require('./memory-port.cjs')
+const { createReferences, requestDigest } = require('./references.cjs')
+const MODEL = Object.freeze({
+  id: 'Qwen/Qwen3-TTS-12Hz-0.6B-Base',
+  temperature: 1.05,
+  subtalker_temperature: 1.05,
+})
+const DEFAULT_POLICY = Object.freeze({
+  creditsPerJob: 1, // Test accounting unit, NOT a published price.
+  maxActivePerAccount: 1,
+  maxActiveGlobal: 4,
+  maxJobsPerMinute: 5,
+  jobTtlMs: 300_000,
+  executionTimeoutMs: 180_000,
+  storageTimeoutMs: 30_000,
+  reconciliationTimeoutMs: 5_000,
+  paymentVerificationTimeoutMs: 15_000,
+  outputTtlMs: 900_000,
+  referenceTtlMs: 300_000,
+})
+
+async function bounded(operation, ms, code, signal) {
+  if (ms <= 0) throw new CloudError(code)
+  const controller = new AbortController()
+  let timer, stop
+  const stopped = new Promise((_, reject) => {
+    const rejectWith = error => { controller.abort(); reject(error) }
+    stop = () => rejectWith(new CloudError('generation_stopped'))
+    if (signal?.aborted) stop()
+    else signal?.addEventListener('abort', stop, { once: true })
+    timer = setTimeout(() => rejectWith(new CloudError(code)), Math.max(1, ms))
+  })
+  try {
+    return await Promise.race([stopped, Promise.resolve().then(() => {
+      if (controller.signal.aborted) throw new CloudError('generation_stopped')
+      return operation(controller.signal)
+    })])
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', stop)
+  }
+}
+
+// Persistence operations are atomic; external I/O never runs inside them.
+function createCloudService({ repository, authenticate, verifyPurchase, media, referenceStorage, provider, now=Date.now, policy:overrides={} }) {
+  if(!repository || typeof authenticate!=='function' || !media || !provider?.generate)throw Error('Cloud server dependencies are required')
+  const port=repository.transaction ? memoryPort(repository) : repository
+  const policy=Object.freeze({...DEFAULT_POLICY,...overrides})
+  for(const n of Object.values(policy))if(!Number.isSafeInteger(n)||n<1)throw Error('Invalid cloud policy')
+  const controllers=new Map(),workerId=randomUUID()
+  async function principal(token){
+    let p;try{p=await authenticate(token)}catch{fail('unauthenticated',401)}
+    if(!p||typeof p.subject!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(p.subject)||!Number.isFinite(p.expiresAt)||p.expiresAt<=now())fail('unauthenticated',401)
+    if(p.cloudAllowed!==true)fail('cloud_access_denied',403);return p.subject
+  }
+  const references = referenceStorage && createReferences({ port, storage: referenceStorage, principal, bounded, now, policy })
+  function text(v,n){if(typeof v!=='string'||!v.trim()||v.length>n)fail('invalid_request');return v.trim()}
+  async function createJob(token,input){
+    const owner=await principal(token),request={key:identifier(input?.idempotencyKey),referenceId:identifier(input?.referenceId),consentId:identifier(input?.consentId),text:text(input?.text,500),refText:text(input?.refText,300)}
+    const fingerprint=createHash('sha256').update(JSON.stringify(request)).digest('hex')
+    const prior=await port.replay({owner,key:request.key,fingerprint});if(prior)return prior
+    const ref=references
+      ? await port.inspectStagedReference({owner,referenceId:request.referenceId,at:now()})
+      : await bounded(signal=>media.inspectReference(request.referenceId,owner,{signal}),policy.storageTimeoutMs,'storage_timeout')
+    if(!ref||ref.owner!==owner||ref.immutable!==true||!/^[a-f0-9]{64}$/.test(ref.sha256)||!Number.isSafeInteger(ref.bytes)||ref.bytes<500||ref.bytes>1048576||!Number.isFinite(ref.durationMs)||ref.durationMs<800||ref.durationMs>7000||!Number.isFinite(ref.expiresAt)||ref.expiresAt<=now()){
+      // A concurrent admission may have already completed and removed its reference.
+      const admitted=await port.replay({owner,key:request.key,fingerprint})
+      if(admitted)return admitted
+      fail('invalid_reference')
+    }
+    return port.admit({owner,request,fingerprint,ref,policy,at:now(),referenceRequestDigest:references && requestDigest(request)})
+  }
+  async function cleanup(id){
+    await Promise.all(['reference','output'].map(async kind=>{
+      try{
+        const intent=await port.authorizeCleanup({id,kind,at:now()});if(!intent)return
+        if(kind==='reference'){
+          identifier(intent.referenceId)
+          if(intent.objectKey!==`tmp/references/${intent.referenceId}`)fail('invalid_reference')
+          if(intent.writeId){
+            if(!references)fail('storage_unavailable',503)
+            await references.cleanup(intent)
+          }else await bounded(signal=>media.deleteReference(intent.referenceId,{...intent,jobId:id,signal}),policy.storageTimeoutMs,'storage_timeout')
+        }else{
+          if(intent.writeId&&intent.objectKey!==`tmp/outputs/${id}/${intent.writeId}`)fail('invalid_request')
+          await bounded(signal=>media.deleteOutput(id,{...intent,signal}),policy.storageTimeoutMs,'storage_timeout')
+        }
+        await port.acknowledgeCleanup({id,kind,intent,at:now()})
+      }catch{/* Independent durable retry intent remains. */}
+    }))
+  }
+  async function acknowledgeProvider(id,ack){
+    if(!terminalAck(ack))return false
+    return port.complete({id,ack,at:now()})
+  }
+  async function runJob(id){
+    identifier(id)
+    const job=await port.claim({id,workerId,policy,at:now()})
+    if(!job){await cleanup(id);return}
+    if(job.action==='reconcile_only'){await reconcile(id);return}
+    if(!await port.markDispatch({id,executionId:job.executionId,workerId,at:now()}))return
+    const controller=new AbortController();controllers.set(id,controller)
+    let heartbeatBusy=false
+    const heartbeat=port.heartbeat?setInterval(async()=>{
+      if(heartbeatBusy)return;heartbeatBusy=true
+      try{await port.heartbeat({id,executionId:job.executionId,workerId,at:now()})}catch{/* Reconciliation remains fenced. */}
+      finally{heartbeatBusy=false}
+    },10000):null
+    heartbeat?.unref()
+    try{
+      const wav=await bounded(async signal=>{
+        const result=await provider.generate({jobId:id,executionId:job.executionId,owner:job.owner,referenceId:job.referenceId,referenceSha256:job.referenceSha256,text:job.text,refText:job.refText,language:'English',model:MODEL,deadline:job.runUntil,signal,
+          onProgress:async progress=>{if(progress?.executionId===job.executionId&&progress.disposition==='in_progress'&&port.recordProgress)await port.recordProgress({id,executionId:job.executionId,at:now()})}})
+        if(!await acknowledgeProvider(id,result?.completion))fail('provider_completion_unverified')
+        if(!ACTIVE.has((await port.get({id})).status))await cleanup(id)
+        return result.wav
+      },job.runUntil-now(),'provider_timeout',controller.signal)
+      require('./wav.cjs').inspectWav(wav)
+      const outputExpiresAt=now()+policy.outputTtlMs
+      const write=await port.beginWrite({id,policy,at:now()})
+      await bounded(async signal=>{
+        const receipt=await media.putOutput(id,wav,outputExpiresAt,{writeId:write.id,objectKey:write.objectKey,owner:job.owner,signal})
+        if(receipt?.writeId!==write.id||receipt.durable!==true||receipt.closed!==true)fail('invalid_storage_receipt')
+        if(await port.closeWrite({id,writeId:write.id,at:now()}))await cleanup(id)
+      },write.until-now(),'storage_timeout',controller.signal)
+      await port.settle({id,status:controller.signal.aborted?'failed':'succeeded',writeId:write.id,outputExpiresAt,at:now(),error:controller.signal.aborted?'generation_stopped':undefined})
+    }catch(error){
+      const code=['provider_timeout','storage_timeout','generation_stopped'].includes(error?.code)?error.code:'generation_failed'
+      await port.settle({id,status:'failed',at:now(),error:code})
+    }finally{if(heartbeat)clearInterval(heartbeat);controllers.delete(id);await cleanup(id)}
+  }
+  async function cancelJob(token,id){
+    const owner=await principal(token);identifier(id)
+    const result=await port.settle({id,owner,status:'cancelled',at:now(),error:'cancelled'})
+    controllers.get(id)?.abort();await cleanup(id);return result
+  }
+  async function getJob(token,id){return port.getOwned({owner:await principal(token),id:identifier(id)})}
+  async function balance(token){return port.balance({owner:await principal(token)})}
+  async function readOutput(token,id,{signal}={}){
+    const owner=await principal(token);identifier(id)
+    await port.authorizeOutput({id,owner,at:now()})
+    const wav=await bounded(abort=>media.readOutput(id,{signal:abort}),policy.storageTimeoutMs,'storage_timeout',signal)
+    require('./wav.cjs').inspectWav(wav)
+    await port.authorizeOutput({id,owner,at:now()});if(signal?.aborted)fail('generation_stopped');return wav
+  }
+  async function grantPurchase(proof,{signal}={}){
+    if(typeof verifyPurchase!=='function')fail('purchases_disabled',503)
+    const receipt=await bounded(abort=>verifyPurchase(proof,{signal:abort}),policy.paymentVerificationTimeoutMs,'payment_verification_timeout',signal)
+    if(port.purchaseContract==='catalog-v1')return port.grantPurchase({receipt,at:now(),signal})
+    if(!receipt||!['stripe','microsoft-store'].includes(receipt.provider)||typeof receipt.transactionId!=='string'||!receipt.transactionId||receipt.transactionId.length>200||receipt.status!=='paid'||!Number.isSafeInteger(receipt.credits)||receipt.credits<1)fail('invalid_purchase')
+    identifier(receipt.owner);return port.grantPurchase({receipt,at:now(),signal})
+  }
+  async function reconcile(id){
+    const job=await port.get({id});if(!job)return
+    if(ACTIVE.has(job.status)&&job.workerLeaseUntil>now())return
+    await Promise.all([
+      (async()=>{if(job.providerState!=='occupied'||!provider.reconcile)return
+        try{
+          const ack=await bounded(signal=>provider.reconcile({jobId:id,executionId:job.executionId,cancel:true,signal}),policy.reconciliationTimeoutMs,'provider_timeout')
+          if(ack?.disposition==='absent_fenced'&&ack.executionId===job.executionId&&ack.fenced===true&&ack.durable===true){
+            await port.complete({id,ack:{executionId:ack.executionId,terminal:true,fenced:true,durable:true,disposition:'absent_fenced',evidence:ack.evidence},at:now()})
+            await port.settle({id,status:'failed',error:'generation_stopped',at:now()})
+          }else if(await acknowledgeProvider(id,ack)){
+            // A recovered terminal execution without a durably closed output
+            // cannot be resumed or captured by a replacement worker.
+            if(ACTIVE.has(job.status))await port.settle({id,status:'failed',error:'generation_stopped',at:now()})
+          }
+        }catch{/* Unknown provider state never frees capacity. */}
+      })(),
+      (async()=>{if(job.writeState!=='pending'||!media.reconcileWrite)return
+        try{
+          const ack=await bounded(signal=>media.reconcileWrite({jobId:id,writeId:job.writeId,objectKey:job.objectKey,signal}),policy.reconciliationTimeoutMs,'storage_timeout')
+          if(ack?.writeId===job.writeId&&ack.closed===true&&ack.fenced===true)await port.closeWrite({id,writeId:job.writeId,at:now()})
+        }catch{/* Pending write tombstone survives. */}
+      })(),
+    ])
+  }
+  async function sweep(){
+    const ids=await port.sweep({at:now(),workerId})
+    for(const id of ids){controllers.get(id)?.abort();await reconcile(id);await cleanup(id)}
+    if(references)await references.sweep()
+  }
+  // Explicit internal local worker entry point, not an endpoint or timer.
+  async function workOnce(){
+    if(!port.claimOutbox)return false
+    const event=await port.claimOutbox({workerId,at:now()});if(!event)return false
+    let ok=false
+    try{if(event.kind==='dispatch')await runJob(event.jobId);else{await reconcile(event.jobId);await cleanup(event.jobId)}ok=true}
+    finally{await port.finishOutbox({id:event.id,workerId,lease:event.lease,at:now(),ok})}
+    return true
+  }
+  return Object.freeze({createJob,getJob,cancelJob,readOutput,balance,grantPurchase,runJob,sweep,workOnce,
+    ...(references && {authorizeReference:references.authorizeReference,stageReference:references.stageReference,
+      releaseUnclaimed:references.releaseUnclaimed,readReferenceForExecution:references.readReferenceForExecution})})
+}
+module.exports={createCloudService,CloudError,MODEL,DEFAULT_POLICY}

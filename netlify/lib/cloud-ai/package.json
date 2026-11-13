@@ -1,0 +1,8 @@
+{
+  "name": "slipupclipz-cloud-ai-server",
+  "private": true,
+  "type": "commonjs",
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}

@@ -1,0 +1,81 @@
+'use strict'
+
+const { fail, verifiedConsent } = require('../domain.cjs')
+
+function upload(row) {
+  if (!row) return null
+  return { owner: row.account_id, referenceId: row.reference_id, consentId: row.consent_id,
+    sha256: row.sha256, writeId: row.write_id, expiresAt: row.expires_at.getTime(), state: row.state }
+}
+
+function postgresReferences(tx, one, date) {
+  return {
+    issueReference: input => tx(async c => {
+      const { owner, consentId, sha256, requestDigest, referenceId, writeId, at, expiresAt } = input
+      await c.query('SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1 FOR KEY SHARE', [owner])
+      await c.query('SELECT cloud_ai.lock_consent($1)', [consentId])
+      const record = await one(c, `SELECT c.*,s.request_digest FROM cloud_ai.consents c
+        JOIN cloud_ai.reference_consent_scopes s USING(consent_id) WHERE c.consent_id=$1`, [consentId])
+      if (!record || !verifiedConsent({ owner: record.account_id, referenceSha256: record.reference_sha256,
+        status: record.status, scope: record.scope, evidenceId: record.evidence_id, expiresAt: record.expires_at.getTime() },
+      owner, sha256, at) || record.request_digest !== requestDigest) fail('verified_permission_required', 403)
+      const deadline = date(Math.min(expiresAt, record.expires_at.getTime()))
+      await c.query(`INSERT INTO cloud_ai.reference_uploads
+        (reference_id,account_id,consent_id,sha256,request_digest,write_id,expires_at,cleanup_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$7) ON CONFLICT (consent_id) DO NOTHING`,
+      [referenceId, owner, consentId, sha256, requestDigest, writeId, deadline])
+      const r = upload(await one(c, 'SELECT * FROM cloud_ai.reference_uploads WHERE consent_id=$1', [consentId]))
+      if (!r || !['issued', 'ready'].includes(r.state) || r.expiresAt <= at) fail('reference_not_available', 409)
+      return r
+    }),
+    startReference: ({ owner, referenceId, sha256, at }) => tx(async c => {
+      const r = upload(await one(c, `SELECT * FROM cloud_ai.reference_uploads
+        WHERE reference_id=$1 AND account_id=$2 FOR UPDATE`, [referenceId, owner]))
+      if (!r || r.sha256 !== sha256 || r.expiresAt <= at) fail('invalid_reference')
+      await c.query('SELECT cloud_ai.lock_consent($1)', [r.consentId])
+      const consent = await one(c, "SELECT 1 FROM cloud_ai.consents WHERE consent_id=$1 AND status='verified' AND expires_at>$2",
+        [r.consentId, date(at)])
+      if (!consent) fail('verified_permission_required', 403)
+      if (!['issued', 'ready'].includes(r.state)) fail('reference_not_available', 409)
+      if (r.state === 'issued') {
+        await c.query("UPDATE cloud_ai.reference_uploads SET state='writing' WHERE reference_id=$1", [referenceId])
+        r.state = 'writing'
+      }
+      return r
+    }),
+    finishReference: ({ owner, referenceId, writeId, bytes, durationMs, at }) => tx(async c => {
+      const r = await one(c, 'SELECT cloud_ai.finish_reference_upload($1,$2,$3,$4,$5,$6) AS ok',
+        [referenceId, owner, writeId, bytes, durationMs, date(at)])
+      if (r?.ok !== true) fail('reference_not_available', 409)
+    }),
+    retireReference: ({ owner, referenceId, writingOnly = false, at }) => tx(c => c.query(`UPDATE cloud_ai.reference_uploads
+      SET state='retired',cleanup_at=$3 WHERE reference_id=$1 AND account_id=$2
+      AND (state='writing' OR (NOT $4::boolean AND state IN ('issued','ready')))`,
+    [referenceId, owner, date(at), writingOnly])),
+    dueReferences: ({ at }) => tx(async c => (await c.query(`WITH due AS (
+        SELECT u.reference_id FROM cloud_ai.reference_uploads u JOIN cloud_ai.consents c USING(consent_id)
+        WHERE (u.state='retired' AND u.cleanup_at<=$1) OR
+          (u.state IN ('issued','writing','ready') AND (u.expires_at<=$1 OR c.status='revoked' OR c.expires_at<=$1))
+        ORDER BY u.cleanup_at,u.reference_id LIMIT 20 FOR UPDATE OF u SKIP LOCKED
+      ) UPDATE cloud_ai.reference_uploads u SET state='retired',cleanup_at=$2
+        FROM due WHERE u.reference_id=due.reference_id RETURNING u.*`, [date(at), date(at + 60_000)])).rows.map(upload)),
+    acknowledgeReference: ({ referenceId, writeId }) => tx(c => c.query(`UPDATE cloud_ai.reference_uploads
+      SET state='deleted' WHERE reference_id=$1 AND write_id=$2 AND state='retired'`, [referenceId, writeId])),
+    inspectStagedReference: ({ owner, referenceId, at }) => tx(async c => {
+      const r = await one(c, `SELECT u.*,m.byte_length,m.duration_ms FROM cloud_ai.reference_uploads u
+        JOIN cloud_ai.media_references m USING(reference_id) WHERE u.reference_id=$1 AND u.account_id=$2
+        AND u.state IN ('ready','claimed') AND u.expires_at>$3`, [referenceId, owner, date(at)])
+      return r && { ...upload(r), immutable: true, version: `private:${r.write_id}`, bytes: r.byte_length, durationMs: r.duration_ms }
+    }),
+    referenceForExecution: ({ owner, jobId, referenceId, sha256, executionId, at }) => tx(async c => upload(await one(c,
+      `SELECT u.* FROM cloud_ai.reference_uploads u JOIN cloud_ai.jobs j USING(reference_id)
+      JOIN cloud_ai.consents c ON c.consent_id=j.consent_id JOIN cloud_ai.job_executions e USING(job_id)
+      WHERE u.reference_id=$1 AND u.account_id=$2 AND u.sha256=$3 AND j.job_id=$4 AND e.execution_id=$5
+      AND j.account_id=u.account_id AND j.consent_id=u.consent_id AND j.reference_sha256=u.sha256
+      AND u.state='claimed' AND j.status='running' AND e.state='occupied' AND e.dispatch_started_at IS NOT NULL
+      AND j.run_until>$6 AND e.lease_until>$6 AND u.expires_at>$6 AND c.status='verified' AND c.expires_at>$6`,
+    [referenceId, owner, sha256, jobId, executionId, date(at)]))),
+  }
+}
+
+module.exports = { postgresReferences }

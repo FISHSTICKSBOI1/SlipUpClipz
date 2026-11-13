@@ -3,6 +3,9 @@
 // Loaded only by the separate localhost Vite preview and offline tests.
 const { createCloudHandler } = require('../../netlify/lib/cloud-ai/http.cjs')
 const { fixture, completedExecution } = require('./fixtures.cjs')
+const { createCloudService } = require('../../netlify/lib/cloud-ai/service.cjs')
+const { requestDigest } = require('../../netlify/lib/cloud-ai/references.cjs')
+const { createPrivateReferenceStore } = require('./private-reference-store.cjs')
 const { createHash } = require('node:crypto')
 const { createCloudAiClient, CloudDesktopError } = require('../../electron/cloudAiClient.ts')
 
@@ -14,34 +17,41 @@ const jsonReply = (statusCode, body) => ({
 async function createDesktopPreview(sample, schedule = run => setTimeout(run, 900)) {
   const f = await fixture()
   await f.purchase()
-  f.provider.generate = async request => completedExecution(request, sample)
-  const handle = createCloudHandler({ service: f.service, enabled: true })
+  const service = createCloudService({ ...f.dependencies, referenceStorage: createPrivateReferenceStore() })
+  f.provider.generate = async request => {
+    await service.readReferenceForExecution({ ...request, sha256: request.referenceSha256 })
+    return completedExecution(request, sample)
+  }
+  const handle = createCloudHandler({ service, enabled: true })
   const jobs = new Map()
   let sequence = 0
   let submitting = false
   const sampleDigest = createHash('sha256').update(sample).digest('hex')
+  const text = 'Hello there.'
+  const refText = 'The little paper boat sailed across the quiet pond.'
   const client = createCloudAiClient({
     enabled: true,
     session: () => ({ token: 'alice-token', expiresAt: Date.now() + 60_000 }),
-    async authorizeReference(_session, digest) {
+    async authorizeReference(session, digest) {
       if (digest !== sampleDigest) throw new CloudDesktopError('verified_permission_required')
       // Fixture identity and consent evidence are scoped to the trusted synthetic WAV.
-      const { referenceId, consentId } = await f.request(String(++sequence))
-      f.references.delete(referenceId)
-      await f.repository.transaction(state => {
-        state.consents.get(consentId).referenceSha256 = sampleDigest
-      })
-      return { referenceId, consentId, sha256: digest, expiresAt: Date.now() + 60_000 }
+      const consentId = `preview-consent-${++sequence}`
+      const approved = requestDigest({ text, refText })
+      await f.repository.transaction(state => state.consents.set(consentId, {
+        owner: 'alice', referenceSha256: sampleDigest, requestDigest: approved,
+        status: 'verified', scope: 'voice-cloning', evidenceId: 'trusted-synthetic-preview',
+        expiresAt: f.now() + 60_000,
+      }))
+      const grant = await service.authorizeReference(session.token, { consentId, sha256: digest, requestDigest: approved })
+      // The desktop compares expiry to the wall clock, the fixture uses virtual time.
+      return { ...grant, expiresAt: Date.now() + grant.expiresAt - f.now() }
     },
-    async stageReference(_session, grant, bytes) {
-      f.references.set(grant.referenceId, { owner: 'alice', wav: Buffer.from(bytes) })
+    async stageReference(session, grant, bytes, signal) {
+      await service.stageReference(session.token, grant.referenceId, bytes, { signal })
     },
-    async releaseUnclaimed(_session, grant) {
-      await f.repository.transaction(state => {
-        if (state.references.has(grant.referenceId)) return
-        state.consents.delete(grant.consentId)
-        f.references.delete(grant.referenceId)
-      })
+    async releaseUnclaimed(session, grant) {
+      await service.releaseUnclaimed(session.token, grant.referenceId)
+      await service.sweep()
     },
     async request({ method, path, body, headers }) {
       const reply = await handle({ httpMethod: method, path, body, headers })
@@ -58,8 +68,8 @@ async function createDesktopPreview(sample, schedule = run => setTimeout(run, 90
         submitting = true
         try {
           // The browser cannot submit user audio, consent, text or credit amounts.
-          const job = await client.submit({ consent, audioWav: sample, text: 'Hello there.', refText: 'The little paper boat sailed across the quiet pond.' })
-          jobs.set(job.id, schedule(() => f.service.runJob(job.id).catch(() => {})))
+          const job = await client.submit({ consent, audioWav: sample, text, refText })
+          jobs.set(job.id, schedule(() => service.runJob(job.id).catch(() => {})))
           return jsonReply(200, job)
         } finally { submitting = false }
       }
