@@ -18,7 +18,7 @@ function setup(){
     const result=transition(rows.get(r.executionId),r,[...rows.values()].filter(x=>['authorized','running'].includes(x.state)).length,1)
     if(result.row)rows.set(r.executionId,result.row);return result.reply
   }}
-  const controller=()=>createController({repository,clientKey,workerKey,now})
+  const controller=(overrides={workerKey})=>createController({repository,clientKey,now,...overrides})
   const channel=(role='client',c=controller())=>createChannel({controller:c,key:role==='client'?clientKey:workerKey,role,now})
   const id=()=>({jobId:randomUUID(),executionId:randomUUID(),owner:'synthetic'})
   const submit=(c,i)=>c('submit',i,{profileDigest:PROFILE_DIGEST,fingerprint:digest('synthetic')})
@@ -56,6 +56,31 @@ test('separate worker authentication, encrypted frames, tampering and replay rej
   await assert.rejects(c.exchange('worker',frame))
   await assert.rejects(c.exchange('client',{...frame,tag:Buffer.alloc(16).toString('base64')}))
   await assert.rejects(f.channel()('finish',i,{workerId:randomUUID()}))
+})
+test('transport-authenticated workers cannot impersonate the owner of an occupied execution',async()=>{
+  const f=setup(), job=f.id()
+  const first={id:randomUUID(),key:randomBytes(32),expiresAt:f.now()+10000}
+  const second={id:randomUUID(),key:randomBytes(32),expiresAt:f.now()+10000}
+  const controller=f.controller({authenticateWorker:async peer=>({first,second})[peer]})
+  const exchange=(peer,worker,operation,payload={},expiresAt=f.now()+1000)=>controller.exchange('worker',
+    seal(worker.key,'request',{...job,requestId:randomUUID(),operation,expiresAt,
+      workerPrincipal:first.id,payload:{workerId:worker.id,...payload}}),peer)
+  await f.submit(f.channel('client',controller),job)
+  await assert.rejects(exchange('second',second,'claim',{workerId:first.id}),{code:'controller_authentication'})
+  await assert.rejects(exchange('first',first,'claim',{},first.expiresAt+1),{code:'controller_authentication'})
+  await exchange('first',first,'claim')
+  const {epoch}=f.rows.get(job.executionId)
+  await exchange('first',first,'start',{epoch})
+  await assert.rejects(exchange('second',second,'status'),{code:'controller_authentication'})
+  await assert.rejects(exchange('second',second,'finish',{epoch,state:'failed',simulatedStopped:true}),
+    {code:'controller_authentication'})
+  f.advance(10001)
+  await assert.rejects(exchange('first',first,'finish',{epoch,state:'failed',simulatedStopped:true}),
+    {code:'controller_authentication'})
+  assert.equal(f.rows.get(job.executionId).state,'running')
+  first.expiresAt=f.now()+10000
+  await exchange('first',first,'finish',{epoch,state:'succeeded',simulatedStopped:true,resultHash:digest(wav())})
+  assert.equal(f.rows.get(job.executionId).state,'succeeded')
 })
 test('single-slot concurrent claims, incorrect receipt and out-of-order start are rejected',async()=>{
   const f=setup(),c=f.channel(),w=f.channel('worker'),a=f.id(),b=f.id(),workerId=randomUUID()

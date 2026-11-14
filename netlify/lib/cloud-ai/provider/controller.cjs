@@ -10,6 +10,8 @@ const terminal = s => ['succeeded','failed','cancelled','absent_fenced'].include
 function transition(row, r, occupied, capacity) {
   const p = r.payload || {}, at = r.at
   if (row && row.jobId !== r.jobId) throw error('controller_identity_conflict')
+  if (r.workerPrincipal && (p.workerId !== r.workerPrincipal ||
+      (row?.owner && row.owner !== r.workerPrincipal))) throw error('controller_authentication')
   if (!row) {
     if (!['submit','cancel'].includes(r.operation)) return { row: null, reply: { state: 'unknown' } }
     row = { jobId:r.jobId, executionId:r.executionId, state:r.operation === 'cancel' ? 'absent_fenced' : 'accepted',
@@ -41,20 +43,37 @@ function transition(row, r, occupied, capacity) {
   return { row:next, reply:{...next, profileDigest:PROFILE_DIGEST, simulationOnly:true,
     terminal:terminal(next.state), fenced:terminal(next.state), durable:terminal(next.state) } }
 }
-function createController({ repository, clientKey, workerKey, now=Date.now }) {
-  if (![clientKey,workerKey].every(k=>Buffer.isBuffer(k)&&k.length===32) || clientKey.equals(workerKey)) throw error('controller_configuration')
-  const keys={client:Buffer.from(clientKey),worker:Buffer.from(workerKey)}
+function createController({ repository, clientKey, workerKey, authenticateWorker, now=Date.now }) {
+  const validKey = key => Buffer.isBuffer(key) && key.length === 32
+  if (!validKey(clientKey) || (authenticateWorker === undefined
+    ? !validKey(workerKey) || clientKey.equals(workerKey)
+    : typeof authenticateWorker !== 'function' || workerKey !== undefined)) throw error('controller_configuration')
+  const clientCredential=Buffer.from(clientKey)
+  const workerCredential=workerKey && Buffer.from(workerKey)
   return Object.freeze({ transportSecurity:'in-process-only; verified TLS required before remote use',
-    async exchange(role, frame) {
+    async exchange(role, frame, peer) {
       if(role!=='client'&&role!=='worker')throw error('controller_authentication')
-      const key=keys[role]
+      let key=role==='client'?clientCredential:workerCredential, workerPrincipal, workerExpiresAt
+      if(role==='worker' && authenticateWorker){
+        let worker
+        try { worker=await bounded(signal=>authenticateWorker(peer,{signal}),2000) }
+        catch { throw error('controller_authentication') }
+        if(!uuid(worker?.id)||!validKey(worker?.key)||clientCredential.equals(worker.key)||
+          !Number.isSafeInteger(worker.expiresAt)||worker.expiresAt<=now())throw error('controller_authentication')
+        key=Buffer.from(worker.key)
+        workerPrincipal=worker.id
+        workerExpiresAt=worker.expiresAt
+      }
       const r=open(key,'request',frame)
       const allowed=role==='client'?['submit','status','cancel']:['claim','start','status','finish']
       if (!allowed.includes(r.operation)||!uuid(r.requestId)||!uuid(r.executionId)||!uuid(r.jobId)||r.jobId===r.executionId||
           !Number.isSafeInteger(r.expiresAt)||r.expiresAt<=now()||r.expiresAt>now()+30000||
           (role==='worker' && !uuid(r.payload?.workerId))) throw error('controller_invalid_request')
+      if(workerPrincipal&&(r.payload.workerId!==workerPrincipal||r.expiresAt>workerExpiresAt))
+        throw error('controller_authentication')
       let result
-      try { result=await bounded(()=>repository.apply({...r,at:now()}),5000) }
+      // Only the transport verifier may establish a principal.
+      try { result=await bounded(()=>repository.apply({...r,workerPrincipal,at:now()}),5000) }
       catch(e){throw error(/^controller_[a-z_]+$/.test(e?.code)?e.code:'controller_registry_unavailable')}
       return seal(key,'response',{requestId:r.requestId,executionId:r.executionId,jobId:r.jobId,payload:result})
     } })

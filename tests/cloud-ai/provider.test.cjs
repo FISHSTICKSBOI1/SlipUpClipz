@@ -90,7 +90,7 @@ test('cancel acknowledgement while execution still runs never proves termination
   assert.equal((await provider.cancel(request)).terminal,true)
 })
 test('timeout/abort bounds ignored signals and late replies cannot change returned outcome',async()=>{
-  const f=setup(),provider=f.make({requestTimeoutMs:10}),request=f.request(),release=f.sim.hold('submit','after')
+  const f=setup(),provider=f.make({requestTimeoutMs:250}),request=f.request(),release=f.sim.hold('submit','after')
   await assert.rejects(provider.generate(request),e=>e.code==='provider_timeout')
   release();await pause();assert.equal(f.sim.summary().submissions,1)
   assert.equal((await provider.cancel(request)).terminal,true)
@@ -103,6 +103,17 @@ test('provider outage and lost registry fail closed; recovered registry preserve
   f.sim.restart({registryAvailable:false});assert.equal((await provider.cancel(r)).disposition,'unknown')
   f.sim.restart();assert.equal((await provider.cancel(r)).disposition,'absent_fenced')
   assert.equal((await provider.generate(r)).completion.disposition,'absent_fenced');assert.equal(f.sim.summary().starts,0)
+})
+test('authenticated response arriving after its deadline is classified as a timeout',async()=>{
+  const f=setup(), at=Date.now()
+  let clock=at
+  const provider=f.make({now:()=>clock,transport:{kind:'in-process-simulation',async exchange(frame){
+    const reply=await f.sim.transport.exchange(frame)
+    clock+=100
+    return reply
+  }}})
+  await assert.rejects(provider.generate(f.request()),{code:'provider_timeout'})
+  assert.equal(f.sim.summary().submissions,1)
 })
 test('inconsistent/unauthenticated receipts and raw not-found do not release occupancy',async()=>{
   for(const fault of ['wrong-identity','corrupt-frame','non-durable','wrong-profile','bare-not-found']){

@@ -27,7 +27,8 @@ function createGpuAdapter({ transport, key, readReference, now=Date.now,
     }catch(e){throw error(['provider_timeout','generation_stopped','provider_authentication_failed'].includes(e?.code)?e.code:'provider_unavailable')}
     finally{activeRequests--}
     if(response?.requestId!==requestId||response.operation!==operation||response.jobId!==r.jobId||response.executionId!==r.executionId||
-      response.protocol!==PROTOCOL||response.expiresAt!==expiresAt||expiresAt<=now())throw error()
+      response.protocol!==PROTOCOL||response.expiresAt!==expiresAt)throw error()
+    if(expiresAt<=now())throw error('provider_timeout')
     return response.payload
   }
   function completion(r,status){
