@@ -11,10 +11,10 @@ function createQwenRuntime({ launch, stopAndFence, revision } = {}) {
       typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision)) throw error('controller_configuration')
   return Object.freeze({
     stopAndFence: binding => stopAndFence(binding),
-    async run({ jobId, executionId, workerId, epoch, deadline, text, refText, reference, referenceSha256, signal }) {
+    async run({ jobId, executionId, workerId, epoch, fingerprint, deadline, text, refText, reference, referenceSha256, signal }) {
       const input = Buffer.from(JSON.stringify({ text, refText, referenceSha256 }))
       if (input.length > 4096) throw error('controller_invalid_submission')
-      const result = await launch({ jobId, executionId, workerId, epoch, deadline, profile: PROFILE,
+      const result = await launch({ jobId, executionId, workerId, epoch, fingerprint, deadline, profile: PROFILE,
         input, reference, signal })
       if (result?.exitCode !== 0 || !Buffer.isBuffer(result.stdout) || result.stdout.length > 16384 ||
           !(result.wav instanceof Uint8Array) || result.wav.byteLength > 12 * 1024 * 1024) {

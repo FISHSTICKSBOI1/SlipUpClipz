@@ -193,6 +193,9 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
       const j=await one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 AND account_id=$2',[id,owner]);if(!j)fail('job_not_found',404)
       if(j.status!=='succeeded'||ms(j.output_expires_at)<=at)fail('output_unavailable',410)
       if(!await permitted(c,j,at))fail('verified_permission_required',403)
+      const write=await one(c,"SELECT write_id,object_key FROM cloud_ai.job_writes WHERE job_id=$1 AND state='closed'",[id])
+      if(privateReferences&&!write)fail('output_unavailable',410)
+      return write && {writeId:write.write_id,objectKey:write.object_key}
     }),
     authorizeCleanup:({id,kind,at})=>tx(async c=>{
       const j=await lockJob(c,id);if(ACTIVE.has(j.status))return null

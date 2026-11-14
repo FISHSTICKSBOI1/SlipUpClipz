@@ -148,8 +148,8 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   async function balance(token){return port.balance({owner:await principal(token)})}
   async function readOutput(token,id,{signal}={}){
     const owner=await principal(token);identifier(id)
-    await port.authorizeOutput({id,owner,at:now()})
-    const wav=await bounded(abort=>media.readOutput(id,{signal:abort}),policy.storageTimeoutMs,'storage_timeout',signal)
+    const target=await port.authorizeOutput({id,owner,at:now()})
+    const wav=await bounded(abort=>media.readOutput(id,{...target,owner,signal:abort}),policy.storageTimeoutMs,'storage_timeout',signal)
     require('./wav.cjs').inspectWav(wav)
     await port.authorizeOutput({id,owner,at:now()});if(signal?.aborted)fail('generation_stopped');return wav
   }
@@ -179,7 +179,8 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
       })(),
       (async()=>{if(job.writeState!=='pending'||!media.reconcileWrite)return
         try{
-          const ack=await bounded(signal=>media.reconcileWrite({jobId:id,writeId:job.writeId,objectKey:job.objectKey,signal}),policy.reconciliationTimeoutMs,'storage_timeout')
+          if(ACTIVE.has(job.status))return
+          const ack=await bounded(signal=>media.reconcileWrite({jobId:id,owner:job.owner,writeId:job.writeId,objectKey:job.objectKey,signal}),policy.reconciliationTimeoutMs,'storage_timeout')
           if(ack?.writeId===job.writeId&&ack.closed===true&&ack.fenced===true)await port.closeWrite({id,writeId:job.writeId,at:now()})
         }catch{/* Pending write tombstone survives. */}
       })(),

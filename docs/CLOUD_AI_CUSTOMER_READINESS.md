@@ -201,6 +201,36 @@ settlement. The offline crash test after a closed write recovers by returning
 the hold and cleaning up the orphan. Resuming a successful delivery from
 persistent broker evidence remains a future integration.
 
+### Local launcher and private audio broker
+
+The controlled local launcher uses an exclusive launch intent per execution,
+records the actual child PID, and syncs observed exit evidence and the output
+hash before acknowledging it. A replacement launcher can read a recorded
+exit. An intent without exit evidence remains occupied; PID alone is
+insufficient because it can be reused. The local adapter only supports an
+approved child that does not create descendants. A production launcher must
+use an independently verified process-tree boundary, persist host-generation
+identity, and prevent delayed starts after fencing. The local fixture does not
+run the Qwen container or establish RunPod security.
+
+The private broker uses transactional local SQLite storage, AES-256-GCM
+bound to object identity, and an injected authorization policy. It stores one
+immutable payload per write and retains a permanent tombstone after erasure.
+The write and fence transactions serialize late writes across connections.
+Use a protected local directory and stable secret provisioning. SQLite
+payload removal cannot attest physical erasure from disks or backups. Remote
+integration needs authenticated TLS, an independent storage authorization
+broker, authoritative object-version and multipart deletion evidence, and a
+retention policy for backups and tombstones.
+
+The disposable PostgreSQL customer fixture connects the existing controller,
+supervisor, append-only credit ledger and private reference flow to the
+launcher and broker. It runs a real synthetic Node child, verifies one
+reservation and capture, reopens the broker for authorized retrieval, then
+revokes consent and checks cleanup. A separate fixture exercises abrupt exit
+after broker commit. Existing settlement recovery returns the hold and erases
+unsettled output; it does not rerun inference or deliver uncharged audio.
+
 ### Next provider integration test
 
 Use synthetic input with the pinned image and an isolated backend. Verify

@@ -3,11 +3,11 @@
 // Run only against a fresh, separately initialized and disposable cluster.
 const assert = require('node:assert/strict')
 const { createHash } = require('node:crypto')
-const { readFileSync, realpathSync } = require('node:fs')
+const { mkdirSync, readFileSync, realpathSync } = require('node:fs')
 const { resolve, basename } = require('node:path')
 const { setTimeout: pause } = require('node:timers/promises')
 const { fork } = require('node:child_process')
-const { Client } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
 const { migrationFiles } = require('../../netlify/lib/cloud-ai/pg/migrate.cjs')
 const { createControllerRepository } = require('../../netlify/lib/cloud-ai/pg/controller-repository.cjs')
 const { createController, createChannel } = require('../../netlify/lib/cloud-ai/provider/controller.cjs')
@@ -120,19 +120,143 @@ async function main() {
   assert.equal(await pending, false)
   console.log('Passed migration history, checksum mismatch, rollback, replay, balance preservation, concurrent finalization, revocation, and expiry behind a lock')
   await supervisorRestart()
+  await customerTransaction()
 }
 
-function workerChannels(db, workerId) {
+function workerChannels(db, workerId, verifyTermination) {
   const clientKey=randomBytes(32), key=randomBytes(32)
   const repository=createControllerRepository({async transaction(run){
     await db.query('BEGIN')
     try { const value=await run(db);await db.query('COMMIT');return value }
     catch(error){await db.query('ROLLBACK');throw error}
   }})
-  const controller=createController({repository,clientKey,
+  const controller=createController({repository,clientKey,verifyTermination,
     authenticateWorker:async()=>({id:workerId,key,expiresAt:Date.now()+30000})})
   return {client:createChannel({controller,key:clientKey,role:'client'}),
     worker:createChannel({controller,key,role:'worker'})}
+}
+
+async function customerTransaction() {
+  const {createCloudService}=require('../../netlify/lib/cloud-ai/service.cjs')
+  const {createPostgresRepository}=require('../../netlify/lib/cloud-ai/pg/repository.cjs')
+  const {createLocalLauncher}=require('../../netlify/lib/cloud-ai/provider/local-launcher.cjs')
+  const {createLocalAudioBroker,createBrokerOutputMedia}=require('../../netlify/lib/cloud-ai/private-audio-local.cjs')
+  const {createSyntheticVault,createControlledSimulationProvider}=require('../../netlify/lib/cloud-ai/provider/simulation-worker.cjs')
+  const {requestDigest}=require('../../netlify/lib/cloud-ai/references.cjs')
+  const scratch=resolve(directory,'synthetic-worker')
+  mkdirSync(scratch)
+  const workerId=randomUUID(), bytes=wav(), hash=digest(bytes), token='test-account-token'
+  const assignment={text:'Synthetic customer output',refText:'Synthetic reference'}
+  await admin.query(`INSERT INTO cloud_ai.consents VALUES ('customer-consent','owner',$1,'voice-cloning',
+    'verified','synthetic',clock_timestamp()+interval '3 minutes')`,[hash])
+  await admin.query("INSERT INTO cloud_ai.reference_consent_scopes VALUES ('customer-consent',$1)",[requestDigest(assignment)])
+  // Test pool connects only to the already identity-checked scratch cluster.
+  const pg=new Pool(options)
+  const pool={on:()=>{},end:()=>pg.end(),async connect(){
+    const c=await pg.connect()
+    try{await c.query('SET ROLE cloud_ai_app');return c}catch(e){c.release(true);throw e}
+  }}
+  const repository=createPostgresRepository({config:{user:'cloud_ai_app',database:'slipupclipz_cloud_ai'},
+    pool,privateReferences:true,confirmReferenceErasure:async({referenceId,writeId})=>
+      (await admin.query('SELECT cloud_ai.confirm_reference_erasure($1,$2) AS ok',[referenceId,writeId])).rows[0].ok})
+  const brokerConfig={filename:resolve(scratch,'audio.sqlite'),key:randomBytes(32),
+    async authorize(operation,b){
+      if(b.owner!=='owner')return false
+      if(b.referenceId){
+        const {rows:[row]}=await admin.query('SELECT account_id,write_id,state FROM cloud_ai.reference_uploads WHERE reference_id=$1',[b.referenceId])
+        return row?.account_id===b.owner&&row.write_id===b.writeId&&
+          (operation==='put'?row.state==='writing':operation==='read'?row.state==='claimed':row.state==='claimed'||row.state==='retired')
+      }
+      const {rows:[row]}=await admin.query(`SELECT j.account_id,j.status,j.output_pending,w.write_id,w.state
+        FROM cloud_ai.jobs j JOIN cloud_ai.job_writes w USING(job_id) WHERE j.job_id=$1`,[b.jobId])
+      return row?.account_id===b.owner&&row.write_id===b.writeId&&
+        (operation==='put'?row.status==='running'&&row.state==='pending':
+          operation==='read'?row.status==='succeeded'&&row.state==='closed':row.output_pending===true)
+    }}
+  let broker=createLocalAudioBroker(brokerConfig)
+  const launcher=createLocalLauncher({directory:scratch,executable:process.execPath,
+    args:['-e',`process.stdout.write(require(${JSON.stringify(require.resolve('./fixtures.cjs'))}).wav())`],
+    async authorize(operation,b){
+      const {rows:[row]}=await admin.query(`SELECT job_id,worker_id,epoch,state,fingerprint
+        FROM cloud_ai.controller_executions WHERE execution_id=$1`,[b.executionId])
+      return row?.job_id===b.jobId&&row.worker_id===workerId&&b.workerId===workerId&&row.epoch===b.epoch&&
+        row.state==='running'&&(operation!=='launch'||b.fingerprint===row.fingerprint)
+    }})
+  const {client,worker:channel}=workerChannels(admin,workerId,launcher.verifyTermination)
+  let launches=0
+  function serviceWith(repo=repository){
+    let service
+    const readReference=input=>service.readReferenceForExecution(input)
+    const worker=createWorkerSupervisor({workerId,channel,readReference,runtime:{
+      async run(binding){launches++;return (await launcher.launch({...binding,input:Buffer.from('{}')})).wav},
+      stopAndFence:launcher.stopAndFence,
+    }})
+    const provider=createControlledSimulationProvider({client,worker,readReference,vault:createSyntheticVault({key:randomBytes(32)})})
+    service=createCloudService({repository:repo,provider,referenceStorage:broker,media:createBrokerOutputMedia(broker),
+      authenticate:async value=>value===token&&{subject:'owner',cloudAllowed:true,expiresAt:Date.now()+10000},
+      policy:{storageTimeoutMs:1000}})
+    return service
+  }
+  try {
+    let service=serviceWith()
+    const reference=await service.authorizeReference(token,{consentId:'customer-consent',sha256:hash,requestDigest:requestDigest(assignment)})
+    await service.stageReference(token,reference.referenceId,bytes)
+    const input={...assignment,referenceId:reference.referenceId,consentId:'customer-consent',idempotencyKey:'customer-transaction'}
+    const [job,replay]=await Promise.all([service.createJob(token,input),service.createJob(token,input)])
+    assert.equal(replay.id,job.id)
+    assert.equal((await service.balance(token)).reserved,1)
+    await service.runJob(job.id)
+    assert.equal((await service.getJob(token,job.id)).status,'succeeded')
+    broker.close()
+    broker=createLocalAudioBroker(brokerConfig)
+    service=serviceWith()
+    await service.runJob(job.id)
+    assert.deepEqual(await service.readOutput(token,job.id),bytes)
+    await assert.rejects(service.readOutput('incorrect-token',job.id),{code:'unauthenticated'})
+    const {rows:[old]}=await admin.query("SELECT state FROM cloud_ai.reference_uploads WHERE reference_id=$1",[reference.referenceId])
+    assert.equal(old.state,'deleted')
+    const {rows:[ledger]}=await admin.query(`SELECT count(*) FILTER (WHERE kind='capture')::int AS captures,
+       count(*) FILTER (WHERE kind='reserve')::int AS holds FROM cloud_ai.ledger_entries WHERE job_id=$1`,[job.id])
+    assert.deepEqual(ledger,{captures:1,holds:1})
+    assert.equal(launches,1)
+    await admin.query("UPDATE cloud_ai.consents SET status='revoked' WHERE consent_id='customer-consent'")
+    await service.sweep()
+    await service.sweep()
+    await assert.rejects(service.readOutput(token,job.id),{code:'output_unavailable'})
+    assert.equal((await admin.query('SELECT output_pending FROM cloud_ai.jobs WHERE job_id=$1',[job.id])).rows[0].output_pending,false)
+    assert.equal((await admin.query("SELECT has_table_privilege('cloud_ai_app','cloud_ai.ledger_entries','UPDATE') AS allowed")).rows[0].allowed,false)
+    await admin.query(`INSERT INTO cloud_ai.consents VALUES ('interrupted-consent','owner',$1,'voice-cloning',
+      'verified','synthetic',clock_timestamp()+interval '3 minutes')`,[hash])
+    await admin.query("INSERT INTO cloud_ai.reference_consent_scopes VALUES ('interrupted-consent',$1)",[requestDigest(assignment)])
+    const interrupted=serviceWith({...repository,async settle(){throw Error('synthetic backend outage')}})
+    const secondRef=await interrupted.authorizeReference(token,{consentId:'interrupted-consent',sha256:hash,
+      requestDigest:requestDigest(assignment)})
+    await interrupted.stageReference(token,secondRef.referenceId,bytes)
+    const secondJob=await interrupted.createJob(token,{...assignment,referenceId:secondRef.referenceId,
+      consentId:'interrupted-consent',idempotencyKey:'interrupted-transaction'})
+    await assert.rejects(interrupted.runJob(secondJob.id),/synthetic backend outage/)
+    const write=await repository.get({id:secondJob.id})
+    assert.equal(write.writeState,'closed')
+    const target={jobId:secondJob.id,owner:'owner',writeId:write.writeId,objectKey:write.objectKey}
+    broker.close()
+    broker=createLocalAudioBroker(brokerConfig)
+    service=serviceWith()
+    await assert.rejects(service.readOutput(token,secondJob.id),{code:'output_unavailable'})
+    await pause(1100)
+    await service.sweep()
+    await service.sweep()
+    await service.runJob(secondJob.id)
+    assert.deepEqual(await service.balance(token),{available:4,reserved:0})
+    const {rows:[interruptedLedger]}=await admin.query(`SELECT count(*) FILTER (WHERE kind='capture')::int AS captures,
+       count(*) FILTER (WHERE kind='release')::int AS releases FROM cloud_ai.ledger_entries WHERE job_id=$1`,[secondJob.id])
+    assert.deepEqual(interruptedLedger,{captures:0,releases:1})
+    assert.equal((await admin.query('SELECT output_pending FROM cloud_ai.jobs WHERE job_id=$1',[secondJob.id])).rows[0].output_pending,false)
+    assert.equal(launches,2)
+    // The fixture policy denies read after settlement failed even with the exact write identity.
+    await assert.rejects(broker.read(target),{code:'storage_forbidden'})
+    console.log('Passed storage-before-settlement interruption with PostgreSQL hold restoration and orphan cleanup')
+    console.log('Passed synthetic customer transaction with PostgreSQL, real child, encrypted broker, capture, retrieval and cleanup')
+  } finally {broker.close();await repository.close()}
 }
 
 function workerProcess(mode, assignment, workerId) {

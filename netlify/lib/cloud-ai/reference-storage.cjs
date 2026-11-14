@@ -32,7 +32,7 @@ function createReferenceStorage(storage, bounded, timeoutMs) {
   return {
     async put(record, audio, { sha256, remainingMs, signal }) {
       const target = referenceTarget(record)
-      const receipt = await io(abort => storage.put(target, audio, { signal: abort }),
+      const receipt = await io(abort => storage.put(target, audio, { signal: abort, sha256, expiresAt: record.expiresAt }),
         signal, Math.min(timeoutMs, remainingMs))
       if (!matches(receipt, target) || receipt.durable !== true || receipt.immutable !== true ||
         receipt.sha256 !== sha256) unavailable()

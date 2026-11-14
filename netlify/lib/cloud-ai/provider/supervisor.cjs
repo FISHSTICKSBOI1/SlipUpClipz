@@ -82,7 +82,7 @@ function createWorkerSupervisor({ channel, workerId, readReference, runtime,
           inspectWav(reference, { reference: true })
           if (digest(reference) !== assignment.referenceSha256) throw error('invalid_reference')
           if (abort.aborted || deadline <= now()) throw error('generation_stopped')
-          return runtime.run({ ...assignment, reference, workerId, epoch, signal: abort })
+          return runtime.run({ ...assignment, reference, workerId, epoch, fingerprint, signal: abort })
         }, deadline - now(), signal)
         inspectWav(value)
         if (!signal?.aborted && deadline > now()) wav = Buffer.from(value)

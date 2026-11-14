@@ -83,7 +83,9 @@ function memoryPort(repository) {
       if(status==='succeeded'&&ACTIVE.has(j.status))j.outputExpiresAt=outputExpiresAt
       finish(s,j,status,at,error);return view(j)
     }),
-    authorizeOutput: ({id,owner,at})=>tx(s=>{const j=owned(s,owner,id);if(j.status!=='succeeded'||j.outputExpiresAt<=at)fail('output_unavailable',410);if(!permission(s,j,at))fail('verified_permission_required',403)}),
+    authorizeOutput: ({id,owner,at})=>tx(s=>{const j=owned(s,owner,id);if(j.status!=='succeeded'||j.outputExpiresAt<=at)fail('output_unavailable',410);if(!permission(s,j,at))fail('verified_permission_required',403)
+      return {writeId:j.writeId,objectKey:`tmp/outputs/${id}/${j.writeId}`}
+    }),
     authorizeCleanup: ({id,kind,at})=>tx(s=>{
       const j=s.jobs.get(id);if(!j||ACTIVE.has(j.status))return null
       if(kind==='reference'){
