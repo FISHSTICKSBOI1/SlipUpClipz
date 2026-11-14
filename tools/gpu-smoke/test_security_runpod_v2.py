@@ -67,6 +67,7 @@ class Server:
             mock = fixtures.MockProvider()
             pod = mock.create(body)
             self.pod = {**pod,'cost':.89,'future_field':'ignored',
+                        'ssh':{'direct':{'host':'8.8.8.8','port':22022}},
                         'createdAt':getattr(self,'created_at',pod['createdAt'])}
             return 201,self.pod,'application/json'
         if path.startswith('/v2/pods/'):

@@ -152,7 +152,7 @@ class RunpodV2:
             raise ProviderError('invalid_pod')
         # Allow additional API fields, retaining only the ones needed locally.
         result = {field:value.get(field) for field in ('id','name','status','cloud','image','disk','dataCenterId',
-                  'ports','globalNetworking','mounts','gpu','env','createdAt','startedAt','entrypoint','cmd')}
+                  'ports','globalNetworking','mounts','gpu','env','createdAt','startedAt','entrypoint','cmd','ssh')}
         rate = value.get('cost')
         if type(rate) in (int,Decimal) and 0 < rate < 10000:
             result['compute_milliusd'] = int((rate*1000).to_integral_value(rounding=ROUND_CEILING)) if isinstance(rate,Decimal) else rate*1000

@@ -224,6 +224,13 @@ class Experiment:
             self.event(now,'create_dispatched')
             return {**manifest['pod'],'env':identity_environment(manifest,digest)}
 
+    def abandon_before_create(self):
+        with self.transaction():
+            row,_ = self.state()
+            if row['state'] == 'authorized':
+                self.db.execute("UPDATE run SET state='reconciliation_required', result=NULL")
+                self.event(self.timestamp(row),'approval_abandoned_before_create')
+
     def probe(self, provider, run_phase):
         try:
             row, manifest = self.state()
@@ -404,7 +411,7 @@ class Experiment:
                 'delete_deadline':row['started']+manifest['deadline_seconds'] if row['started'] is not None else None,
                 'operator_action':('Verify the exact experiment in the provider console, permanently delete it '
                                    'if present, and inspect queued requests and attached storage.')
-                                  if (row['state']=='reconciliation_required' or
+                                  if (row['state']=='reconciliation_required' and row['started'] is not None or
                                       row['state']=='deletion_uncertain' and row['pod_id'] is None) else None,
                 'pod_removal_confirmed':row['state']=='deletion_confirmed',
                 'worker_credentials_revoked':False,'execution_authorization_invalidated':False,

@@ -182,6 +182,82 @@ if the operator or emergency connection is unavailable.
 
 ## Final offline readiness review
 
+### Launch composition and pinned image
+
+The simulator uses `security_launch.rehearse` to validate the stored
+manifest and exact artifact bytes, arm the independent watchdog, obtain
+acknowledgement of the pre-create handoff, create once, and bind the exact
+allocation. It checks the trusted SSH fingerprint before transfer and
+feeds the two probe phases into the existing lifecycle and signed report.
+The HTTPS path is real loopback TLS. The SSH connection, transfer, and
+probe results in this composition are fixtures. Lost acknowledgements,
+watchdog restart and operator takeover are exercised by the companion
+loopback tests. The live gate stays disabled.
+
+The approved files preserve all three paths below under
+`/opt/slipup-security`. Verify hashes on the exact source bytes and again
+at destination before execution. The probe uses only Python's standard
+library, and the launcher requires Python 3.9 or newer for
+`Path.is_relative_to`. The host fixture needs the trusted management
+principal; the worker must run under the separate unprivileged UID in
+the reviewed isolation boundary. Do not run the worker as management.
+
+| Path relative to the staging root |
+| --- |
+| `tools/gpu-smoke/host_security_preflight.py` |
+| `tests/cloud-ai/linux-cgroup-fixture.py` |
+| `netlify/lib/cloud-ai/provider/linux-cgroup-launch.py` |
+
+Exact host command from that root:
+
+```sh
+/usr/bin/python3 -I -B /opt/slipup-security/tools/gpu-smoke/host_security_preflight.py host --cgroup-fixture /opt/slipup-security/tests/cloud-ai/linux-cgroup-fixture.py
+```
+
+The fixture resolves the helper relative to its own file, independent of
+the caller's directory. The worker uses the same absolute probe path with
+`worker --ipv4 <approved-v4> --ipv6 <approved-v6> --port <approved-port>`.
+Its only external executable is `/usr/bin/nvidia-smi`. Verify that exact
+path, `libcuda.so.1` access, necessary GPU device permissions and
+cgroup/procfs availability at the allocation. NVIDIA records
+`compute,utility` in the pinned image; driver components come from the
+runtime. [NVIDIA driver capabilities](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html)
+
+For the exact digest above, the public registry's Linux amd64 image
+configuration records CUDA 12.6.3 runtime packages. Its install history
+does not establish Python or OpenSSH server availability. The prior
+successful smoke path installed `openssh-server python3 util-linux`
+and configured SSH explicitly. This manifest disables provider SSH setup
+and supplies no replacement bootstrap. Do not approve the proposed
+no-install launch on this evidence. The smallest correction is a reviewed
+prebuilt CUDA derivative or verified provider image with Python, restricted
+SSH and required utilities already present. Prove the toolchain and
+non-root imports without GPU first. A new image needs a new digest and
+manifest. Only manifest and config metadata were retrieved for this
+review, with no image layers.
+
+### SSH trust procedure
+
+1. From authenticated management, record the exact Pod ID, run/digest
+   markers, region, image and current generation. Obtain the numeric
+   direct SSH endpoint from that Pod's exact REST v2 lookup.
+2. Obtain the per-run SSH Ed25519 public key independently. Either use a
+   reviewed bootstrap that provisions a pre-generated per-run host key
+   through a protected channel, or have the authorized operator inspect
+   the host key from the authenticated terminal for that exact Pod.
+   The current manifest requires a pre-bound fingerprint. If using
+   post-create inspection, review a separate authenticated binding before
+   automating it. Do not substitute a scanned key for that evidence.
+   Never place the host private key in the manifest or provider-readable
+   environment metadata.
+3. Compare the independent public key's SHA-256 fingerprint with the
+   approved pin. Write an exact endpoint/key `known_hosts` entry and use
+   strict checking, an explicit identity, batch mode and disabled
+   forwarding. Reject changes, including a replaced or restarted Pod.
+   Recheck Pod identity and generation before transfers and phases.
+   If no trusted bootstrap or independently authenticated terminal is
+   available, stop and terminate the exact Pod.
+
 **NOT READY — SPECIFIC BLOCKERS.** The loopback HTTPS adapter, watchdog
 restart, and independent operator takeover passed in simulation. The real
 transport remains source-disabled and the paid one-run launch path has no

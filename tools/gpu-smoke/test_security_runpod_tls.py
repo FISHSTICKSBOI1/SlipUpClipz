@@ -10,6 +10,10 @@ from datetime import datetime, timezone
 import json
 import time
 import threading
+import base64
+import hashlib
+from security_launch import rehearse, REMOTE_ROOT
+from security_experiment import sha256
 
 from security_runpod_v2 import ProviderError, RunpodV2, launch_fixture_watchdog, signed_report, verify_report
 import test_security_experiment as fixtures
@@ -75,6 +79,93 @@ subjectAltName=DNS:localhost
     def client(self, server, ca='ca', hostname='localhost'):
         return RunpodV2.https_fixture(server.http.server_port,'test-https',ca_file=self.path/(ca+'.pem'),
                                       hostname=hostname,timeout=.5)
+
+    def test_launch_composition_and_fail_closed_gates(self):
+        for mode in ('success','missing_handoff','not_ready','wrong_key','probe_failure',
+                     'wrong_image','missing_artifact','wrong_hash','expired','bad_approval'):
+            with self.subTest(mode=mode):
+                server=self.server()
+                f=fixtures.SecurityExperimentTests()
+                f.setUp()
+                self.addCleanup(f.doCleanups)
+                raw=b'\0\0\0\x0bssh-ed25519\0\0\0\x20'+b'a'*32
+                key='ssh-ed25519 '+base64.b64encode(raw).decode()
+                pin='SHA256:'+base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip('=')
+                manifest=f.manifest
+                manifest['network']['ssh_host_fingerprint']=pin
+                if mode=='wrong_image':
+                    manifest['pod']['image']+='bad'
+                    with self.assertRaises(ValueError):
+                        f.controller.plan(manifest)
+                    continue
+                alternate=f.file.with_name('composition.sqlite')
+                from security_experiment import Experiment
+                controller=Experiment(alternate,lambda:f.now)
+                watchdog=Experiment(alternate,lambda:f.now)
+                self.addCleanup(controller.close)
+                self.addCleanup(watchdog.close)
+                digest=controller.plan(manifest)
+                approval=dict(run_id=manifest['run_id'],digest=digest,expires_at=1250,
+                    balance_milliusd=894,auto_pay=False,auto_top_up=False,accepts_uncapped_cost=True,
+                    emergency_console=True,operator='fixture',quote_checked_at=f.now)
+                if mode=='expired':
+                    approval['expires_at']=f.now
+                if mode=='bad_approval':
+                    approval['digest']='0'*64
+                staging=Path(f.file.parent)/'staging'
+                for name,binary in f.artifacts.items():
+                    path=staging/name
+                    path.parent.mkdir(parents=True,exist_ok=True)
+                    if mode!='missing_artifact':
+                        path.write_bytes(binary if mode!='wrong_hash' else b'bad')
+                api=self.client(server)
+                phases=[]
+                testcase=self
+                class SSHFixture:
+                    def transfer(self,root,files,hashes):
+                        testcase.assertEqual(root,REMOTE_ROOT)
+                        testcase.assertEqual({k:sha256(v) for k,v in files.items()},hashes)
+                    def run(self,argv,*,cwd):
+                        testcase.assertEqual(cwd,REMOTE_ROOT)
+                        testcase.assertTrue(argv[3].startswith(REMOTE_ROOT+'/tools/'))
+                        phases.append(argv[4])
+                        if argv[4]=='host':
+                            testcase.assertEqual(argv[-1],REMOTE_ROOT+'/tests/cloud-ai/linux-cgroup-fixture.py')
+                            return {'cgroup_fixture':'passed' if mode!='probe_failure' else 'failed',
+                                    'euid':0,'provider_fence_proven':False}
+                        return {'euid':65534,'provider_fence_proven':False,
+                                'cuda':{'gpu_count':1,'allocated_bytes':1048576,'context_destroy_ack':True},
+                                'compute_processes':{'before':0,'during':1,'after':0},
+                                'egress':{'process':[1]*4,'child':[13]*4}}
+                def connect(host,port,known):
+                    testcase.assertEqual((host,port),('8.8.8.8',22022))
+                    testcase.assertTrue(known.startswith('[8.8.8.8]:22022 ssh-ed25519 '))
+                    return SSHFixture()
+                def wait(_):
+                    f.now+=10
+                    watchdog.tick(api)
+                audit=b'k'*32
+                presented = key if mode!='wrong_key' else 'ssh-ed25519 '+base64.b64encode(raw[:-1]+b'b').decode()
+                invoke=lambda:rehearse(controller,api,approval=approval,staging=staging,
+                    start_watchdog=lambda: watchdog.tick(api) if mode!='not_ready' else None,
+                    deliver_handoff=lambda _: mode!='missing_handoff',connect_ssh=connect,
+                    verified_key=presented,audit_key=audit,wait=wait)
+                if mode in ('missing_handoff','missing_artifact','wrong_hash','expired','bad_approval'):
+                    with self.assertRaises((ValueError,FileNotFoundError)):
+                        invoke()
+                    self.assertEqual(server.calls,[])
+                    continue
+                result=invoke()
+                self.assertTrue(verify_report(result,audit))
+                report=result['report']
+                if mode=='not_ready':
+                    self.assertEqual(server.calls,[])
+                    self.assertEqual(report['probe_outcome'],'inconclusive')
+                else:
+                    self.assertTrue(report['pod_removal_confirmed'])
+                    self.assertEqual(sum(call[0]=='POST' for call in server.calls),1)
+                    self.assertEqual(report['probe_outcome'],'local_observations_passed' if mode=='success' else 'inconclusive')
+                    self.assertEqual(phases,['host','worker'] if mode=='success' else ['host'] if mode=='probe_failure' else [])
 
     def test_certificate_and_handshake_failures_fail_closed(self):
         server = self.server()
