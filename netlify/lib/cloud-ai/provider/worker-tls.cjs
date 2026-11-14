@@ -31,7 +31,8 @@ function createTlsWorkerAuthenticator({lookup, now = Date.now}) {
         !uuid(credential?.id) || !uuid(credential.hostGeneration) ||
         !Buffer.isBuffer(credential.key) || credential.key.length !== 32 ||
         !Number.isSafeInteger(expiresAt) || now() < Date.parse(certificate.validFrom) || expiresAt <= now()) return null
-    return {id:credential.id,key:credential.key,expiresAt,hostGeneration:credential.hostGeneration}
+    return {id:credential.id,key:credential.key,expiresAt,hostGeneration:credential.hostGeneration,
+      credentialPin:pin}
   }
 }
 

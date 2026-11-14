@@ -1,0 +1,149 @@
+# RunPod synthetic security preflight
+
+## Decision
+
+Prepare a single Secure Cloud Pod with a separately authenticated supervisor.
+Customer deployment remains gated. RunPod documents custom images, Pod
+restart and deletion, SSH, and Secure Cloud placement. Its public Pod
+contract does not establish writable delegated cgroup v2, non-root placement
+authority, a provider-enforced egress policy, or process/CUDA cessation
+evidence independent of the Pod. Disabling Global Networking and closing
+published ports do not establish outbound denial. Earlier synthetic work on
+this project observed denied namespace creation and a CUDA incompatibility
+with the custom seccomp policy. Use the proposed Pod to measure the actual
+capabilities without enabling privileged mode or reusing the synthetic
+no-isolation inference path.
+[Pod creation](https://docs.runpod.io/api-reference-v2/pods/create-a-pod) ·
+[Pod lifecycle](https://docs.runpod.io/pods/manage-pods) ·
+[Global Networking](https://docs.runpod.io/pods/networking)
+
+## One-run proposal and approval gate
+
+- One on-demand Secure Cloud RTX 4090 with 24 GB VRAM, at least 35 GB listed
+  RAM, 32 GiB usable memory, and 4 vCPU. Prefer the previously used EU-RO-1
+  if the current quote and inventory qualify. Fix one region in the approval.
+- Use the existing pinned NVIDIA CUDA image
+  `nvidia/cuda@sha256:2c8193530ecc423e0f123d0c85b68a15d1395adcddabfc943e2523dbfde172e1`.
+  Use a 30 GB temporary container disk, zero persistent or network mounts,
+  no queued deployment, no Jupyter or global networking, and verified SSH
+  only. Verify the base has Python, the NVIDIA driver library and
+  `nvidia-smi` before proceeding. Do not do package installs during the pilot.
+- Transfer only `host_security_preflight.py`, `linux-cgroup-fixture.py` and
+  `linux-cgroup-launch.py`, preserving their repository-relative paths.
+  Generate and approve their SHA-256 manifest locally. No Qwen, audio, model
+  archives or production secrets.
+- Target 15 minutes total, stop probes and invoke deletion by minute 20,
+  verify deletion by minute 30. The approval maximum is one Pod at
+  **$1.00/hour all-in, no top-up and a $0.50 outlay ceiling**. At the public
+  $0.89/hour compute rate and the previous $0.004/hour 30 GB disk quote, 15
+  minutes is about $0.224 and 30 minutes is about $0.447 before applicable
+  fees. Verify current quote, minimum billing, transfer, taxes, balance and
+  auto-pay before asking for a run digest. No live quote was obtained.
+  Refuse launch if these costs cannot fit the ceiling. A watchdog and
+  time limit do not guarantee a provider-side financial cap during an
+  outage. If a provider-enforced $0.50 ceiling is mandatory and unavailable,
+  this is NO-GO. [RunPod public rates](https://www.runpod.io/pricing) ·
+  [Pod billing](https://docs.runpod.io/pods/pricing)
+- Before any spending, separately approve the exact fresh one-run digest,
+  regional quote, image, artifact hashes, nominated dual-stack canary,
+  automation deadlines and deletion procedure. Integrate this preflight
+  as a separate mode with the existing watchdog before minting a digest.
+  The existing smoke modes do not implement the proposed 20/30-minute
+  schedule.
+
+## Run order and stop conditions
+
+1. Record exact Pod ID, region, image, start marker and boot/generation
+   identity through trusted management. Arm an independent REST v2
+   watchdog before create and retain the authenticated console as a second
+   cleanup route. Verify pinned SSH and the isolated inventory.
+2. Run the host phase with the sibling cgroup fixture path.
+   `python3 -I -B tools/gpu-smoke/host_security_preflight.py host --cgroup-fixture tests/cloud-ai/linux-cgroup-fixture.py`
+   The helper needs a protected cgroup v2 subtree and a management
+   principal distinct from the inference UID. The fixture checks natural
+   exit, a detached child, cancellation, timeout, and helper death while an
+   independent observer sees the group populated. Missing delegation,
+   unstable membership or unreadable independent evidence stops the run.
+   Do not enable privileged mode or grant cgroup write access to inference.
+3. Establish a reachable operator-owned TCP/UDP canary on both IP families
+   from the management plane. Run the worker phase as the inference UID
+   inside the proposed network boundary with the nominated canary addresses
+   and port. Require egress failure in both the worker and child, no canary
+   receipt, and a trusted configuration inspection showing no routes or
+   external relay, mounted control socket, or writable cgroup interface.
+   The probe conservatively rejects ambiguous timeouts and unreachable
+   routes. A network-none namespace may return ENETUNREACH, in which case
+   independently inspect that namespace before designing an accepted test.
+4. The worker phase checks one visible device, driver CUDA context creation,
+   one MiB allocation, context destruction, and NVML process counts around a
+   killed CUDA child. GPU hardware is needed only for these checks. CPU can
+   establish process containment and exercise the network policy. Counts
+   measured inside the same container are diagnostic. Require a separate
+   observer on the exact GPU and generation to identify the CUDA process
+   and confirm resource release, including after cancellation. Repeat with
+   a controlled container restart and verify durable state and stale pin
+   rejection before admission. This restart sequence is manual in the
+   source-level plan.
+5. Terminate the exact Pod and confirm terminal status or lookup absence
+   plus empty paginated Pod and queued inventory for the run. Verify no
+   billable volumes, check the billing record, and use the independent
+   console if the watchdog cannot confirm cleanup. Successful API deletion
+   is evidence for resource cleanup, distinct from the independent proof
+   required to release customer execution occupancy.
+
+Fallback if capabilities fail: use a GPU VM with administrative control and
+an independently observable NVIDIA runtime, per-execution cgroups and
+provider or host-enforced egress policy. For an inference container with
+network disabled, keep the authenticated supervisor and private storage
+broker on the management side. Establish CUDA and isolation before shipping
+Qwen. Preserve the observations from the failed Pod and end the pilot.
+
+## Offline production integration
+
+Migration 004 is opt-in and additive. It records a unique worker per
+generation, the Pod and boot identities, enrollment and revocation
+timestamps, certificate pins and secret-manager references. Claim persists
+the generation with the existing job, execution, fingerprint and epoch.
+The controller rechecks certificate and generation under its existing
+serialization lock. Rotation retires the preceding pin in the same
+transaction. Invalidation does not release a running or unacknowledged slot.
+The read-only launch authorization check must be paired with the protected
+exclusive launcher intent and a durable revocation/stop barrier at the
+host to cover the check-to-exec race. Until absent or stopped evidence
+arrives, protect capacity and reject suspect results.
+
+The trusted enrollment service remains an integration gate. Have the
+supervisor generate its private key locally and submit a CSR only after
+attesting the exact Pod and launcher generation through a separate trusted
+management channel. Issue a short-lived client certificate from an isolated
+CA. Provision the frame secret independently through a scoped secret store,
+never through the worker image. Keep certificate and generation records for
+audit. An operator must corroborate host loss and revoke the generation.
+The trusted independent CUDA-release and permanent host-fence verifier,
+CA issuance, credential delivery, and least-privilege controller DB role
+are pending. Do not apply 004 to the existing database as part of this pilot.
+
+Keep private audio behind the broker. Use canonical job/reference names,
+single-part conditional writes with immutable version IDs, ownership-bound
+integrity receipts, and reauthorize reads after settlement. Before retry,
+query the exact version/write after an ambiguous PUT. Fence delayed writes
+before deleting every version and delete marker. If multipart is later
+enabled, track and abort every upload ID and verify complete version and
+upload inventories across pagination and eventual visibility. Test with
+private storage outages, expiry and restarts, including a write that lands
+after cancellation. Verify encryption and retention for replicas and backups
+separately. Local tombstones establish logical denial, not physical erasure.
+
+For Docker recovery, use the existing
+[recovery sequence](CLOUD_AI_CUSTOMER_READINESS.md#docker-recovery-handoff)
+after reaching the preferred 20 GiB free on D:. Confirm all existing image
+layers via a real no-pull start, then validate restricted networking and
+CUDA, run one synthetic Qwen WAV, verify its hash and inspect worker and
+temporary data cleanup. The manifest alone cannot establish readable layers.
+The security preflight has no dependency on that image.
+
+For later pricing, measure billed image pulls, cold starts and warm
+generation, idle residency, failures and retries, transfer and storage,
+and effective throughput at concurrency with cancellation and recovery.
+Use those results to model prepaid nonexpiring credit margins. This pilot
+does not establish customer prices or capacity.

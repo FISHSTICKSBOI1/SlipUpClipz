@@ -12,6 +12,10 @@ function transition(row, r, occupied, capacity) {
   if (row && row.jobId !== r.jobId) throw error('controller_identity_conflict')
   if (r.workerPrincipal && (p.workerId !== r.workerPrincipal ||
       (row?.owner && row.owner !== r.workerPrincipal))) throw error('controller_authentication')
+  if ((r.workerPrincipal || ['claim','start','finish'].includes(r.operation)) && row?.owner &&
+      (row.hostGeneration ?? null) !== (r.hostGeneration ?? null)) {
+    throw error('controller_stale_authorization')
+  }
   if (!row) {
     if (!['submit','cancel'].includes(r.operation)) return { row: null, reply: { state: 'unknown' } }
     row = { jobId:r.jobId, executionId:r.executionId, state:r.operation === 'cancel' ? 'absent_fenced' : 'accepted',
@@ -22,11 +26,13 @@ function transition(row, r, occupied, capacity) {
   } else if (r.operation === 'submit') throw error('controller_duplicate_execution')
   const next = { ...row }
   if (r.operation === 'claim' && next.state === 'accepted') {
-    if (p.fingerprint !== undefined && (!sha256(p.fingerprint) || p.fingerprint !== next.fingerprint)) {
+    if ((r.hostGeneration || p.fingerprint !== undefined) &&
+        (!sha256(p.fingerprint) || p.fingerprint !== next.fingerprint)) {
       throw error('controller_invalid_submission')
     }
     if (occupied >= capacity) throw error('controller_capacity')
     next.state='authorized'; next.owner=p.workerId; next.epoch=randomUUID(); next.until=at+5000
+    if (r.hostGeneration) next.hostGeneration=r.hostGeneration
   } else if (r.operation === 'start') {
     if (next.state !== 'authorized' || next.cancel || next.until <= at || p.epoch !== next.epoch || p.workerId !== next.owner) throw error('controller_stale_authorization')
     next.state='running'
@@ -60,7 +66,7 @@ function createController({ repository, clientKey, workerKey, authenticateWorker
   return Object.freeze({ transportSecurity:'in-process-only; verified TLS required before remote use',
     async exchange(role, frame, peer) {
       if(role!=='client'&&role!=='worker')throw error('controller_authentication')
-      let key=role==='client'?clientCredential:workerCredential, workerPrincipal, workerExpiresAt, hostGeneration
+      let key=role==='client'?clientCredential:workerCredential, workerPrincipal, workerExpiresAt, hostGeneration, credentialPin
       if(role==='worker' && authenticateWorker){
         let worker
         try { worker=await bounded(signal=>authenticateWorker(peer,{signal}),2000) }
@@ -72,6 +78,7 @@ function createController({ repository, clientKey, workerKey, authenticateWorker
         workerPrincipal=worker.id
         workerExpiresAt=worker.expiresAt
         hostGeneration=worker.hostGeneration
+        credentialPin=worker.credentialPin
       }
       const r=open(key,'request',frame)
       delete r.terminationReceiptId
@@ -97,7 +104,7 @@ function createController({ repository, clientKey, workerKey, authenticateWorker
       }
       let result
       // Only the transport verifier may establish a principal.
-      try { result=await bounded(()=>repository.apply({...r,workerPrincipal,at:now()}),5000) }
+      try { result=await bounded(()=>repository.apply({...r,workerPrincipal,hostGeneration,credentialPin,at:now()}),5000) }
       catch(e){throw error(/^controller_[a-z_]+$/.test(e?.code)?e.code:'controller_registry_unavailable')}
       return seal(key,'response',{requestId:r.requestId,executionId:r.executionId,jobId:r.jobId,payload:result})
     } })

@@ -55,7 +55,7 @@ test('mutual TLS rejects unregistered or revoked workers and preserves controlle
     const client=createChannel({controller,role:'client',key:clientKey})
     const job={jobId:randomUUID(),executionId:randomUUID()}
     await client('submit',job,{profileDigest:PROFILE_DIGEST,fingerprint:'a'.repeat(64)})
-    const {epoch}=await worker(first)('claim',job,{workerId:id})
+    const {epoch}=await worker(first)('claim',job,{workerId:id,fingerprint:'a'.repeat(64)})
     await assert.rejects(worker(first,outsider.cert)('status',job,{workerId:id}),{code:'controller_transport_unavailable'})
     await assert.rejects(worker(untrusted)('status',job,{workerId:id}),{code:'controller_transport_unavailable'})
     await assert.rejects(worker(outsider)('status',job,{workerId:id}),{code:'controller_authentication'})

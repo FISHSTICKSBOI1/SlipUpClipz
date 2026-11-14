@@ -6,7 +6,7 @@ const { createHash } = require('node:crypto')
 const { mkdirSync, readFileSync, realpathSync } = require('node:fs')
 const { resolve, basename } = require('node:path')
 const { setTimeout: pause } = require('node:timers/promises')
-const { fork } = require('node:child_process')
+const { fork, execFileSync } = require('node:child_process')
 const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
 const { migrationFiles } = require('../../netlify/lib/cloud-ai/pg/migrate.cjs')
 const { createControllerRepository } = require('../../netlify/lib/cloud-ai/pg/controller-repository.cjs')
@@ -122,6 +122,88 @@ async function main() {
   console.log('Passed migration history, checksum mismatch, rollback, replay, balance preservation, concurrent finalization, revocation, and expiry behind a lock')
   await supervisorRestart()
   await customerTransaction()
+  if(process.env.CLOUD_AI_TEST_OPENSSL)await hostGenerations()
+  else console.log('Skipped durable host enrollment fixture (CLOUD_AI_TEST_OPENSSL absent)')
+}
+
+async function hostGenerations() {
+  const {createWorkerGenerations}=require('../../netlify/lib/cloud-ai/pg/worker-generations.cjs')
+  const hostSql=readFileSync(resolve(__dirname,'../../db/cloud-ai/host-migrations/004_worker_generations.sql'),'utf8')
+  const file={version:'004_worker_generations.sql',sql:hostSql,checksum:digest(hostSql)}
+  await admin.query('BEGIN; SET LOCAL ROLE cloud_ai_migrator; SAVEPOINT before_004')
+  assert.equal(await apply(file),true)
+  await admin.query('ROLLBACK TO before_004')
+  assert.equal((await admin.query("SELECT to_regclass('cloud_ai.worker_generations') AS t")).rows[0].t,null)
+  assert.equal(await apply(file),true)
+  assert.equal(await apply(file),false)
+  await admin.query('COMMIT')
+  assert.equal((await admin.query("SELECT has_table_privilege('cloud_ai_app','cloud_ai.worker_certificates','SELECT') AS allowed")).rows[0].allowed,false)
+  const makeCert=name=>{
+    execFileSync(process.env.CLOUD_AI_TEST_OPENSSL,['req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256',
+      '-nodes','-days','2','-subj','/CN='+name,'-addext','basicConstraints=critical,CA:FALSE',
+      '-keyout',name+'.key','-out',name+'.pem'],{cwd:directory,stdio:'ignore',windowsHide:true,timeout:5000})
+    return readFileSync(resolve(directory,name+'.pem'))
+  }
+  const independent=new Client(options)
+  await independent.connect()
+  try {
+    const transaction=db=>async run=>{
+      await db.query('BEGIN; SET LOCAL ROLE cloud_ai_migrator')
+      try {const value=await run(db);await db.query('COMMIT');return value}
+      catch(e){await db.query('ROLLBACK');throw e}
+    }
+    const key=randomBytes(32), clientKey=randomBytes(32)
+    const registry=db=>createWorkerGenerations({transaction:transaction(db),resolveSecret:async()=>key})
+    const generation=registry(admin), restarted=registry(independent)
+    const workerId=randomUUID(), generationId=randomUUID(), bootId=randomUUID()
+    const assignment={generationId,workerId,podId:'pod_synthetic_01',bootId}
+    await generation.register(assignment)
+    await assert.rejects(restarted.register({...assignment,generationId:randomUUID(),workerId:randomUUID()}),{code:'23505'})
+    const enrollment={generationId,secretRef:'synthetic/key',expiresAt:Date.now()+60000}
+    const pin=await generation.enroll({...enrollment,certificate:makeCert('first-host')})
+    const makeController=db=>createController({clientKey,repository:createControllerRepository({
+      transaction:transaction(db),workerGenerations:true}),
+      authenticateWorker:async peer=>peer,verifyTermination:async()=>({receiptId:randomUUID()})})
+    const firstController=makeController(admin), secondController=makeController(independent)
+    const client=createChannel({controller:firstController,key:clientKey,role:'client'})
+    const bind=(controller,credential)=>createChannel({role:'worker',key,controller:{
+      exchange:(role,frame)=>controller.exchange(role,frame,credential)}})
+    const original=await restarted.lookup(pin)
+    const worker=bind(firstController,original)
+    const job={jobId:randomUUID(),executionId:randomUUID()}, fingerprint='a'.repeat(64)
+    await client('submit',job,{fingerprint,profileDigest:PROFILE_DIGEST})
+    await assert.rejects(worker('claim',job,{workerId}),{code:'controller_invalid_submission'})
+    const {epoch}=await worker('claim',job,{workerId,fingerprint})
+    assert.equal((await client('status',job)).hostGeneration,generationId)
+    await assert.rejects(worker('start',job,{workerId,epoch:randomUUID()}),{code:'controller_stale_authorization'})
+    const rotated=await restarted.enroll({...enrollment,certificate:makeCert('rotated-host'),replacesPin:pin})
+    assert.equal(await generation.lookup(pin),null)
+    await assert.rejects(worker('start',job,{workerId,epoch}),{code:'controller_authentication'})
+    const resumed=bind(secondController,await generation.lookup(rotated))
+    assert.equal((await resumed('start',job,{workerId,epoch})).state,'running')
+    const launch={...job,workerId,epoch,fingerprint,hostGeneration:generationId}
+    assert.equal(await restarted.authorizeLaunch(launch),true)
+    assert.equal(await restarted.authorizeLaunch({...launch,fingerprint:'b'.repeat(64)}),false)
+    assert.equal(await restarted.authorizeLaunch({...launch,hostGeneration:randomUUID()}),false)
+    await assert.rejects(resumed('start',job,{workerId,epoch}),{code:'controller_stale_authorization'})
+    await client('cancel',job)
+    assert.equal(await restarted.authorizeLaunch(launch),false)
+    assert.equal((await client('status',job)).state,'running')
+    await generation.invalidate(generationId)
+    assert.equal(await restarted.lookup(rotated),null)
+    await assert.rejects(resumed('finish',job,{workerId,epoch,state:'failed'}),{code:'controller_authentication'})
+    await assert.rejects(restarted.enroll({...enrollment,certificate:makeCert('invalidated-host')}),{code:'controller_authentication'})
+    const replacement={...assignment,generationId:randomUUID(),workerId:randomUUID(),bootId:randomUUID()}
+    await restarted.register(replacement)
+    const replacementPin=await generation.enroll({...enrollment,generationId:replacement.generationId,
+      certificate:makeCert('replacement-host')})
+    const successor=bind(secondController,await restarted.lookup(replacementPin))
+    const next={jobId:randomUUID(),executionId:randomUUID()}
+    await client('submit',next,{fingerprint,profileDigest:PROFILE_DIGEST})
+    await assert.rejects(successor('claim',next,{workerId:replacement.workerId,fingerprint}),{code:'controller_capacity'})
+    assert.equal((await client('status',job)).state,'running')
+    console.log('Passed 004 rollback/replay, durable enrollment, rotation, cancellation, stale credentials, and occupancy across PostgreSQL sessions')
+  } finally {await independent.end()}
 }
 
 function workerChannels(db, workerId, verifyTermination) {
