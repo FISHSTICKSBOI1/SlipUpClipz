@@ -59,6 +59,35 @@ class CgroupTest(unittest.TestCase):
             self.assertEqual(process.returncode,1)
             self.assertEqual(output+receipt,b'')
 
+    def test_unprivileged_worker_cannot_open_cgroup_controls(self):
+        root = Path('/sys/fs/cgroup') / ('slipupclipz-test-' + uuid.uuid4().hex)
+        root.mkdir(mode=0o700)
+        worker = f"""
+import os
+from pathlib import Path
+status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
+assert os.getuid() == 65534 and not os.getgroups()
+assert int(status['CapEff'], 16) == 0 and status['NoNewPrivs'].strip() == '1'
+cgroup = Path('/sys/fs/cgroup' + Path('/proc/self/cgroup').read_text().strip().split('::', 1)[1])
+assert cgroup.parent == Path({str(root)!r})
+for control in (cgroup / 'cgroup.procs', cgroup / 'cgroup.kill', cgroup.parent / 'cgroup.procs'):
+    try:
+        fd = os.open(control, os.O_WRONLY)
+    except PermissionError:
+        continue
+    os.close(fd)
+    raise SystemExit(44)
+"""
+        try:
+            with tempfile.TemporaryDirectory() as temp, self.launch(root, Path(temp) / 'stop', worker) as process:
+                _, receipt = process.communicate(timeout=10)
+                proof = json.loads(receipt)
+                self.assertEqual(proof['outcome'], 'exited')
+                self.assertEqual(proof['exitCode'], 0)
+                self.assertEqual(proof['active'], 0)
+        finally:
+            root.rmdir()
+
     def test_lost_helper_leaves_occupied_group_and_no_receipt(self):
         root = Path('/sys/fs/cgroup') / ('slipupclipz-test-' + uuid.uuid4().hex)
         root.mkdir(mode=0o700)

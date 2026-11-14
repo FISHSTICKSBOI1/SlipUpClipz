@@ -17,7 +17,78 @@ no-isolation inference path.
 [Pod lifecycle](https://docs.runpod.io/pods/manage-pods) ·
 [Global Networking](https://docs.runpod.io/pods/networking)
 
-## One-run proposal and approval gate
+## Draft image replacement and SSH bootstrap
+
+Prefer RunPod's public `runpod/base:2.1.0-cuda1281-ubuntu2404`,
+pinned as
+`runpod/base@sha256:0fd697164728f7a772f191d1185bc0bc425bdad2f1598b37d37a5ce3c132ef3b`.
+This is a draft replacement. The current simulator allowlist remains on
+the original image and rejects the replacement. Review and issue a fresh
+manifest before changing the allowlist. No live manifest was issued.
+
+The public OCI manifests and configuration establish Linux amd64,
+compressed layer sizes, and package installation history. The last
+column uses a 3× planning scenario in decimal GB. Extraction was not
+measured and host pull/unpack space is distinct from Pod writable disk.
+
+| Option | Publisher, tag and Linux amd64 digest | Build evidence | Compressed / 3× |
+| --- | --- | --- | --- |
+| PyTorch | RunPod, `runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404`, `sha256:4d1721e62b56d345c83b4fd6090664be6daf9312caab5b2e76f23d8231941851` | CUDA 12.8.1, Python 3.12, OpenSSH. RunPod reports Python 3.12.3 and working CUDA with this tag on a 4090. | 10.56 / 31.69 GB |
+| RunPod base | RunPod, `runpod/base:2.1.0-cuda1281-ubuntu2404`, preferred digest above | CUDA 12.8.1, Python 3.12 and OpenSSH. Build history removes host keys. | 6.63 / 19.89 GB |
+| Custom derivative | Proposed SlipUpClipz image derived from NVIDIA `12.6.3-runtime-ubuntu24.04`, base digest `sha256:2c8193530ecc423e0f123d0c85b68a15d1395adcddabfc943e2523dbfde172e1`. No derived tag or digest exists. | CUDA 12.6.3 base. A derivative would pin Python, OpenSSH and account-management packages at build time. | Base 1.53 / 4.59 GB, derivative unmeasured |
+
+Both RunPod images default to NVIDIA's entrypoint and `/start.sh`, with
+root startup. RunPod's startup reads `PUBLIC_KEY`, creates missing host
+keys and can launch Nginx. Current startup gates Jupyter on explicit
+settings, but the older PyTorch image's embedded script was not executed.
+Neither stock startup is approved for the security pilot. CUDA 12.8.1
+needs an updated placement filter of at least 12.8 and a host driver that
+initializes the image successfully. NVIDIA's runtime mounts CUDA driver
+libraries with the compute capability and NVML/`nvidia-smi` with utility.
+Neither driver access nor the exact diagnostic binary path is proven on the
+candidate Pod. 30 GB is plausible for the base, with actual headroom still
+unverified. PyTorch adds 3.93 GB of compressed layers that the probe does not
+use. Pull time and cache state remain unknown.
+[RunPod base source](https://github.com/runpod/containers/blob/base-v2.1.0/official-templates/base/Dockerfile) ·
+[RunPod PyTorch image notes](https://github.com/runpod/runpod-plugins-official/blob/main/plugins/runpod/skills/runpod-templates/reference/pytorch.md) ·
+[RunPod startup](https://github.com/runpod/containers/blob/main/container-template/start.sh) ·
+[NVIDIA driver capabilities](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/docker-specialized.html)
+
+Keep NVIDIA's entrypoint and propose `/bin/sleep infinity` as the CMD.
+Expose only `22/tcp`. Keep provider SSH and Jupyter startup disabled.
+Verify that an independently authenticated root management channel still
+works with this override. From that exact Pod's authenticated management
+channel, run the reviewed `security_ssh_bootstrap.py` with one dedicated
+operator Ed25519 public key on stdin. No keys go in provider environment
+metadata. The bootstrap generates a fresh ephemeral host key, validates
+its config with `sshd -t`, prints only the host public key, and starts
+foreground sshd for the unprivileged `slipup-pilot` account. It disallows
+root login, password auth, TTY and forwarding. It refuses to reuse its
+state directory. It does not install packages or start HTTP services.
+
+Bind the returned public key to the exact authenticated Pod ID, direct
+endpoint and generation before SSH. Use a dedicated local client key and
+strict known-hosts checking. Reject a new key, endpoint or generation and
+terminate that run. Never accept a scanned key as independent evidence.
+Keep the operator SSH UID separate from the inference UID. Trusted
+management verifies and promotes staged files into the root-owned probe
+directory. The inference UID must have no access to management sockets
+and must be unable to change cgroup membership or network policy.
+[Direct SSH requirements](https://docs.runpod.io/pods/configuration/use-ssh)
+
+The current manifest requires the fingerprint before create, while
+the draft bootstrap reveals it after create. A reviewed one-time
+authenticated post-create binding to the manifest and Pod generation is
+required before use. Verify that a management channel can provide that
+key with the stock startup bypassed. If either fails, abort. Runtime
+`sshd` validation, locked-account PAM login, absence of other listeners,
+non-root Python imports and the actual NVIDIA device mounts still need
+checking. The installed WSL distro lacks sshd, so the draft daemon
+execution was mocked. Its real cgroup fixture verified dropped capabilities,
+cleared groups, `no_new_privs`, and denied write access to its own and its
+parent's cgroup controls. Egress policy ownership remains a provider gate.
+
+## Existing simulator configuration and approval gate
 
 - One on-demand Secure Cloud RTX 4090 with 24 GB VRAM, at least 35 GB listed
   RAM, 32 GiB usable memory, and 4 vCPU. Prefer the previously used EU-RO-1
@@ -275,8 +346,8 @@ issued. Region is provisionally EU-RO-1. Its availability, checkout quote,
 dual-stack canary and SSH host fingerprint remain unresolved.
 
 - One Secure Cloud RTX 4090, 24 GB VRAM, at least 35 GB listed RAM and
-  4 vCPU. Require 32 GiB usable on the allocated host. Use the NVIDIA CUDA
-  digest above, 30 GB temporary disk and no persistent volumes. Only
+  4 vCPU. Require 32 GiB usable on the allocated host. Review the RunPod
+  base replacement digest above. Use 30 GB temporary disk and no persistent volumes. Only
   pinned SSH and the approved synthetic canary are in scope.
 - Target 15 minutes. Begin cleanup by minute 20 or earlier on identity,
   capability, probe, rate, connectivity, or supervision failure.
@@ -291,8 +362,13 @@ dual-stack canary and SSH host fingerprint remain unresolved.
 | Probe artifact | SHA-256 |
 | --- | --- |
 | `host_security_preflight.py` | `de72a30f7396cd029828563d760c6098790ccd13aba09dd3ef67780eedf3b546` |
-| `linux-cgroup-fixture.py` | `d0e91c62602f54817f62e583195182b025fe0c0ac92bcdeae0e2876917f4d51e` |
+| `linux-cgroup-fixture.py` | `d7ea70106e1d6e4f8827410212a820dc862b5cc9a601df0b583a40471540ce92` |
 | `linux-cgroup-launch.py` | `deae07d4fff97d9c29e14883734e9e1643a433c93b50737ce78abe7576e5400e` |
+
+Draft bootstrap SHA-256
+`b9f9302050255ca1dab626bf1843ef81b793763d26a05c92295e390c512a5f4b`.
+Bind the file and exact startup command into the reviewed replacement
+manifest. The existing probe invocation and staging paths apply.
 
 | Provider capability | Required observation |
 | --- | --- |
