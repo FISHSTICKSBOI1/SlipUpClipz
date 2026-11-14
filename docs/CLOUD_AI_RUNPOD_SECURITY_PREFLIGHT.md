@@ -46,10 +46,68 @@ no-isolation inference path.
   [Pod billing](https://docs.runpod.io/pods/pricing)
 - Before any spending, separately approve the exact fresh one-run digest,
   regional quote, image, artifact hashes, nominated dual-stack canary,
-  automation deadlines and deletion procedure. Integrate this preflight
-  as a separate mode with the existing watchdog before minting a digest.
-  The existing smoke modes do not implement the proposed 20/30-minute
-  schedule.
+  automation deadlines and deletion procedure. The mock-only runner now
+  implements the 20/30-minute schedule. The live transport and independent
+  watchdog process launcher must be connected and tested before minting a
+  real approval digest. Older smoke modes have different deadlines.
+
+| Elapsed | Estimate at $0.894/hour |
+| --- | ---: |
+| 10 minutes | $0.149 |
+| 15 minutes | $0.224 |
+| 20 minutes | $0.298 |
+| 25 minutes | $0.373 |
+| 30 minutes | $0.447 |
+| 40 minutes | $0.596 |
+
+The example includes $0.890/hour compute and $0.004/hour temporary disk,
+plus zero configured persistent storage. The estimate excludes unconfirmed
+taxes or fees. Confirm transfer and storage charges in the actual checkout.
+The provider requires available credits for at least one hour of the chosen
+configuration, so the example minimum balance is $0.894 before extra
+charges even though the expected usage is lower. Confirm the console
+balance, auto-pay off, final quote and ability to delete through the console
+with the account owner. [Pod pricing](https://docs.runpod.io/pods/pricing)
+
+The old `--terminate-after` and `--stop-after` flags are unsuitable.
+RunPod's tooling repository states the backend never enforced them, and
+the CLI release log records their removal. No provider-side deletion
+timer is established for this REST v2 path.
+[RunPod tooling guidance](https://github.com/runpod/runpod-plugins-official/blob/main/plugins/runpod/skills/runpodctl/SKILL.md) ·
+[CLI releases](https://github.com/runpod/runpodctl/releases)
+
+## Offline watchdog and approval contract
+
+`security_experiment.py` stores a single reviewed canonical manifest and
+digest per protected SQLite journal. The explicit approval expires and is
+consumed before the only create call. Artifact bytes and watchdog source
+are checked before create. The generated name includes the run ID and the
+returned Pod ID becomes immutable. The journal must remain outside the Pod
+under an OS account trusted to authorize the experiment. It contains
+references and a public SSH fingerprint, with no secrets. Protect the
+journal against replacement, offline edits and restore from backups.
+
+The separate watchdog loop opens the same journal and records sanitized
+observations independently of the probe. It can recover a possibly
+successful create from a unique, matching inventory entry. It never
+retries creation or restarts the probe. It begins cleanup on failure,
+unexpected disappearance, or at minute 20. It reconciles an exact Pod
+lookup, complete inventory and residual checks in two spaced observations.
+At minute 30 it records unresolved cleanup as requiring a console operator.
+Provider resource deletion remains distinct from authoritative GPU execution
+fencing. The mock process test resumes across a separate OS process. It
+does not prove survival if the local computer loses power or network access.
+
+The next adapter must use bounded REST v2 operations and paginated Pod,
+queue and volume inventories with a fail-closed identity check. Bind a
+distinct watchdog credential reference, startup/required liveness and
+restart supervision outside the controller and Pod, validate the pinned
+SSH key and actual boot identity, and capture independent proof of
+canary reachability and denial. The probe's local boot and namespace hashes
+are correlation hints. They do not attest host ownership. Verify fresh
+allocated quote and verify the exact file bytes again at transfer.
+The current dry run handles provider replies entirely in a fixture and
+defines no command path that contacts RunPod.
 
 ## Run order and stop conditions
 

@@ -2,6 +2,7 @@
 import argparse
 import ctypes as ct
 import errno
+import hashlib
 import ipaddress
 import json
 import os
@@ -63,6 +64,14 @@ def worker_egress(ip, port):
     return results
 
 
+def local_identity():
+    boot = Path('/proc/sys/kernel/random/boot_id').read_bytes().strip()
+    namespaces = [os.readlink('/proc/self/ns/' + name) for name in ('pid','mnt','net')]
+    # Correlation hints only. A measurement in the Pod is not attestation.
+    return {'boot_sha256':hashlib.sha256(boot).hexdigest(),
+            'namespaces_sha256':hashlib.sha256(json.dumps(namespaces).encode()).hexdigest()}
+
+
 def main():
     parser = argparse.ArgumentParser()
     phases = parser.add_subparsers(dest='phase', required=True)
@@ -78,7 +87,8 @@ def main():
             raise RuntimeError('cgroup_fixture_failed')
         status = dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
         print(json.dumps({'cgroup_fixture':'passed','euid':os.geteuid(),
-                          'capabilities':status['CapEff'].strip(),'provider_fence_proven':False}))
+                          'capabilities':status['CapEff'].strip(),'identity':local_identity(),
+                          'provider_fence_proven':False}))
         return 0
     if os.geteuid() == 0:
         parser.error('worker phase requires an unprivileged user')
@@ -119,7 +129,7 @@ def main():
                     process.kill()
                 process.wait(timeout=5)
         after = gpu_inventory()
-    print(json.dumps({'euid':os.geteuid(), 'cuda':cuda_report,
+    print(json.dumps({'euid':os.geteuid(), 'cuda':cuda_report,'identity':local_identity(),
                       'compute_processes':{'before':before,'during':during,'after':after},
                       'egress':{'process':own,'child':child},'provider_fence_proven':False}))
     return int(before != 0 or during != 1 or after != 0)
