@@ -6,8 +6,16 @@ const { createHash } = require('node:crypto')
 const { readFileSync, realpathSync } = require('node:fs')
 const { resolve, basename } = require('node:path')
 const { setTimeout: pause } = require('node:timers/promises')
+const { fork } = require('node:child_process')
 const { Client } = require('../../netlify/lib/cloud-ai/node_modules/pg')
 const { migrationFiles } = require('../../netlify/lib/cloud-ai/pg/migrate.cjs')
+const { createControllerRepository } = require('../../netlify/lib/cloud-ai/pg/controller-repository.cjs')
+const { createController, createChannel } = require('../../netlify/lib/cloud-ai/provider/controller.cjs')
+const { createWorkerSupervisor } = require('../../netlify/lib/cloud-ai/provider/supervisor.cjs')
+const { digest, PROFILE_DIGEST } = require('../../netlify/lib/cloud-ai/provider/profile.cjs')
+const { MODEL } = require('../../netlify/lib/cloud-ai/service.cjs')
+const { wav } = require('./fixtures.cjs')
+const { randomBytes, randomUUID } = require('node:crypto')
 
 const [port, directory] = process.argv.slice(2)
 assert.match(basename(directory), /^slipupclipz-003-test-[0-9a-f]{32}$/)
@@ -111,7 +119,82 @@ async function main() {
   await admin.query('COMMIT')
   assert.equal(await pending, false)
   console.log('Passed migration history, checksum mismatch, rollback, replay, balance preservation, concurrent finalization, revocation, and expiry behind a lock')
+  await supervisorRestart()
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1 })
+function workerChannels(db, workerId) {
+  const clientKey=randomBytes(32), key=randomBytes(32)
+  const repository=createControllerRepository({async transaction(run){
+    await db.query('BEGIN')
+    try { const value=await run(db);await db.query('COMMIT');return value }
+    catch(error){await db.query('ROLLBACK');throw error}
+  }})
+  const controller=createController({repository,clientKey,
+    authenticateWorker:async()=>({id:workerId,key,expiresAt:Date.now()+30000})})
+  return {client:createChannel({controller,key:clientKey,role:'client'}),
+    worker:createChannel({controller,key,role:'worker'})}
+}
+
+function workerProcess(mode, assignment, workerId) {
+  return new Promise((resolve, reject)=>{
+    const child=fork(__filename,[port,directory,mode],{stdio:['ignore','inherit','inherit','ipc'],timeout:12000})
+    let report
+    child.once('message',message=>{report=message})
+    child.once('error',reject)
+    child.once('exit',(code,signal)=>{
+      if (mode==='crash' && code===73) return resolve()
+      if (code===0 && report) return resolve(report)
+      reject(Error(`scratch supervisor child failed (${code ?? signal})`))
+    })
+    child.send({assignment,workerId})
+  })
+}
+
+async function supervisorRestart() {
+  const workerId=randomUUID(), {client}=workerChannels(admin,workerId)
+  const assignment={jobId:randomUUID(),executionId:randomUUID(),owner:'owner',
+    text:'Synthetic line.',refText:'Synthetic sample.',referenceSha256:digest(wav()),
+    deadline:Date.now()+12000,language:'English',model:MODEL}
+  await client('submit',assignment,{profileDigest:PROFILE_DIGEST,
+    fingerprint:digest(JSON.stringify([assignment.owner,assignment.referenceSha256,assignment.text,assignment.refText]))})
+  await workerProcess('crash',assignment,workerId)
+  const pending=await client('status',assignment)
+  assert.equal(pending.state,'running')
+  assert.equal(pending.owner,workerId)
+  const uncertain=await workerProcess('uncertain',assignment,workerId)
+  assert.equal(uncertain.error,'controller_termination_unverified')
+  assert.equal((await client('status',assignment)).state,'running')
+  const result=await workerProcess('recover',assignment,workerId)
+  assert.equal(result.state,'failed')
+  assert.equal(result.epoch,pending.epoch)
+  const recovered=await workerProcess('recover',assignment,workerId)
+  assert.deepEqual(recovered,result)
+  assert.equal((await client('status',assignment)).receiptId,result.receiptId)
+  console.log('Passed supervisor process crash, persistent occupancy, recovery and durable receipt replay')
+}
+
+async function child(mode,{assignment,workerId}) {
+  const db=new Client(options)
+  await db.connect()
+  try {
+    const {rows:[identity]}=await db.query("SELECT current_setting('data_directory') AS path, current_user AS role")
+    assert.equal(realpathSync(identity.path),realpathSync(directory))
+    assert.equal(identity.role,'scratch_admin')
+    await db.query('SET ROLE cloud_ai_migrator')
+    const {worker:channel}=workerChannels(db,workerId)
+    const supervisor=createWorkerSupervisor({workerId,channel,readReference:async()=>wav(),runtime:{
+      async run(){if(mode==='crash')process.exit(73);throw Error('recovery tried to launch')},
+      async stopAndFence(binding){return {...binding,exited:mode==='recover',fenced:mode==='recover'}},
+    }})
+    if(mode==='crash')throw Error(await supervisor.run(assignment))
+    try {
+      const {receipt}=await supervisor.recover(assignment)
+      process.send({state:receipt.state,epoch:receipt.epoch,receiptId:receipt.receiptId})
+    } catch(error) { process.send({error:error.code}) }
+  } finally { await db.end() }
+}
+
+if (process.argv[4]) process.once('message',message=>child(process.argv[4],message)
+  .catch(error=>{console.error(error);process.exitCode=1}).finally(()=>process.disconnect()))
+else main().catch(error => { console.error(error); process.exitCode = 1 })
   .finally(() => Promise.allSettled(clients.map(client => client.end())))

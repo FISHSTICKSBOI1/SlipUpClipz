@@ -114,19 +114,23 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
       const wav=await bounded(async signal=>{
         const result=await provider.generate({jobId:id,executionId:job.executionId,owner:job.owner,referenceId:job.referenceId,referenceSha256:job.referenceSha256,text:job.text,refText:job.refText,language:'English',model:MODEL,deadline:job.runUntil,signal,
           onProgress:async progress=>{if(progress?.executionId===job.executionId&&progress.disposition==='in_progress'&&port.recordProgress)await port.recordProgress({id,executionId:job.executionId,at:now()})}})
+        const bytes=result?.wav instanceof Uint8Array ? Buffer.from(result.wav) : null
         if(!await acknowledgeProvider(id,result?.completion))fail('provider_completion_unverified')
         if(result.completion.disposition==='absent_fenced')fail('generation_stopped')
-        if(result.completion.evidence && (!(result.wav instanceof Uint8Array) ||
-          result.completion.evidence.resultSha256!==createHash('sha256').update(result.wav).digest('hex')))fail('provider_output_unverified')
+        if(result.completion.evidence && (!bytes ||
+          result.completion.evidence.resultSha256!==createHash('sha256').update(bytes).digest('hex')))fail('provider_output_unverified')
         if(!ACTIVE.has((await port.get({id})).status))await cleanup(id)
-        return result.wav
+        return bytes
       },job.runUntil-now(),'provider_timeout',controller.signal)
       require('./wav.cjs').inspectWav(wav)
       const outputExpiresAt=now()+policy.outputTtlMs
-      const write=await port.beginWrite({id,policy,at:now()})
+      const resultSha256=createHash('sha256').update(wav).digest('hex')
+      const write=await port.beginWrite({id,policy,at:now(),resultSha256})
       await bounded(async signal=>{
-        const receipt=await media.putOutput(id,wav,outputExpiresAt,{writeId:write.id,objectKey:write.objectKey,owner:job.owner,signal})
-        if(receipt?.writeId!==write.id||receipt.durable!==true||receipt.closed!==true)fail('invalid_storage_receipt')
+        const receipt=await media.putOutput(id,wav,outputExpiresAt,{writeId:write.id,objectKey:write.objectKey,owner:job.owner,resultSha256,signal})
+        if(receipt?.writeId!==write.id||receipt.durable!==true||receipt.closed!==true||
+          (referenceStorage&&(receipt.sha256!==resultSha256||receipt.objectKey!==write.objectKey||
+            receipt.owner!==job.owner)))fail('invalid_storage_receipt')
         if(await port.closeWrite({id,writeId:write.id,at:now()}))await cleanup(id)
       },write.until-now(),'storage_timeout',controller.signal)
       await port.settle({id,status:controller.signal.aborted?'failed':'succeeded',writeId:write.id,outputExpiresAt,at:now(),error:controller.signal.aborted?'generation_stopped':undefined})

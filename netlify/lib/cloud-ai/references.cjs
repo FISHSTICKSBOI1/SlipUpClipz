@@ -52,12 +52,13 @@ function createReferences({ port, storage, principal, bounded, now, policy }) {
       await port.retireReference({ owner, referenceId: identifier(referenceId), at: now() })
     },
     async readReferenceForExecution(input) {
-      const r = await port.referenceForExecution({ ...input, at: now() })
+      const request = { ...input, sha256: input.sha256 ?? input.referenceSha256 }
+      const r = await port.referenceForExecution({ ...request, at: now() })
       if (!r) fail('verified_permission_required', 403)
       const bytes = await objects.read(r, { signal: input.signal })
       inspectWav(bytes, { reference: true })
       if (digest(bytes) !== r.sha256 || input.signal?.aborted ||
-        !await port.referenceForExecution({ ...input, at: now() })) fail('verified_permission_required', 403)
+        !await port.referenceForExecution({ ...request, at: now() })) fail('verified_permission_required', 403)
       return bytes
     },
     cleanup: objects.erase,

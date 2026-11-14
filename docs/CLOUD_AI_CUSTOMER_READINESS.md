@@ -13,7 +13,7 @@ Committed code includes the desktop preview, restricted IPC, HTTPS transport,
 encrypted restart recovery, PostgreSQL ledger, and private-reference contracts.
 Migration 002 is tracked. This checkpoint includes the simulation controller,
 smoke runner and their relevant source and tests. The pre-existing
-controller database repository, migration wrapper and long-running durability
+controller migration wrapper and long-running durability
 harness remain outside this checkpoint. Audio, runtime bundles, keys, caches,
 and unrelated Store packaging changes remain outside the checkpoint. Website
 worktrees and release branches are independent.
@@ -89,6 +89,129 @@ assignments require supervisor integration. Cancellation must terminate the
 process/container and verify exit, including child processes. The Python audit
 hook adds defense in depth. Deployment requires an independently verified OS
 network boundary.
+
+### Local Docker build result
+
+Docker Desktop 4.99.0 installed per-user from Docker's signed installer. The
+installer SHA-256 matched Docker's release checksum. Engine 29.9.3 and
+BuildKit 0.34.2 started on WSL2 using the new Docker data disk on D:.
+
+The original image check failed during imports under an unnamed UID. Adding a
+named unprivileged account fixed the check. BuildKit verified the pinned model
+files and imported the locked runtime under UID 10001 with networking disabled.
+The image manifest was `sha256:cd1e5fb1a5259426772ea88bee853f7d0a46ee131e7bc4297fdc02ccc35093d0`.
+Docker reported 7,534,455,995 bytes and local index
+`sha256:c4ba7909f7e6e5ece6388a900e3c7a65e52181c7dce4e46a475a45d89f95a4fa`.
+The index includes the build attestation. No registry or standalone archive was
+used.
+
+The final unpack did not finish. D: ran low on space, WSL logged disk I/O
+errors, and Docker could not reopen its data device after a Docker-only restart.
+The validation attempt timed out at container startup. CUDA, inference, egress
+and normal shutdown still need a successful local run. Reclaim additional disk
+headroom and obtain approval for a WSL-wide restart before attempting recovery.
+Preserve the existing Docker data disk and original pinned archives.
+
+### Docker recovery handoff
+
+With Docker and WSL stopped, recheck actual host free space using
+`[IO.DriveInfo]::new('D').AvailableFreeSpace / 1GB`. At least 20 GiB is
+the preferred headroom for a single controlled recovery attempt. Stop if
+Windows reports recurring storage faults or the host volume approaches full
+again. Start Docker Desktop normally and use the `desktop-linux` context.
+
+1. Run `docker --context desktop-linux version`, then
+   `docker --context desktop-linux image ls --tree` and
+   `docker --context desktop-linux buildx du`. Confirm the existing image
+   digest and preserve the cache.
+2. Run the synthetic validator against the existing local tag with an unused
+   output directory on D:. It uses `--pull=never`.
+
+   ```powershell
+   $cli = Join-Path $env:LOCALAPPDATA 'Programs/DockerDesktop/resources/bin/docker.exe'
+   $output = 'D:/SlipUpClipz-Qwen-Container-Recovery-' + [guid]::NewGuid().ToString('N')
+   & ./ai/.venv/Scripts/python.exe -B tools/gpu-smoke/validate_worker_container.py slipupclipz-qwen:a4c78cf4-local1 $output --docker $cli --gpu
+   ```
+
+3. Monitor host free space and Docker's WSL kernel errors during first
+   startup. If extraction repeats the incomplete-deflate error with healthy
+   storage and headroom, stop. The manifest can remain readable even when
+   a compressed layer is damaged. No standalone OCI archive exists for
+   re-import. Review a targeted rebuild from verified inputs and usable cache
+   before approving further large writes.
+
+Once Docker responds, run the synthetic-only validator with a fresh output
+directory. It checks the loaded image, independently verifies the generated
+WAV, and uses exact-name cleanup for its own test containers.
+
+## Worker identity and settlement contract
+
+Production transport should authenticate the supervisor with short-lived
+workload credentials. Bind requests to job ID, execution ID, controller epoch,
+worker identity, profile digest, input digest and deadline. The supervisor
+checks current authorization before retrieving the exact private object.
+Credentials belong to the supervisor and storage broker. The inference
+subprocess receives only validated inputs and a writable scratch mount.
+
+Persist the terminal execution receipt under the controller's existing
+execution identity after verifying process exit and fencing further starts.
+The receipt should include outcome and, on success, the independently computed
+WAV hash. Treat a lost response, expired lease or provider cancel acknowledgement
+as uncertain until the controller obtains trustworthy termination evidence.
+The existing simulation now enforces the stored output digest at write
+admission, including after a conflicting replay. A production signing or
+identity provider and a durable supervisor remain to be implemented.
+
+The controller now also accepts an injected worker credential verifier for
+offline testing. Its verified principal must match the worker ID in the
+request and the recorded owner of any assigned execution. Request expiry
+cannot exceed credential expiry. Bind the verifier to the authenticated
+transport peer. Keep simulation receipts in the simulation trust domain.
+Cursor's UI and rewards integration should consume the existing customer job
+and balance interfaces. Worker credentials, receipts and storage writes stay
+within the backend.
+
+The offline supervisor uses the same controller, checks the assignment
+fingerprint and pinned profile, and requires a committed start acknowledgement
+for the assigned worker and epoch before launch. It reads and hashes the
+authorized reference and validates the generated WAV before finishing.
+Termination evidence must come from a trusted runtime that confirms process
+tree exit and seals the epoch against delayed launches. Recovery reads the
+existing receipt or fences the existing process and finishes it as failed.
+It never launches a second process. Without proof, the execution stays occupied.
+A lost finish response can recover a verified result during the same
+supervisor invocation. After a crash, recovery returns the receipt alone.
+Real runtime fencing, transport authentication, and durable output recovery
+still require integration. Keep the simulation receipt and bridge offline.
+
+The disposable PostgreSQL fixture runs the supervisor in child processes.
+It exits a child after the controller commits start, observes occupancy from
+another connection, and starts replacement processes to verify uncertain
+termination and terminal receipt replay. The controller stores worker identity,
+epoch, fingerprint and receipt in the existing 002 tables. The test uses
+synthetic workload credentials and simulated process-exit evidence.
+
+When configured, the independent termination verifier must match job,
+execution, authenticated worker, epoch, outcome and result hash. A worker
+assertion alone cannot satisfy that check. The Qwen launcher adapter accepts
+the existing JSON stdin contract and checks the container's pinned-revision
+receipt against the WAV bytes. Private-reference mode requires the storage
+receipt to identify the authorized write, owner, key and WAV checksum before
+settlement. The offline crash test after a closed write recovers by returning
+the hold and cleaning up the orphan. Resuming a successful delivery from
+persistent broker evidence remains a future integration.
+
+### Next provider integration test
+
+Use synthetic input with the pinned image and an isolated backend. Verify
+CUDA with restricted worker egress, including child processes. Kill the
+supervisor after a durable start and interrupt the finish acknowledgement.
+Check that execution is never duplicated, occupancy survives uncertainty,
+stale epochs cannot publish output, verified termination can release
+occupancy, and the stored WAV hash gates exactly one settlement. Verify
+temporary object erasure after queued cancellation, timeout and a delayed
+write. Record cold pull, startup, warm inference, idle, teardown and total
+billed time per valid output before drawing pricing conclusions.
 
 ## Hosting and release gates
 

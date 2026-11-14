@@ -60,12 +60,16 @@ function memoryPort(repository) {
     markDispatch: ({id,executionId,workerId})=>tx(s=>{const j=s.jobs.get(id);if(j?.status!=='running'||j.executionId!==executionId||j.workerId!==workerId||j.dispatchStarted)return false;j.dispatchStarted=true;return true}),
     complete: ({id,ack,at})=>tx(s=>{
       const j=s.jobs.get(id);if(!terminalAck(ack)||!j?.executionId||j.executionId!==ack.executionId)return false
-      j.providerCompletion={executionId:ack.executionId,terminal:true,fenced:true,durable:true,recordedAt:at}
+      if(j.providerState==='released')return true
+      j.providerCompletion={executionId:ack.executionId,terminal:true,fenced:true,durable:true,recordedAt:at,disposition:ack.disposition}
       if(providerEvidence(ack))j.providerCompletion.attestation=providerEvidence(ack)
       j.providerState='released';return true
     }),
-    beginWrite: ({id,at,policy:p})=>tx(s=>{
+    beginWrite: ({id,at,policy:p,resultSha256})=>tx(s=>{
       const j=s.jobs.get(id);if(j.status!=='running'||j.providerState!=='released'||j.runUntil<=at||!permission(s,j,at))fail('generation_stopped')
+      const proof=j.providerCompletion
+      if(proof?.disposition==='absent_fenced'||(proof?.attestation &&
+        (!resultSha256||proof.attestation.resultSha256!==resultSha256)))fail('provider_output_unverified')
       j.writeState='pending';j.writeId=randomUUID();j.runUntil=Math.min(j.expiresAt,at+p.storageTimeoutMs)
       return {id:j.writeId,until:j.runUntil,objectKey:`tmp/outputs/${id}/${j.writeId}`}
     }),

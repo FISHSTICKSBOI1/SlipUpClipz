@@ -53,10 +53,11 @@ async function fixture(options = {}) {
       return { ...inspectWav(ref.wav, { reference: true }), owner, immutable: true,
         sha256: createHash('sha256').update(ref.wav).digest('hex'), expiresAt: now() + 600_000 }
     },
-    async putOutput(id, bytes, expiresAt, { writeId } = {}) {
+    async putOutput(id, bytes, expiresAt, { writeId, objectKey, owner } = {}) {
       inspectWav(bytes)
       outputs.set(id, { wav: Buffer.from(bytes), expiresAt })
-      return { writeId, durable: true, closed: true }
+      return { writeId, objectKey, owner, sha256: createHash('sha256').update(bytes).digest('hex'),
+        durable: true, closed: true }
     },
     async readOutput(id) {
       const output = outputs.get(id)

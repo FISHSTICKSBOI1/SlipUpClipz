@@ -20,6 +20,27 @@ test('authenticated terminal receipt for different audio releases occupancy with
   assert.equal(f.repository.snapshot().jobs.get(job.id).providerState, 'released')
   assert.equal((await f.service.balance('alice-token')).available, 10)
 })
+
+test('an earlier stored receipt controls output even if a replay supplies a different valid digest', async () => {
+  const { PROFILE_DIGEST, digest } = require('../../netlify/lib/cloud-ai/provider/profile.cjs')
+  const f = await fixture()
+  await f.purchase()
+  const bytes = wav()
+  const evidence = { kind: 'simulation', protocol: 'slipup-gpu-simulation-v1',
+    receiptId: '00000000-0000-4000-8000-000000000001', sha256: 'a'.repeat(64), profileDigest: PROFILE_DIGEST }
+  f.provider.generate = async request => {
+    const port = require('../../netlify/lib/cloud-ai/memory-port.cjs').memoryPort(f.repository)
+    await port.complete({ id: request.jobId, at: f.now(), ack: {
+      ...completion(request), evidence: { ...evidence, resultSha256: 'b'.repeat(64) },
+    } })
+    return { wav: bytes, completion: { ...completion(request), evidence: { ...evidence, resultSha256: digest(bytes) } } }
+  }
+  const job = await f.service.createJob('alice-token', await f.request())
+  await f.service.runJob(job.id)
+  assert.equal(f.outputs.size, 0)
+  assert.equal((await f.service.balance('alice-token')).available, 10)
+  assert.equal((await f.service.getJob('alice-token', job.id)).status, 'failed')
+})
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 for (const stop of ['cancel', 'timeout']) test(`reference stays readable by occupied provider after ${stop}`, async () => {

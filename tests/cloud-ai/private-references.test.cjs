@@ -30,6 +30,42 @@ async function harness({ storageOptions, policy } = {}) {
   return { ...f, service, start, storage, audio, proof, approve, grant, submit }
 }
 
+test('a private result with a mismatched storage hash is cleaned up and never captured', async () => {
+  const h = await harness()
+  const grant = await h.grant()
+  await h.service.stageReference('alice-token', grant.referenceId, h.audio)
+  const job = await h.submit(grant)
+  const store = h.media.putOutput
+  h.media.putOutput = async (...args) => ({ ...await store(...args), sha256: '0'.repeat(64) })
+  await h.service.runJob(job.id)
+  assert.equal((await h.service.getJob('alice-token', job.id)).status, 'failed')
+  assert.equal(h.outputs.size, 0)
+  assert.deepEqual(await h.service.balance('alice-token'), { available: 10, reserved: 0 })
+})
+
+test('loss of the backend after a closed output write leaves cleanup, no capture or rerun', async () => {
+  const h = await harness({ policy: { storageTimeoutMs: 100 } })
+  const grant = await h.grant()
+  await h.service.stageReference('alice-token', grant.referenceId, h.audio)
+  const job = await h.submit(grant)
+  const { memoryPort } = require('../../netlify/lib/cloud-ai/memory-port.cjs')
+  const port = memoryPort(h.repository)
+  const interrupted = createCloudService({ ...h.dependencies, referenceStorage: h.storage,
+    repository:{ ...port, async settle(){throw Error('backend unavailable after write')} } })
+  await assert.rejects(interrupted.runJob(job.id), /backend unavailable after write/)
+  assert.equal(h.outputs.size,1)
+  assert.equal(h.repository.snapshot().jobs.get(job.id).writeState,'closed')
+  assert.equal(h.repository.snapshot().ledger.filter(entry=>entry.kind==='capture').length,0)
+  h.advance(101)
+  const restarted=h.start()
+  await restarted.sweep()
+  await restarted.runJob(job.id)
+  assert.equal(h.calls.length,1)
+  assert.equal(h.outputs.size,0)
+  assert.equal(h.repository.snapshot().ledger.filter(entry=>entry.kind==='capture').length,0)
+  assert.equal(h.repository.snapshot().ledger.filter(entry=>entry.kind==='release').length,1)
+})
+
 test('authenticated upload grants require trusted consent for the account, WAV and exact request', async () => {
   const h = await harness()
   const handler = createCloudHandler({ service: h.service, enabled: true })

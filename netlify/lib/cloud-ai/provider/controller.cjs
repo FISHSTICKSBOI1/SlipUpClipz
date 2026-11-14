@@ -22,6 +22,9 @@ function transition(row, r, occupied, capacity) {
   } else if (r.operation === 'submit') throw error('controller_duplicate_execution')
   const next = { ...row }
   if (r.operation === 'claim' && next.state === 'accepted') {
+    if (p.fingerprint !== undefined && (!sha256(p.fingerprint) || p.fingerprint !== next.fingerprint)) {
+      throw error('controller_invalid_submission')
+    }
     if (occupied >= capacity) throw error('controller_capacity')
     next.state='authorized'; next.owner=p.workerId; next.epoch=randomUUID(); next.until=at+5000
   } else if (r.operation === 'start') {
@@ -43,11 +46,14 @@ function transition(row, r, occupied, capacity) {
   return { row:next, reply:{...next, profileDigest:PROFILE_DIGEST, simulationOnly:true,
     terminal:terminal(next.state), fenced:terminal(next.state), durable:terminal(next.state) } }
 }
-function createController({ repository, clientKey, workerKey, authenticateWorker, now=Date.now }) {
+function createController({ repository, clientKey, workerKey, authenticateWorker, verifyTermination, now=Date.now }) {
   const validKey = key => Buffer.isBuffer(key) && key.length === 32
   if (!validKey(clientKey) || (authenticateWorker === undefined
     ? !validKey(workerKey) || clientKey.equals(workerKey)
-    : typeof authenticateWorker !== 'function' || workerKey !== undefined)) throw error('controller_configuration')
+    : typeof authenticateWorker !== 'function' || workerKey !== undefined) ||
+    (verifyTermination !== undefined && (typeof verifyTermination !== 'function' || !authenticateWorker))) {
+    throw error('controller_configuration')
+  }
   const clientCredential=Buffer.from(clientKey)
   const workerCredential=workerKey && Buffer.from(workerKey)
   return Object.freeze({ transportSecurity:'in-process-only; verified TLS required before remote use',
@@ -71,6 +77,17 @@ function createController({ repository, clientKey, workerKey, authenticateWorker
           (role==='worker' && !uuid(r.payload?.workerId))) throw error('controller_invalid_request')
       if(workerPrincipal&&(r.payload.workerId!==workerPrincipal||r.expiresAt>workerExpiresAt))
         throw error('controller_authentication')
+      if(role==='worker' && r.operation==='finish' && verifyTermination){
+        const { epoch, state, resultHash }=r.payload
+        if(!uuid(epoch)||!['succeeded','failed','cancelled'].includes(state)||
+          (state==='succeeded'?!sha256(resultHash):resultHash!=null))throw error('controller_invalid_receipt')
+        const binding=Object.freeze({jobId:r.jobId,executionId:r.executionId,workerId:workerPrincipal,epoch,state,resultHash:resultHash??null})
+        let verified
+        try { verified=await bounded(signal=>verifyTermination(binding,{signal}),Math.min(2000,r.expiresAt-now())) }
+        catch { throw error('controller_termination_unverified') }
+        if(verified!==true||r.expiresAt<=now())throw error('controller_termination_unverified')
+        r.payload={...r.payload,simulatedStopped:true}
+      }
       let result
       // Only the transport verifier may establish a principal.
       try { result=await bounded(()=>repository.apply({...r,workerPrincipal,at:now()}),5000) }

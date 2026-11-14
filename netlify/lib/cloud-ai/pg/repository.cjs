@@ -164,12 +164,16 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
       if(evidence.disposition==='absent_fenced')await settle(c,{...j,provider_state:'released'},{status:'failed',at,error:'generation_stopped'})
       return true
     }),
-    beginWrite:({id,policy:p,at})=>tx(async c=>{
+    beginWrite:({id,policy:p,at,resultSha256})=>tx(async c=>{
       const j=await lockJob(c,id)
       if(j.status!=='running'||j.provider_state!=='released'||ms(j.run_until)<=at||!await permitted(c,j,at))fail('generation_stopped')
+      const e=await one(c,'SELECT execution_id,completion_evidence FROM cloud_ai.job_executions WHERE job_id=$1',[id])
+      const proof=e?.completion_evidence
+      if(!e||proof?.disposition==='absent_fenced'||(proof?.attestation &&
+        (!resultSha256||proof.attestation.resultSha256!==resultSha256)))fail('provider_output_unverified')
       const prior=await one(c,'SELECT * FROM cloud_ai.job_writes WHERE job_id=$1',[id])
       if(prior)return {id:prior.write_id,until:ms(j.run_until),objectKey:prior.object_key}
-      const e=await one(c,'SELECT execution_id FROM cloud_ai.job_executions WHERE job_id=$1',[id]),writeId=randomUUID(),key=`tmp/outputs/${id}/${writeId}`,until=Math.min(ms(j.expires_at),at+p.storageTimeoutMs)
+      const writeId=randomUUID(),key=`tmp/outputs/${id}/${writeId}`,until=Math.min(ms(j.expires_at),at+p.storageTimeoutMs)
       await c.query("INSERT INTO cloud_ai.job_writes VALUES($1,$2,$3,'pending',$4)",[id,e.execution_id,writeId,key])
       await c.query("UPDATE cloud_ai.jobs SET write_state='pending',run_until=$2 WHERE job_id=$1",[id,date(until)])
       return {id:writeId,until,objectKey:key}

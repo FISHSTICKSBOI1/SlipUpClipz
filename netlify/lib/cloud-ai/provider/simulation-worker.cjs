@@ -69,7 +69,7 @@ function createControlledSimulationProvider({client,worker,vault,readReference,n
       await client('submit',identity,{profileDigest:PROFILE_DIGEST,fingerprint:digest(JSON.stringify([r.owner,r.referenceSha256,r.text,r.refText]))})
       try {
         vault.put(identity,reference,now()+900000)
-        const result=await worker.run(identity)
+        const result=await worker.run({ ...r, ...identity })
         if(result.wav&&digest(result.wav)!==result.receipt.resultHash)throw error('controller_invalid_receipt')
         return {completion:ack(result.receipt),wav:result.wav}
       } finally { await vault.cleanup(identity,()=>client('status',identity)).catch(()=>{}) }
