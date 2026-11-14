@@ -32,11 +32,13 @@ function createGpuAdapter({ transport, key, readReference, now=Date.now,
   }
   function completion(r,status){
     if(!['succeeded','failed','cancelled','absent_fenced'].includes(status?.state)||status.profileDigest!==PROFILE_DIGEST||
-      status.terminal!==true||status.permanentFence!==true||status.registry!=='simulation-durable'||!uuid(status.receiptId))return null
+      status.terminal!==true||status.permanentFence!==true||status.registry!=='simulation-durable'||!uuid(status.receiptId)||
+      (status.state==='succeeded'&&(typeof status.resultSha256!=='string'||!/^[a-f0-9]{64}$/.test(status.resultSha256))))return null
     return {executionId:r.executionId,terminal:true,fenced:true,durable:true,
       disposition:status.state==='absent_fenced'?'absent_fenced':'terminal',
       evidence:{kind:'simulation',protocol:PROTOCOL,receiptId:status.receiptId,
-        profileDigest:PROFILE_DIGEST,sha256:digest(JSON.stringify(status))}}
+        profileDigest:PROFILE_DIGEST,sha256:digest(JSON.stringify(status)),
+        ...(status.state==='succeeded'&&{resultSha256:status.resultSha256})}}
   }
   async function poll(r,{signal,deadline}={}) { return exchange('status',r,{},signal,deadline) }
   async function generate(r){

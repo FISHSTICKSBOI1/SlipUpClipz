@@ -115,6 +115,9 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
         const result=await provider.generate({jobId:id,executionId:job.executionId,owner:job.owner,referenceId:job.referenceId,referenceSha256:job.referenceSha256,text:job.text,refText:job.refText,language:'English',model:MODEL,deadline:job.runUntil,signal,
           onProgress:async progress=>{if(progress?.executionId===job.executionId&&progress.disposition==='in_progress'&&port.recordProgress)await port.recordProgress({id,executionId:job.executionId,at:now()})}})
         if(!await acknowledgeProvider(id,result?.completion))fail('provider_completion_unverified')
+        if(result.completion.disposition==='absent_fenced')fail('generation_stopped')
+        if(result.completion.evidence && (!(result.wav instanceof Uint8Array) ||
+          result.completion.evidence.resultSha256!==createHash('sha256').update(result.wav).digest('hex')))fail('provider_output_unverified')
         if(!ACTIVE.has((await port.get({id})).status))await cleanup(id)
         return result.wav
       },job.runUntil-now(),'provider_timeout',controller.signal)

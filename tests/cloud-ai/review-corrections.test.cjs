@@ -4,6 +4,22 @@ const { fixture, deferred, wav } = require('./fixtures.cjs')
 const { createCloudService } = require('../../netlify/lib/cloud-ai/service.cjs')
 const tick = () => new Promise(r => setImmediate(r))
 const completion = request => ({ executionId: request.executionId, terminal: true, fenced: true, durable: true })
+
+test('authenticated terminal receipt for different audio releases occupancy without capturing credits', async () => {
+  const { PROFILE_DIGEST } = require('../../netlify/lib/cloud-ai/provider/profile.cjs')
+  const f = await fixture()
+  await f.purchase()
+  f.provider.generate = async request => ({ wav: wav(), completion: { ...completion(request), evidence: {
+    kind: 'simulation', protocol: 'slipup-gpu-simulation-v1', receiptId: '00000000-0000-4000-8000-000000000001',
+    sha256: 'a'.repeat(64), profileDigest: PROFILE_DIGEST, resultSha256: 'b'.repeat(64),
+  } } })
+  const job = await f.service.createJob('alice-token', await f.request())
+  await f.service.runJob(job.id)
+  assert.equal((await f.service.getJob('alice-token', job.id)).chargedCredits, 0)
+  assert.equal((await f.service.getJob('alice-token', job.id)).status, 'failed')
+  assert.equal(f.repository.snapshot().jobs.get(job.id).providerState, 'released')
+  assert.equal((await f.service.balance('alice-token')).available, 10)
+})
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 for (const stop of ['cancel', 'timeout']) test(`reference stays readable by occupied provider after ${stop}`, async () => {

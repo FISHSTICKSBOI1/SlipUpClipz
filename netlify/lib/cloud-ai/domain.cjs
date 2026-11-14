@@ -24,8 +24,10 @@ function providerEvidence(ack) {
   const e=ack?.evidence
   if(!e||e.kind!=='simulation'||e.protocol!=='slipup-gpu-simulation-v1'||
     typeof e.receiptId!=='string'||!/^[a-f0-9-]{36}$/.test(e.receiptId)||
-    !/^[a-f0-9]{64}$/.test(e.sha256)||!/^[a-f0-9]{64}$/.test(e.profileDigest))return null
-  return {kind:e.kind,protocol:e.protocol,receiptId:e.receiptId,sha256:e.sha256,profileDigest:e.profileDigest}
+    !/^[a-f0-9]{64}$/.test(e.sha256)||!/^[a-f0-9]{64}$/.test(e.profileDigest)||
+    (e.resultSha256!==undefined&&(typeof e.resultSha256!=='string'||!/^[a-f0-9]{64}$/.test(e.resultSha256))))return null
+  return {kind:e.kind,protocol:e.protocol,receiptId:e.receiptId,sha256:e.sha256,profileDigest:e.profileDigest,
+    ...(e.resultSha256!==undefined&&{resultSha256:e.resultSha256})}
 }
 function terminalAck(ack) { return ack?.terminal === true && ack.fenced === true && ack.durable === true &&
   (ack.evidence===undefined||providerEvidence(ack)!==null) }

@@ -81,8 +81,23 @@ test('PostgreSQL upload retry accepts only an exact ready record when finalizati
     bytes: 48044, durationMs: 1000, at: 1_000_000 }
   await repo.finishReference(input)
   assert.match(lookup.sql, /u\.reference_id=\$1 AND u\.account_id=\$2 AND u\.write_id=\$3 AND u\.state='ready'/)
-  assert.match(lookup.sql, /m\.byte_length=\$4 AND m\.duration_ms=\$5 AND u\.expires_at>\$6 AND c\.status='verified' AND c\.expires_at>\$6/)
-  assert.deepEqual(lookup.args, [input.referenceId, input.owner, input.writeId, input.bytes, input.durationMs, new Date(input.at)])
+  assert.match(lookup.sql, /m\.byte_length=\$4 AND m\.duration_ms=\$5 AND u\.expires_at>clock_timestamp\(\)\s+AND c\.status='verified' AND c\.expires_at>clock_timestamp\(\)/)
+  assert.deepEqual(lookup.args, [input.referenceId, input.owner, input.writeId, input.bytes, input.durationMs])
   allowReplay = false
   await assert.rejects(repo.finishReference(input), { code: 'reference_not_available' })
+})
+
+test('private cleanup fails closed without a separate acknowledgement authority', async () => {
+  const pool = new EventEmitter()
+  pool.connect = () => assert.fail('private cleanup must not acknowledge with runtime SQL')
+  const input = { referenceId: 'synthetic-ref', writeId: '58c639fd-1683-43bf-9f53-c92792950d66' }
+  const base = { config, pool, privateReferences: true }
+  await assert.rejects(createPostgresRepository(base).acknowledgeReference(input), { code: 'reference_cleanup_unconfirmed' })
+  let accepted
+  const repo = createPostgresRepository({ ...base, confirmReferenceErasure: async value => {
+    accepted = value
+    return true
+  } })
+  await repo.acknowledgeCleanup({ kind: 'reference', intent: input })
+  assert.deepEqual(accepted, input)
 })

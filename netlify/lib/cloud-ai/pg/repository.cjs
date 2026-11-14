@@ -9,7 +9,8 @@ const number = n => { const v=Number(n); if(!Number.isSafeInteger(v))fail('credi
 const ms = d => d == null ? undefined : new Date(d).getTime()
 const uuid = id => typeof id==='string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)
 const consentSQL = `EXISTS(SELECT 1 FROM cloud_ai.consents c WHERE c.consent_id=j.consent_id AND c.account_id=j.account_id
- AND c.reference_sha256=j.reference_sha256 AND c.status='verified' AND c.scope='voice-cloning' AND length(c.evidence_id)>0 AND c.expires_at>$2)`
+ AND c.reference_sha256=j.reference_sha256 AND c.status='verified' AND c.scope='voice-cloning' AND length(c.evidence_id)>0
+ AND c.expires_at>$2 AND (NOT $3::boolean OR c.expires_at>clock_timestamp()))`
 function job(r) {
   if(!r)return null
   return {id:r.job_id,owner:r.account_id,status:r.status,cost:number(r.cost),error:r.error||undefined,
@@ -19,7 +20,7 @@ function job(r) {
     objectKey:r.object_key,text:r.prompt,refText:r.ref_text,
     cleanup:{referencePending:r.reference_pending,outputPending:r.output_pending},cleanupPending:r.reference_pending||r.output_pending}
 }
-function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:injectedPool, privateReferences=false }={}) {
+function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:injectedPool, privateReferences=false, confirmReferenceErasure }={}) {
   if(config.user!=='cloud_ai_app'||config.database!=='slipupclipz_cloud_ai')throw Error('Invalid runtime database role')
   const pool=injectedPool||new Pool({...config,max:8,idleTimeoutMillis:10000,maxLifetimeSeconds:300})
   pool.on('error',()=>{}) // Never emit driver messages containing customer values.
@@ -49,7 +50,7 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
     await c.query('SELECT cloud_ai.lock_consent(consent_id) FROM cloud_ai.jobs WHERE job_id=$1',[id])
     return one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 FOR UPDATE',[id])
   }
-  async function permitted(c,j,at){return (await one(c,`SELECT ${consentSQL} AS allowed FROM cloud_ai.jobs j WHERE j.job_id=$1`,[j.job_id,date(at)]))?.allowed===true}
+  async function permitted(c,j,at){return (await one(c,`SELECT ${consentSQL} AS allowed FROM cloud_ai.jobs j WHERE j.job_id=$1`,[j.job_id,date(at),privateReferences]))?.allowed===true}
   async function enqueue(c,id,kind,at){
     await c.query(`INSERT INTO cloud_ai.outbox(outbox_id,job_id,kind,available_at) VALUES($1,$2,$3,$4)
       ON CONFLICT(job_id,kind) DO UPDATE SET completed=false,available_at=LEAST(cloud_ai.outbox.available_at,EXCLUDED.available_at)`,[randomUUID(),id,kind,date(at)])
@@ -78,7 +79,7 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
     if(!r)return null;if(r.fingerprint!==fingerprint)fail('idempotency_conflict',409);return view(job(r))
   }
   const port={
-    ...(privateReferences ? postgresReferences(tx,one,date) : {}),
+    ...(privateReferences ? postgresReferences(tx,one,date,confirmReferenceErasure) : {}),
     purchaseContract:'catalog-v1', close:()=>pool.end(),
     replay:args=>tx(c=>replay(c,args)),
     balance:({owner})=>tx(async c=>{const a=await one(c,'SELECT balance,held FROM cloud_ai.accounts WHERE account_id=$1',[owner]);return {available:a?number(a.balance)-number(a.held):0,reserved:a?number(a.held):0}}),
@@ -203,25 +204,26 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
       if(!w){await c.query('UPDATE cloud_ai.jobs SET output_pending=false WHERE job_id=$1',[id]);return null}
       return {owner:j.account_id,writeId:w.write_id,objectKey:w.object_key,pending:w.state==='pending'}
     }),
-    acknowledgeCleanup:({id,kind,intent})=>tx(async c=>{
-      const j=await lockJob(c,id)
-      if(kind==='reference'&&j.reference_pending&&j.provider_state!=='occupied'){
-        if(intent.writeId && (await c.query(`UPDATE cloud_ai.reference_uploads SET state='deleted'
-          WHERE reference_id=$1 AND write_id=$2 AND state='claimed'`,[j.reference_id,intent.writeId])).rowCount!==1)fail('invalid_reference')
-        await c.query('UPDATE cloud_ai.jobs SET reference_pending=false WHERE job_id=$1',[id])
-      }
-      if(kind==='output'&&!intent.pending&&j.write_state!=='pending')await c.query('UPDATE cloud_ai.jobs SET output_pending=false WHERE job_id=$1',[id])
-    }),
+    acknowledgeCleanup:({id,kind,intent})=>{
+      if(kind==='reference'&&intent.writeId)return port.acknowledgeReference({referenceId:intent.referenceId,writeId:intent.writeId})
+      return tx(async c=>{
+        const j=await lockJob(c,id)
+        if(kind==='reference'&&j.reference_pending&&j.provider_state!=='occupied'){
+          await c.query('UPDATE cloud_ai.jobs SET reference_pending=false WHERE job_id=$1',[id])
+        }
+        if(kind==='output'&&!intent.pending&&j.write_state!=='pending')await c.query('UPDATE cloud_ai.jobs SET output_pending=false WHERE job_id=$1',[id])
+      })
+    },
     sweep:async({at,workerId})=>{
       const claimed=await tx(async c=>(await c.query(`UPDATE cloud_ai.scheduler_leases SET locked_by=$1,locked_until=$2 WHERE name='reconcile_due_jobs'
         AND (locked_until IS NULL OR locked_until<=$3)`,[workerId,date(at+30000),date(at)])).rowCount===1)
       if(!claimed)return []
       try{
         const due=await tx(async c=>(await c.query(`SELECT j.job_id FROM cloud_ai.jobs j WHERE status IN ('queued','running')
-          AND (expires_at<=$2 OR (status='running' AND run_until<=$2) OR NOT ${consentSQL}) ORDER BY expires_at,job_id LIMIT $1`,[100,date(at)])).rows)
+          AND (expires_at<=$2 OR (status='running' AND run_until<=$2) OR NOT ${consentSQL}) ORDER BY expires_at,job_id LIMIT $1`,[100,date(at),privateReferences])).rows)
         for(const r of due)await tx(async c=>{const j=await lockJob(c,r.job_id);if(ACTIVE.has(j.status)&&(ms(j.expires_at)<=at||(j.status==='running'&&ms(j.run_until)<=at)||!await permitted(c,j,at)))await settle(c,j,{status:'failed',at,error:'expired_or_permission_revoked'})})
         const expired=await tx(async c=>(await c.query(`SELECT j.job_id FROM cloud_ai.jobs j WHERE status='succeeded' AND NOT output_pending AND
-          (output_expires_at<=$2 OR NOT ${consentSQL}) ORDER BY output_expires_at,job_id LIMIT $1`,[100,date(at)])).rows)
+          (output_expires_at<=$2 OR NOT ${consentSQL}) ORDER BY output_expires_at,job_id LIMIT $1`,[100,date(at),privateReferences])).rows)
         for(const r of expired)await tx(async c=>{const j=await lockJob(c,r.job_id);if(j.status==='succeeded'&&(ms(j.output_expires_at)<=at||!await permitted(c,j,at))){await c.query('UPDATE cloud_ai.jobs SET output_pending=true,output_expires_at=LEAST(output_expires_at,$2) WHERE job_id=$1',[r.job_id,date(at)]);await enqueue(c,r.job_id,'cleanup_output',at)}})
         return await tx(async c=>{
           const ids=(await c.query(`SELECT j.job_id FROM cloud_ai.jobs j WHERE status NOT IN ('queued','running') AND

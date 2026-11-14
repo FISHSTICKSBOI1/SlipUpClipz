@@ -114,9 +114,10 @@ test('inconsistent/unauthenticated receipts and raw not-found do not release occ
   await provider.cancel(f.request());assert.equal((await provider.cancel(f.request())).disposition,'unknown')
 })
 test('result retrieval outage/corruption preserves execution proof without returning usable audio',async()=>{
+  // Give normal submit/status enough scheduling headroom under parallel tests.
   for(const fault of ['network-before','corrupt-frame','timeout']){
     const f=setup();f.sim.fault('result',fault)
-    const result=await f.make({requestTimeoutMs:10}).generate(f.request())
+    const result=await f.make({requestTimeoutMs:250}).generate(f.request())
     assert.equal(result.completion.terminal,true);assert.equal(result.wav,null);assert.equal(f.sim.summary().running,0)
   }
   const f=setup();f.sim.plan({corruptResult:true});assert.equal((await f.make().generate(f.request())).wav,null)
