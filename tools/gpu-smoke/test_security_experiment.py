@@ -29,6 +29,7 @@ class MockProvider:
         self.calls.append(('POST',spec['name']))
         self.pod = {**spec,'id':'pod_fixture','status':'RUNNING','dataCenterId':spec['dataCenterIds'][0],
                     'globalNetworking':{'enabled':False},'compute_milliusd':890,'startedAt':'2026-11-14T12:00:00Z',
+                    'createdAt':'1970-01-01T00:16:40Z',
                     'gpu':{**spec['gpu'],'memory':41,'vcpuCount':6}}
         if self.create_error:
             raise self.create_error
@@ -68,9 +69,11 @@ class SecurityExperimentTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         self.artifacts = {name:(root / name).read_bytes() for name in ARTIFACTS}
         self.watchdog_bytes = Path(__file__).with_name('security_experiment.py').read_bytes()
+        self.transport_bytes = Path(__file__).with_name('security_runpod_v2.py').read_bytes()
         self.manifest = make_manifest(region='EU-RO-1',artifacts={k:sha256(v) for k,v in self.artifacts.items()},
                                       ipv4='1.1.1.1',ipv6='2606:4700:4700::1111',port=8443,
                                       revision='a'*40,watchdog_hash=sha256(self.watchdog_bytes),
+                                      transport_hash=sha256(self.transport_bytes),
                                       ssh_host_fingerprint='SHA256:'+'a'*43,
                                       quote={'compute':890,'disk':4,'extra_storage':0,'fees':0},expires_at=1300)
         # The addresses above are fixture values. No sockets are opened.
@@ -78,11 +81,14 @@ class SecurityExperimentTests(unittest.TestCase):
         self.binding = {'run_id':self.manifest['run_id'],'digest':self.digest}
 
     def approve(self, **overrides):
-        self.controller.approve(**{**self.binding,'expires_at':1250,'balance_milliusd':894,'auto_pay':False,**overrides})
+        self.controller.approve(**{**self.binding,'expires_at':1250,'balance_milliusd':894,'auto_pay':False,
+                                   'auto_top_up':False,'accepts_uncapped_cost':True,'emergency_console':True,
+                                   'operator':'fixture','quote_checked_at':self.now,**overrides})
 
     def create(self, **overrides):
         return self.controller.create(self.api,**{**self.binding,'read_artifact':self.artifacts.__getitem__,
-                                                  'watchdog_bytes':self.watchdog_bytes,**overrides})
+                                                  'watchdog_bytes':self.watchdog_bytes,
+                                                  'transport_bytes':self.transport_bytes,**overrides})
 
     def start(self):
         self.approve()
@@ -156,7 +162,7 @@ class SecurityExperimentTests(unittest.TestCase):
     def test_controller_crash_watchdog_recovers_at_minute_twenty_in_a_new_process(self):
         self.start()
         code = '''
-from security_experiment import Experiment, watch
+from security_experiment import Experiment, watch, identity_environment
 import sys
 from test_security_experiment import MockProvider
 now=2200
@@ -165,9 +171,9 @@ def advance(_):
     now+=10
 controller=Experiment(sys.argv[1],lambda:now)
 assert controller.report()['state']=='created'
-_,manifest=controller.state()
+row,manifest=controller.state()
 provider=MockProvider()
-provider.create(manifest['pod'])
+provider.create(dict(manifest['pod'],env=identity_environment(manifest,row['digest'])))
 provider.calls.clear()
 assert watch(controller,provider,sleep=advance)['state']=='deletion_confirmed'
 assert ('DELETE','pod_fixture') in provider.calls

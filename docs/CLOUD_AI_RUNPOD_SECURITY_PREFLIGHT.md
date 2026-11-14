@@ -47,9 +47,10 @@ no-isolation inference path.
 - Before any spending, separately approve the exact fresh one-run digest,
   regional quote, image, artifact hashes, nominated dual-stack canary,
   automation deadlines and deletion procedure. The mock-only runner now
-  implements the 20/30-minute schedule. The live transport and independent
-  watchdog process launcher must be connected and tested before minting a
-  real approval digest. Older smoke modes have different deadlines.
+  implements the 20/30-minute schedule, bounded loopback REST v2 transport
+  and an independent watchdog entry point. The live transport and
+  supervised launch path still require review before minting a real
+  approval digest. Older smoke modes have different deadlines.
 
 | Elapsed | Estimate at $0.894/hour |
 | --- | ---: |
@@ -87,27 +88,63 @@ under an OS account trusted to authorize the experiment. It contains
 references and a public SSH fingerprint, with no secrets. Protect the
 journal against replacement, offline edits and restore from backups.
 
-The separate watchdog loop opens the same journal and records sanitized
+The separate watchdog process opens the same journal and records sanitized
 observations independently of the probe. It can recover a possibly
-successful create from a unique, matching inventory entry. It never
+successful create from a unique inventory entry with the exact name,
+request ID and manifest digest in the returned environment, matching
+creation window and expected allocated configuration. It then verifies
+the exact Pod lookup before deletion. It never
 retries creation or restarts the probe. It begins cleanup on failure,
 unexpected disappearance, or at minute 20. It reconciles an exact Pod
 lookup, complete inventory and residual checks in two spaced observations.
 At minute 30 it records unresolved cleanup as requiring a console operator.
 Provider resource deletion remains distinct from authoritative GPU execution
-fencing. The mock process test resumes across a separate OS process. It
-does not prove survival if the local computer loses power or network access.
+fencing. The loopback HTTP fixture kills the watchdog after the server
+receives deletion, then restarts it to reconcile the same journal. It
+cannot prove survival if the local computer loses power or network access.
 
-The next adapter must use bounded REST v2 operations and paginated Pod,
-queue and volume inventories with a fail-closed identity check. Bind a
-distinct watchdog credential reference, startup/required liveness and
-restart supervision outside the controller and Pod, validate the pinned
-SSH key and actual boot identity, and capture independent proof of
+The adapter currently connects only to numeric loopback and accepts only
+synthetic tokens. It implements bounded REST v2 create, lookup, inventory
+pagination, delete, and queued and volume checks. It refuses redirects
+and has no legacy API fallback. It records a retry window after HTTP 429
+and escalates if the window extends beyond the deadline. A DELETE reply
+does not become a confirmation. The run report separately reports
+control-plane disappearance, credential revocation, execution authorization
+invalidation, and host fencing. Only the first can be established in the
+synthetic procedure, and it is simulated by this fixture.
+
+Bind the live watchdog to a separate credential reference after review,
+validate the pinned SSH key and actual boot identity, and capture independent proof of
 canary reachability and denial. The probe's local boot and namespace hashes
 are correlation hints. They do not attest host ownership. Verify fresh
 allocated quote and verify the exact file bytes again at transfer.
-The current dry run handles provider replies entirely in a fixture and
-defines no command path that contacts RunPod.
+The approval records a fresh regional quote, sufficient balance, both
+automatic payment and top-up disabled, acceptance of the uncapped $0.50
+target, console access, and a named supervisor. Before an approved live
+test, have that operator stay online with console access from a separate
+device or connection. A dedicated Windows process can be restarted using
+the protected journal after a crash. There is no installed Windows service,
+scheduled task, or external supervisor, so PC shutdown or disconnection
+requires the operator to take over. Automatic recovery does not issue
+another create command.
+
+### Manual reconciliation after a lost create or delete response
+
+1. Preserve the journal. Read the run ID, manifest digest, UTC start window
+   and bound Pod ID if present. Do not issue another create request.
+2. In the same RunPod account or team, check **Pods** and queued work
+   across regions. Inspect candidates using the exact generated name,
+   provider ID if known, run and digest environment markers, creation time,
+   Secure Cloud region, image and allocated configuration. A name alone
+   is insufficient. If these fields are absent or conflicting, use the
+   account owner or RunPod support to confirm identity.
+3. Terminate only the verified Pod from **Pods** using **Terminate**.
+   Confirm removal through an exact lookup and refreshed inventory.
+   Inspect queued deployments and network/global volumes for residuals.
+   Do not delete unrelated storage. Record the Pod ID, observed status,
+   UTC time and any outstanding billing or support follow-up.
+4. Remain on duty until cleanup is corroborated. An outage or ambiguous
+   result at minute 30 requires escalation and continued manual follow-up.
 
 ## Run order and stop conditions
 

@@ -7,6 +7,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from decimal import Decimal
 
 
@@ -36,11 +37,12 @@ def costs(compute, disk, extra_storage=0, fees=0):
                               for m in (10, 15, 20, 25, 30, 40)}}
 
 
-def make_manifest(*, region, artifacts, ipv4, ipv6, port, revision, watchdog_hash, quote, expires_at,
+def make_manifest(*, region, artifacts, ipv4, ipv6, port, revision, watchdog_hash, transport_hash, quote, expires_at,
                   ssh_host_fingerprint, run_id=None):
     if not re.fullmatch(r'[A-Z0-9]+(?:-[A-Z0-9]+)+', region) or not re.fullmatch(r'[a-f0-9]{40}', revision):
         raise ValueError('invalid region or revision')
-    if set(artifacts) != set(ARTIFACTS) or not all(re.fullmatch(r'[a-f0-9]{64}', h) for h in [*artifacts.values(),watchdog_hash]):
+    if set(artifacts) != set(ARTIFACTS) or not all(re.fullmatch(r'[a-f0-9]{64}', h)
+                                                 for h in [*artifacts.values(),watchdog_hash,transport_hash]):
         raise ValueError('invalid artifact inventory')
     v4, v6 = ipaddress.IPv4Address(ipv4), ipaddress.IPv6Address(ipv6)
     if not v4.is_global or not v6.is_global or type(port) is not int or not 1024 <= port <= 65535:
@@ -62,11 +64,13 @@ def make_manifest(*, region, artifacts, ipv4, ipv6, port, revision, watchdog_has
                    'dataCenterIds':[region],'gpu':{'id':GPU,'count':1,'minRamPerGpu':35,'minVcpuCountPerGpu':4,'minCudaVersion':'12.6'},
                    'ports':['22/tcp'],'globalNetworking':False,'startSsh':False,'startJupyter':False,'mounts':{}},
             'artifacts':dict(artifacts),'probe_revision':revision,'controller_revision':revision,
-            'watchdog_sha256':watchdog_hash,'quote_milliusd':dict(quote),'max_hourly_milliusd':1000,
+            'watchdog_sha256':watchdog_hash,'transport_sha256':transport_hash,
+            'quote_milliusd':dict(quote),'max_hourly_milliusd':1000,
             'target_total_milliusd':500,'runtime_minutes':15,'cleanup_seconds':1200,'deadline_seconds':1800,
             'credential_refs':['runpod-create','runpod-watchdog','pilot-ssh-client','pinned-pod-host-key'],
             'network':{'management':'pinned-direct-ssh','ssh_host_fingerprint':ssh_host_fingerprint,
                        'canary':[str(v4),str(v6),port,'tcp','udp']},
+            'request_identity':'run_id_and_manifest_sha256_in_environment',
             'stop_conditions':['probe_failure','identity_mismatch','rate_mismatch','unsafe_capability','deadline']}
 
 
@@ -85,7 +89,8 @@ class Experiment:
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), manifest TEXT NOT NULL, digest TEXT NOT NULL,
             state TEXT NOT NULL, pod_id TEXT, generation TEXT, started INTEGER, last_time INTEGER NOT NULL,
             armed_until INTEGER NOT NULL DEFAULT 0, requested INTEGER NOT NULL DEFAULT 0,
-            last_attempt INTEGER, absence_at INTEGER, result TEXT, probe_started INTEGER NOT NULL DEFAULT 0
+            last_attempt INTEGER, absence_at INTEGER, result TEXT, probe_started INTEGER NOT NULL DEFAULT 0,
+            retry_at INTEGER NOT NULL DEFAULT 0
           );
           CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, at INTEGER, action TEXT, detail TEXT);
           CREATE TRIGGER IF NOT EXISTS immutable_manifest BEFORE UPDATE OF manifest,digest ON run
@@ -112,7 +117,8 @@ class Experiment:
         v4,v6,port,*_ = manifest['network']['canary']
         expected = make_manifest(region=manifest['pod']['dataCenterIds'][0],artifacts=manifest['artifacts'],
                                  ipv4=v4,ipv6=v6,port=port,revision=manifest['probe_revision'],
-                                 watchdog_hash=manifest['watchdog_sha256'],quote=manifest['quote_milliusd'],
+                                 watchdog_hash=manifest['watchdog_sha256'],transport_hash=manifest['transport_sha256'],
+                                 quote=manifest['quote_milliusd'],
                                  expires_at=manifest['expires_at'],run_id=manifest['run_id'],
                                  ssh_host_fingerprint=manifest['network']['ssh_host_fingerprint'])
         if canonical(manifest) != canonical(expected):
@@ -145,20 +151,27 @@ class Experiment:
                 self.db.execute('UPDATE run SET requested=1')
         return now
 
-    def approve(self, *, run_id, digest, expires_at, balance_milliusd, auto_pay):
+    def approve(self, *, run_id, digest, expires_at, balance_milliusd, auto_pay, auto_top_up,
+                accepts_uncapped_cost, emergency_console, operator, quote_checked_at):
         with self.transaction():
             row, manifest = self.state()
             now = self.timestamp(row)
             rate = Decimal(costs(**manifest['quote_milliusd'])['one_hour_credit_usd'])
             if (row['state'] != 'planned' or digest != row['digest'] or run_id != manifest['run_id'] or
                     type(expires_at) is not int or not now < expires_at <= manifest['expires_at'] or
-                    auto_pay is not False or type(balance_milliusd) is not int or balance_milliusd < rate * 1000):
+                    auto_pay is not False or auto_top_up is not False or accepts_uncapped_cost is not True or
+                    emergency_console is not True or not isinstance(operator,str) or
+                    not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',operator) or
+                    type(quote_checked_at) is not int or not now-300 <= quote_checked_at <= now or
+                    type(balance_milliusd) is not int or balance_milliusd < rate * 1000):
                 raise ValueError('approval or budget rejected')
             self.db.execute('UPDATE run SET state=?,result=?',('authorized',str(expires_at)))
             self.event(now,'authorized',canonical({'expires_at':expires_at,'balance_milliusd':balance_milliusd,
-                                                  'auto_pay':False}))
+                                                  'operator':operator,'quote_checked_at':quote_checked_at,
+                                                  'auto_pay':False,'auto_top_up':False,'accepts_uncapped_cost':True,
+                                                  'emergency_console':True}))
 
-    def create(self, provider, *, run_id, digest, read_artifact, watchdog_bytes):
+    def create(self, provider, *, run_id, digest, read_artifact, watchdog_bytes, transport_bytes):
         with self.transaction():
             row, manifest = self.state()
             now = self.timestamp(row)
@@ -166,13 +179,16 @@ class Experiment:
                     now >= int(row['result']) or now >= row['armed_until'] or now != int(self.clock())):
                 raise ValueError('single-use approval or watchdog unavailable')
             if (sha256(watchdog_bytes) != manifest['watchdog_sha256'] or
+                    sha256(transport_bytes) != manifest['transport_sha256'] or
                     any(sha256(read_artifact(name)) != checksum for name,checksum in manifest['artifacts'].items())):
                 raise ValueError('artifact integrity mismatch')
             self.db.execute('UPDATE run SET state=?,started=?,result=NULL',('creating',now))
             self.event(now,'create_requested')
+            started = now
         try:
-            pod = provider.create(manifest['pod'])
-            if pod.get('name') != manifest['pod']['name'] or not valid_id(pod.get('id')):
+            spec = {**manifest['pod'],'env':identity_environment(manifest,digest)}
+            pod = provider.create(spec)
+            if not matches_request(pod,manifest,digest,started):
                 raise ValueError('create identity mismatch')
             with self.transaction():
                 row, _ = self.state()
@@ -199,7 +215,8 @@ class Experiment:
             if row['state'] != 'created':
                 raise ValueError('probe already started or unavailable')
             pod = provider.get(row['pod_id'])
-            if not matching_spec(pod,manifest) or pod['id'] != row['pod_id'] or pod.get('status') != 'RUNNING' or not valid_generation(pod):
+            if (not matches_request(pod,manifest,row['digest'],row['started']) or not matching_spec(pod,manifest) or
+                    pod['id'] != row['pod_id'] or pod.get('status') != 'RUNNING' or not valid_generation(pod)):
                 raise ValueError('probe identity mismatch')
             generation = pod['startedAt']
             for phase in ('host','worker'):
@@ -216,7 +233,8 @@ class Experiment:
                 if run_phase(phase,pod['id'],manifest) is not True:
                     raise ValueError('probe failed')
                 observed = provider.get(pod['id'])
-                if (not matching_spec(observed,manifest) or observed['id'] != pod['id'] or
+                if (not matches_request(observed,manifest,row['digest'],row['started']) or
+                        not matching_spec(observed,manifest) or observed['id'] != pod['id'] or
                         observed.get('status') != 'RUNNING' or observed.get('startedAt') != generation):
                     raise ValueError('probe generation changed')
                 with self.transaction():
@@ -253,6 +271,12 @@ class Experiment:
             if row['started'] is None:
                 return row['state']
             expired = now >= row['started'] + manifest['deadline_seconds']
+            if now < row['retry_at']:
+                if expired:
+                    self.db.execute("UPDATE run SET state='reconciliation_required'")
+                    self.event(now,'reconciliation_required','provider_retry_window')
+                    return 'reconciliation_required'
+                return row['state']
             due = (row['requested'] or row['state'] in ('delete_requested','deletion_uncertain') or
                    now >= row['started'] + manifest['cleanup_seconds'] or now > int(self.clock()))
             if row['last_attempt'] is not None and now < row['last_attempt'] + RETRY_SECONDS and not expired and not (
@@ -264,42 +288,47 @@ class Experiment:
             return self.reconcile(provider,manifest,due,expired)
         except Exception as exc:
             return self.outcome('reconciliation_required' if expired else 'deletion_uncertain',
-                                safe_error(exc),reset_absence=True)
+                                safe_error(exc),reset_absence=True,retry_after=getattr(exc,'retry_after',0))
 
-    def outcome(self, state, detail=None, reset_absence=False):
+    def outcome(self, state, detail=None, reset_absence=False, retry_after=0):
         with self.transaction():
             row,_ = self.state()
             if row['state'] in FINAL:
                 return row['state']
             now = self.timestamp(row)
-            self.db.execute('UPDATE run SET state=?,absence_at=CASE WHEN ? THEN NULL ELSE absence_at END',
-                            (state,reset_absence))
+            self.db.execute('UPDATE run SET state=?,absence_at=CASE WHEN ? THEN NULL ELSE absence_at END,'
+                            'retry_at=MAX(retry_at,?)',(state,reset_absence,now+retry_after))
             self.event(now,state,detail)
         return state
 
     def reconcile(self, provider, manifest, due, expired):
         row,_ = self.state()
         name, pod_id = manifest['pod']['name'], row['pod_id']
-        if not pod_id or due:
+        related = []
+        if not pod_id:
             related = [p for p in provider.inventory() if p.get('name') == name or p.get('id') == pod_id]
             if len(related) > 1 or any(p.get('name') != name or (pod_id and p.get('id') != pod_id) for p in related):
                 raise ValueError('inventory identity conflict')
             if not pod_id and related:
                 candidate = related[0]
-                if not valid_id(candidate.get('id')) or not matching_spec(candidate,manifest,check_rate=False):
+                if (not matches_request(candidate,manifest,row['digest'],row['started']) or
+                        not matching_spec(candidate,manifest,check_rate=False)):
                     raise ValueError('unexpected Pod at experiment name')
                 with self.transaction():
                     current,_ = self.state()
                     if current['pod_id'] not in (None,candidate['id']) or current['state'] in FINAL:
                         raise ValueError('Pod binding conflict')
                     pod_id = candidate['id']
-                    self.db.execute('UPDATE run SET pod_id=?',(pod_id,))
+                    self.db.execute('UPDATE run SET pod_id=?,requested=1',(pod_id,))
                     self.event(self.timestamp(current),'rediscovered',pod_id)
+                    due = True
             if not pod_id:
                 return self.outcome('reconciliation_required' if expired else 'deletion_uncertain',
                                     'creation_unresolved')
+            # Inventory association locates a candidate. Recheck the exact ID
+            # below and never allow a newly discovered attempt to run probes.
         pod = provider.get(pod_id)
-        if pod is not None and (pod.get('id') != pod_id or pod.get('name') != name or pod.get('cloud') != 'SECURE'):
+        if pod is not None and (pod.get('id') != pod_id or not matches_request(pod,manifest,row['digest'],row['started'])):
             raise ValueError('lookup identity conflict')
         terminal = pod is None or pod.get('status') == 'TERMINATED'
         if not due and terminal:
@@ -313,6 +342,8 @@ class Experiment:
             with self.transaction():
                 self.event(self.timestamp(self.state()[0]),'pod_observed',pod.get('status'))
             return row['state']
+        if terminal:
+            related = [p for p in provider.inventory() if p.get('name') == name or p.get('id') == pod_id]
         if terminal and not related and provider.residuals_clear(name,pod_id) is True:
             with self.transaction():
                 current,_ = self.state()
@@ -347,7 +378,10 @@ class Experiment:
                 'delete_deadline':row['started']+manifest['deadline_seconds'] if row['started'] is not None else None,
                 'operator_action':('Verify the exact experiment in the provider console, permanently delete it '
                                    'if present, and inspect queued requests and attached storage.')
-                                  if row['state']=='reconciliation_required' else None,
+                                  if (row['state']=='reconciliation_required' or
+                                      row['state']=='deletion_uncertain' and row['pod_id'] is None) else None,
+                'pod_removal_confirmed':row['state']=='deletion_confirmed',
+                'worker_credentials_revoked':False,'execution_authorization_invalidated':False,
                 'provider_execution_fenced':False,'events':events}
 
 
@@ -358,6 +392,24 @@ def valid_id(value):
 def valid_generation(pod):
     value = pod.get('startedAt')
     return isinstance(value,str) and re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z',value) is not None
+
+
+def identity_environment(manifest,digest):
+    return {'SLIPUP_EXPERIMENT_ID':manifest['run_id'],'SLIPUP_MANIFEST_SHA256':digest}
+
+
+def matches_request(pod, manifest, digest, started):
+    if (not isinstance(pod,dict) or not valid_id(pod.get('id')) or pod.get('name') != manifest['pod']['name']
+            or pod.get('cloud') != 'SECURE' or pod.get('env') != identity_environment(manifest,digest)):
+        return False
+    try:
+        created = pod['createdAt']
+        if not isinstance(created,str) or not created.endswith('Z'):
+            return False
+        timestamp = datetime.fromisoformat(created[:-1]+'+00:00').timestamp()
+        return started-10 <= timestamp <= started+manifest['deadline_seconds']
+    except (KeyError,ValueError,OverflowError):
+        return False
 
 
 def watch(experiment, provider, *, poll_seconds=2, sleep=time.sleep):
@@ -390,5 +442,10 @@ def matching_spec(pod, manifest, check_rate=True):
 
 def safe_error(exc):
     code = getattr(exc,'status',None)
-    return 'http_'+str(code) if type(code) is int and 400 <= code <= 599 else (
-        'timeout' if isinstance(exc,TimeoutError) else 'identity_or_provider_unavailable')
+    if type(code) is int and 400 <= code <= 599:
+        return 'http_'+str(code)
+    category = getattr(exc,'category',None)
+    if category in ('timeout','connection_lost','invalid_content_type','oversized_response',
+                    'invalid_response','invalid_json','invalid_pod','incomplete_inventory'):
+        return category
+    return 'timeout' if isinstance(exc,TimeoutError) else 'identity_or_provider_unavailable'
