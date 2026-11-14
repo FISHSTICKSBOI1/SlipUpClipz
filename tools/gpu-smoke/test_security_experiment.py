@@ -269,6 +269,18 @@ controller.close()
         self.assertEqual(self.controller.report()['pod_id'],'pod_fixture')
         self.assertIsNotNone(self.controller.report()['operator_action'])
 
+    def test_watchdog_does_not_delete_during_normal_create_response_window(self):
+        self.approve()
+        self.watchdog.tick(self.api)
+        original = self.api.create
+        def visible_before_reply(spec):
+            pod = original(spec)
+            self.assertEqual(self.watchdog.tick(self.api),'creating')
+            self.assertNotIn(('DELETE','pod_fixture'),self.api.calls)
+            return pod
+        self.api.create = visible_before_reply
+        self.assertEqual(self.create(),'pod_fixture')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -17,6 +17,7 @@ ARTIFACTS = ('tools/gpu-smoke/host_security_preflight.py', 'tests/cloud-ai/linux
 GPU = 'NVIDIA GeForce RTX 4090'
 FINAL = ('deletion_confirmed', 'reconciliation_required')
 RETRY_SECONDS = 10
+CREATE_OBSERVATION_GRACE_SECONDS = 15
 
 
 def canonical(value):
@@ -284,6 +285,13 @@ class Experiment:
                 self.event(now,'watchdog_armed')
             if row['started'] is None:
                 return row['state']
+            # A normal POST may already be visible in inventory before its
+            # response arrives. Leave its bounded transport time to bind it.
+            # Explicit failure bypasses this grace; a dead controller cannot
+            # extend it by restarting or by sending another POST.
+            if (row['state'] == 'creating' and not row['requested'] and
+                    now < row['started'] + CREATE_OBSERVATION_GRACE_SECONDS and now <= int(self.clock())):
+                return row['state']
             expired = now >= row['started'] + manifest['deadline_seconds']
             if now < row['retry_at']:
                 if expired:
@@ -401,6 +409,17 @@ class Experiment:
                 'pod_removal_confirmed':row['state']=='deletion_confirmed',
                 'worker_credentials_revoked':False,'execution_authorization_invalidated':False,
                 'provider_execution_fenced':False,'events':events}
+
+    def operator_handoff(self):
+        """Non-secret recovery record for a second device, even before create."""
+        row,manifest = self.state()
+        planned_at = self.db.execute("SELECT at FROM audit WHERE action='planned'").fetchone()[0]
+        return {'run_id':manifest['run_id'],'digest':row['digest'],'pod_id':row['pod_id'],
+                'name':manifest['pod']['name'],'region':manifest['pod']['dataCenterIds'][0],
+                'image':manifest['pod']['image'],'gpu':manifest['pod']['gpu']['id'],
+                'gpu_count':manifest['pod']['gpu']['count'],'disk_gb':manifest['pod']['disk'],
+                'planned_at':planned_at,'started':row['started'],'latest_start':manifest['expires_at'],
+                'cleanup_seconds':manifest['cleanup_seconds'],'deadline_seconds':manifest['deadline_seconds']}
 
 
 def valid_id(value):

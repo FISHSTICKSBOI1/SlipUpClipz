@@ -34,13 +34,14 @@ no-isolation inference path.
   archives or production secrets.
 - Target 15 minutes total, stop probes and invoke deletion by minute 20,
   verify deletion by minute 30. The approval maximum is one Pod at
-  **$1.00/hour all-in, no top-up and a $0.50 outlay ceiling**. At the public
+  **$1.00/hour all-in, no top-up and a $0.50 planning target**. At the public
   $0.89/hour compute rate and the previous $0.004/hour 30 GB disk quote, 15
   minutes is about $0.224 and 30 minutes is about $0.447 before applicable
   fees. RunPod documents per-second Pod billing and no data ingress or
   egress charge. Verify the regional quote, minimum balance, taxes and
   auto-pay before asking for a run digest. No live quote was obtained.
-  Refuse launch if these costs cannot fit the ceiling. A watchdog and
+  Refuse launch if the estimate exceeds the target. The hourly rate is
+  a rate limit, with no $1 total cap. A watchdog and
   time limit do not guarantee a provider-side financial cap during an
   outage. If a provider-enforced $0.50 ceiling is mandatory and unavailable,
   this is NO-GO. [RunPod public rates](https://www.runpod.io/pricing) ·
@@ -146,19 +147,25 @@ that $0.50 is a target and that an outage may extend charges. The present
 HTTPS exercise uses a local simulator and does not establish these checkout
 facts or activate a live entry point.
 
-For a supervised rehearsal, have the watchdog process open the protected
-journal before submission and verify its heartbeat. Hand the operator the
-non-secret run ID, manifest digest, full generated name, UTC start and
-deadline, and exact Pod ID as soon as it is available. Keep that record on
-a second device so an outage does not make the journal the only copy.
+Before creation, have the watchdog open the protected journal and verify
+its heartbeat. Export the controller's non-secret `operator_handoff()`
+record to a second device. It identifies the run, digest, exact name,
+configuration, plan and expiry times, and relative deadlines. An operator
+without the Pod ID can use this window to locate the candidate. Update
+the second copy with the observed start time and exact ID when available.
+The HTTPS simulator rehearsed takeover after losing the create response
+and both journal connections, using only the pre-create handoff. Real
+RunPod console access and metadata visibility require account-owner review.
 Use the exact same journal after a watchdog crash. Keep the operator on
 the separate connection until reconciliation finishes. End the rehearsal
 if the operator or emergency connection is unavailable.
 
 ### Manual reconciliation after a lost create or delete response
 
-1. Preserve the journal. Read the run ID, manifest digest, UTC start window
-   and bound Pod ID if present. Do not issue another create request.
+1. On the second device, open the pre-create handoff. Use the actual UTC
+   launch time if available, otherwise the plan-to-expiry window. Use the
+   bound Pod ID if present. Preserve the original journal when accessible.
+   Do not issue another create request.
 2. In the same RunPod account or team, check **Pods** and queued work
    across regions. Inspect candidates using the exact generated name,
    provider ID if known, run and digest environment markers, creation time,
@@ -172,6 +179,60 @@ if the operator or emergency connection is unavailable.
    UTC time and any outstanding billing or support follow-up.
 4. Remain on duty until cleanup is corroborated. An outage or ambiguous
    result at minute 30 requires escalation and continued manual follow-up.
+
+## Final offline readiness review
+
+**NOT READY — SPECIFIC BLOCKERS.** The loopback HTTPS adapter, watchdog
+restart, and independent operator takeover passed in simulation. The real
+transport remains source-disabled and the paid one-run launch path has no
+reviewed composition that arms the live watchdog and runs the probe over
+pinned SSH. The account owner still needs to verify console visibility of
+the exact identity markers and emergency termination from the backup
+connection, and confirm a current eligible regional quote, balance, disk
+charges, one GPU, zero persistent volumes, automatic payments and top-up
+off, and an operator present through cleanup.
+
+### Proposed manifest for owner review
+
+No real run ID, expiring approval, or canonical manifest digest has been
+issued. Region is provisionally EU-RO-1. Its availability, checkout quote,
+dual-stack canary and SSH host fingerprint remain unresolved.
+
+- One Secure Cloud RTX 4090, 24 GB VRAM, at least 35 GB listed RAM and
+  4 vCPU. Require 32 GiB usable on the allocated host. Use the NVIDIA CUDA
+  digest above, 30 GB temporary disk and no persistent volumes. Only
+  pinned SSH and the approved synthetic canary are in scope.
+- Target 15 minutes. Begin cleanup by minute 20 or earlier on identity,
+  capability, probe, rate, connectivity, or supervision failure.
+  Escalate any unconfirmed deletion at minute 30. Rate at most $1/hr
+  all-in, no top-up, with the $0.50 planning target acknowledged as
+  unenforceable. Example prepaid minimum $0.894.
+- Credentials by reference only: `runpod-create`, `runpod-watchdog`,
+  `pilot-ssh-client`, `pinned-pod-host-key`. No Qwen and no recordings.
+  Probe code is unchanged from `ac97331b`. Bind the final controller
+  and transport bytes from the reviewed checkpoint when issuing the digest.
+
+| Probe artifact | SHA-256 |
+| --- | --- |
+| `host_security_preflight.py` | `de72a30f7396cd029828563d760c6098790ccd13aba09dd3ef67780eedf3b546` |
+| `linux-cgroup-fixture.py` | `d0e91c62602f54817f62e583195182b025fe0c0ac92bcdeae0e2876917f4d51e` |
+| `linux-cgroup-launch.py` | `deae07d4fff97d9c29e14883734e9e1643a433c93b50737ce78abe7576e5400e` |
+
+| Provider capability | Required observation |
+| --- | --- |
+| Cgroup delegation | Trusted supervisor creates and controls a writable v2 subtree. Inference UID cannot mutate it. |
+| Worker and detached descendant containment | Inspect exact group membership and verify detached child remains contained. Cancel the group and observe it empty from outside inference. |
+| CUDA initialization and release | Exactly one visible GPU and successful allocation. Independent observer associates the CUDA workload to the exact execution and confirms its context is gone after exit or cancellation. |
+| IPv4 and IPv6 outbound isolation | Both canaries first reachable through management. Inference and its child fail TCP and UDP, with no received payload and independent verification of the isolation policy. |
+| Worker identity and host generation | Authenticated worker and exact generation match the trusted enrollment. Stale certificate or generation loses authority. |
+| Independent termination evidence | Proof from outside inference covers the exact process tree and GPU context, or a separately established permanent host-generation fence. Missing evidence means occupied. |
+| Provider deletion | Exact lookup plus complete Pod, queue, and volume reconciliation corroborates removal. This does not release GPU execution occupancy. |
+
+Inconclusive observations stay inconclusive. The isolated dry run does
+not enroll or revoke production workers, touch credits, or authorize the
+customer workflow. The next action is to review and rehearse the live
+launch composition with an authorized operator, then freeze the verified
+configuration into a fresh digest for separate approval.
 
 ## Run order and stop conditions
 

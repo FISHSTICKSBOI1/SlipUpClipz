@@ -188,3 +188,49 @@ subjectAltName=DNS:localhost
         self.assertEqual(f.advance(),'deletion_uncertain')
         self.assertEqual(f.advance(),'deletion_confirmed')
         self.assertEqual(sum(call[0]=='POST' for call in server.calls),1)
+
+    def test_takeover_uses_pre_create_handoff_after_computer_loss(self):
+        server = self.server()
+        f = fixtures.SecurityExperimentTests()
+        f.setUp()
+        self.addCleanup(f.doCleanups)
+        f.api = self.client(server)
+        # Copy only non-secret information before any create attempt. The
+        # operator never sees the journal, the provider token, or the Pod ID.
+        handoff = json.loads(json.dumps(f.controller.operator_handoff()))
+        self.assertIsNone(handoff['pod_id'])
+        self.assertIsNone(handoff['started'])
+        f.approve()
+        f.watchdog.tick(f.api)
+        server.replies['POST','/v2/pods']=[('lost',None,'')]
+        with self.assertRaisesRegex(RuntimeError,'uncertain'):
+            f.create()
+        f.controller.close()
+        f.watchdog.close()
+        operator = RunpodV2.https_fixture(server.http.server_port,'test-independent-operator',
+                                          ca_file=self.path/'ca.pem')
+        clean = operator.inventory()[0]
+        unrelated = [
+            {**clean,'id':'other','name':handoff['name']+'-extra'},
+            {**clean,'id':'lookalike','env':{'SLIPUP_EXPERIMENT_ID':handoff['run_id']}},
+        ]
+        required = {'SLIPUP_EXPERIMENT_ID':handoff['run_id'],'SLIPUP_MANIFEST_SHA256':handoff['digest']}
+        self.assertEqual(clean['env'],required)
+        # Simulated console comparisons, using only the handoff and what a
+        # separately authenticated operator sees in provider inventory.
+        candidates = [p for p in unrelated + [clean] if (
+            p['name'] == handoff['name'] and p['env'] == required and p['cloud'] == 'SECURE' and
+            p['image'] == handoff['image'] and p['dataCenterId'] == handoff['region'] and
+            p['disk'] == handoff['disk_gb'] and p['gpu']['id'] == handoff['gpu'] and
+            p['gpu']['count'] == handoff['gpu_count'] and not any(p['mounts'].values()) and
+            handoff['planned_at']-10 <= datetime.fromisoformat(
+                p['createdAt'].replace('Z','+00:00')).timestamp() <= handoff['latest_start'])]
+        self.assertEqual(len(candidates),1)
+        pod_id = candidates[0]['id']
+        self.assertEqual(operator.get(pod_id)['env'],required)
+        operator.delete(pod_id)
+        for _ in range(2):
+            self.assertIsNone(operator.get(pod_id))
+            self.assertEqual(operator.inventory(),[])
+            self.assertTrue(operator.residuals_clear(handoff['name'],pod_id))
+        self.assertEqual([p for m,p,*_ in server.calls if m=='DELETE'],['/v2/pods/pod_fixture'])
