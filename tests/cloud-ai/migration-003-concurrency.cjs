@@ -16,6 +16,7 @@ const { digest, PROFILE_DIGEST } = require('../../netlify/lib/cloud-ai/provider/
 const { MODEL } = require('../../netlify/lib/cloud-ai/service.cjs')
 const { wav } = require('./fixtures.cjs')
 const { randomBytes, randomUUID } = require('node:crypto')
+const { python, launcherCredentials } = require('./windows-launcher-fixture.cjs')
 
 const [port, directory] = process.argv.slice(2)
 assert.match(basename(directory), /^slipupclipz-003-test-[0-9a-f]{32}$/)
@@ -137,6 +138,7 @@ function workerChannels(db, workerId, verifyTermination) {
 }
 
 async function customerTransaction() {
+  assert.ok(python,'Windows and existing Python required for real process-tree fixture')
   const {createCloudService}=require('../../netlify/lib/cloud-ai/service.cjs')
   const {createPostgresRepository}=require('../../netlify/lib/cloud-ai/pg/repository.cjs')
   const {createLocalLauncher}=require('../../netlify/lib/cloud-ai/provider/local-launcher.cjs')
@@ -174,7 +176,7 @@ async function customerTransaction() {
           operation==='read'?row.status==='succeeded'&&row.state==='closed':row.output_pending===true)
     }}
   let broker=createLocalAudioBroker(brokerConfig)
-  const launcher=createLocalLauncher({directory:scratch,executable:process.execPath,
+  const launcher=createLocalLauncher({...launcherCredentials(),directory:scratch,executable:process.execPath,
     args:['-e',`process.stdout.write(require(${JSON.stringify(require.resolve('./fixtures.cjs'))}).wav())`],
     async authorize(operation,b){
       const {rows:[row]}=await admin.query(`SELECT job_id,worker_id,epoch,state,fingerprint
@@ -182,7 +184,17 @@ async function customerTransaction() {
       return row?.job_id===b.jobId&&row.worker_id===workerId&&b.workerId===workerId&&row.epoch===b.epoch&&
         row.state==='running'&&(operation!=='launch'||b.fingerprint===row.fingerprint)
     }})
-  const {client,worker:channel}=workerChannels(admin,workerId,launcher.verifyTermination)
+  const {client,worker:exchange}=workerChannels(admin,workerId,launcher.verifyTermination)
+  let loseFinish=true, finishReceipt
+  const channel=async(operation,identity,payload)=>{
+    const reply=await exchange(operation,identity,payload)
+    if(operation==='finish'&&loseFinish){
+      loseFinish=false
+      finishReceipt=reply
+      throw Error('synthetic finish acknowledgement loss')
+    }
+    return reply
+  }
   let launches=0
   function serviceWith(repo=repository){
     let service
@@ -205,8 +217,12 @@ async function customerTransaction() {
     const [job,replay]=await Promise.all([service.createJob(token,input),service.createJob(token,input)])
     assert.equal(replay.id,job.id)
     assert.equal((await service.balance(token)).reserved,1)
+    await assert.rejects(service.readOutput(token,job.id),{code:'output_unavailable'})
     await service.runJob(job.id)
     assert.equal((await service.getJob(token,job.id)).status,'succeeded')
+    const signed=JSON.parse(readFileSync(resolve(scratch,finishReceipt.executionId+'.exit'),'utf8'))
+    assert.equal(finishReceipt.receiptId,signed.row.receiptId)
+    assert.equal(signed.row.active,0)
     broker.close()
     broker=createLocalAudioBroker(brokerConfig)
     service=serviceWith()
@@ -254,8 +270,33 @@ async function customerTransaction() {
     assert.equal(launches,2)
     // The fixture policy denies read after settlement failed even with the exact write identity.
     await assert.rejects(broker.read(target),{code:'storage_forbidden'})
+    const lost={jobId:randomUUID(),executionId:randomUUID(),owner:'owner',text:'No worker should start.',
+      refText:'Synthetic sample.',referenceSha256:hash,language:'English',model:MODEL,deadline:Date.now()+10000}
+    const fingerprint=digest(JSON.stringify([lost.owner,lost.referenceSha256,lost.text,lost.refText]))
+    await client('submit',lost,{profileDigest:PROFILE_DIGEST,fingerprint})
+    const recovery=createWorkerSupervisor({workerId,readReference:async()=>bytes,runtime:{
+      async run(){assert.fail('lost start acknowledgement must not launch the worker')},stopAndFence:launcher.stopAndFence,
+    },async channel(operation,identity,payload){
+      const reply=await exchange(operation,identity,payload)
+      if(operation==='start')throw Error('synthetic start acknowledgement loss')
+      return reply
+    }})
+    await assert.rejects(recovery.run(lost),/synthetic start acknowledgement loss/)
+    const {state,epoch}=await client('status',lost)
+    assert.equal(state,'running')
+    const competitor={jobId:randomUUID(),executionId:randomUUID()}
+    await client('submit',competitor,{profileDigest:PROFILE_DIGEST,fingerprint})
+    await assert.rejects(exchange('claim',competitor,{workerId,fingerprint}),{code:'controller_capacity'})
+    const {receipt}=await recovery.recover(lost)
+    assert.equal(receipt.state,'failed')
+    assert.equal((await recovery.recover(lost)).receipt.receiptId,receipt.receiptId)
+    await assert.rejects(launcher.launch({...lost,workerId,epoch,fingerprint,input:Buffer.from('{}')}),
+      {code:'controller_authentication'})
+    assert.equal((await exchange('claim',competitor,{workerId,fingerprint})).state,'authorized')
+    await client('cancel',competitor)
+    console.log('Passed lost start acknowledgement, occupied capacity, durable recovery and delayed launch denial')
     console.log('Passed storage-before-settlement interruption with PostgreSQL hold restoration and orphan cleanup')
-    console.log('Passed synthetic customer transaction with PostgreSQL, real child, encrypted broker, capture, retrieval and cleanup')
+    console.log('Passed synthetic customer transaction with PostgreSQL, Windows Job Object, lost finish acknowledgement, encrypted broker, capture, retrieval and cleanup')
   } finally {broker.close();await repository.close()}
 }
 

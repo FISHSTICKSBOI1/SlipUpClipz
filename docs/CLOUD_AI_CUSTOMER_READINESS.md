@@ -203,21 +203,41 @@ persistent broker evidence remains a future integration.
 
 ### Local launcher and private audio broker
 
-The controlled local launcher uses an exclusive launch intent per execution,
-records the actual child PID, and syncs observed exit evidence and the output
-hash before acknowledging it. A replacement launcher can read a recorded
-exit. An intent without exit evidence remains occupied; PID alone is
-insufficient because it can be reused. The local adapter only supports an
-approved child that does not create descendants. A production launcher must
-use an independently verified process-tree boundary, persist host-generation
-identity, and prevent delayed starts after fencing. The local fixture does not
-run the Qwen container or establish RunPod security.
+The local Windows launcher uses an unnamed Job Object with kill-on-close and
+breakaway disabled. It assigns the worker at process creation and explicitly
+lists inherited I/O handles. A separate helper observes the original process
+handle and the Job Object's active member count. It kills remaining descendants
+after a parent exit or on cancellation or timeout. Real tests exercise a
+detached Node child inside this boundary. See the [Windows Job Object contract](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+and [creation-time assignment](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute).
+
+Exclusive intent creation prevents two starts and lets a fence win before a
+delayed start. The signed exit record binds job, execution, worker, epoch,
+launcher and attempt IDs, process PID and creation time, outcome, receipt ID,
+and the output hash. The controller persists the independently verified receipt
+ID. A replacement can request cancellation through the durable stop marker.
+Without a signed exit or a prelaunch tombstone, capacity remains occupied and
+recovery never kills a process identified only by PID. This holds even if the
+original launcher died after the helper observed an empty job and before the
+launcher could sign it.
+
+The Windows adapter runs controlled synthetic binaries using existing Python.
+It assumes an integrity-protected registry, a stable launcher identity and
+signing key, and a trusted OS account. The fixture shares a Windows account
+with the child. It establishes kernel job membership for directly created
+children, with no adversarial same-account isolation proof. A process brokered
+by an external system service is outside this boundary. Power-loss persistence
+and rollback of the registry have not been tested. Treat missing or corrupt
+records on an untrusted or restored host as uncertain. The fixture does not
+exercise Qwen, GPU-context recovery, or RunPod termination.
 
 The private broker uses transactional local SQLite storage, AES-256-GCM
 bound to object identity, and an injected authorization policy. It stores one
 immutable payload per write and retains a permanent tombstone after erasure.
 The write and fence transactions serialize late writes across connections.
-Use a protected local directory and stable secret provisioning. SQLite
+Use a protected local directory and stable secret provisioning. The broker
+rejects wrong or missing keys and validates stored ciphertext before replaying
+a write receipt. SQLite
 payload removal cannot attest physical erasure from disks or backups. Remote
 integration needs authenticated TLS, an independent storage authorization
 broker, authoritative object-version and multipart deletion evidence, and a
@@ -225,17 +245,27 @@ retention policy for backups and tombstones.
 
 The disposable PostgreSQL customer fixture connects the existing controller,
 supervisor, append-only credit ledger and private reference flow to the
-launcher and broker. It runs a real synthetic Node child, verifies one
-reservation and capture, reopens the broker for authorized retrieval, then
-revokes consent and checks cleanup. A separate fixture exercises abrupt exit
-after broker commit. Existing settlement recovery returns the hold and erases
-unsettled output; it does not rerun inference or deliver uncharged audio.
+launcher and broker. It runs a real synthetic Node child, discards the committed
+finish acknowledgement and recovers via status. It verifies retrieval is blocked
+before settlement, checks one capture, reopens the broker for authorized
+retrieval, then revokes consent and checks cleanup. The lost-start test holds
+capacity until the launcher fences the unstarted assignment, then rejects
+delayed launches. A separate fixture exercises abrupt exit after broker
+commit. Settlement recovery returns the hold, erases unsettled output, and
+keeps it unavailable for delivery.
 
 ### Next provider integration test
 
 Use synthetic input with the pinned image and an isolated backend. Verify
 CUDA with restricted worker egress, including child processes. Kill the
 supervisor after a durable start and interrupt the finish acknowledgement.
+Require a trusted GPU-host generation identifier, enforced per-execution
+process-tree containment, and proof from outside the inference workload that
+the entire tree and CUDA context are gone. If the host stops responding,
+retain occupancy until the provider proves deletion of that exact host
+generation and the dispatcher has durably blocked further starts. Exercise
+those conditions through mutually authenticated TLS. Validate private-store
+version deletion and multipart aborts independently of application receipts.
 Check that execution is never duplicated, occupancy survives uncertainty,
 stale epochs cannot publish output, verified termination can release
 occupancy, and the stored WAV hash gates exactly one settlement. Verify

@@ -40,6 +40,7 @@ function transition(row, r, occupied, capacity) {
     if (p.state === 'succeeded' && !sha256(p.resultHash)) throw error('controller_invalid_receipt')
     next.state=next.cancel ? 'cancelled' : p.state
     next.resultHash=next.state==='succeeded' ? p.resultHash : null
+    if (r.terminationReceiptId) next.receiptId=r.terminationReceiptId
   }
   if (terminal(next.state) && !next.receiptId) next.receiptId=randomUUID()
   if (terminal(next.state)) next.cleanupPending=true
@@ -71,6 +72,7 @@ function createController({ repository, clientKey, workerKey, authenticateWorker
         workerExpiresAt=worker.expiresAt
       }
       const r=open(key,'request',frame)
+      delete r.terminationReceiptId
       const allowed=role==='client'?['submit','status','cancel']:['claim','start','status','finish']
       if (!allowed.includes(r.operation)||!uuid(r.requestId)||!uuid(r.executionId)||!uuid(r.jobId)||r.jobId===r.executionId||
           !Number.isSafeInteger(r.expiresAt)||r.expiresAt<=now()||r.expiresAt>now()+30000||
@@ -85,7 +87,9 @@ function createController({ repository, clientKey, workerKey, authenticateWorker
         let verified
         try { verified=await bounded(signal=>verifyTermination(binding,{signal}),Math.min(2000,r.expiresAt-now())) }
         catch { throw error('controller_termination_unverified') }
-        if(verified!==true||r.expiresAt<=now())throw error('controller_termination_unverified')
+        if((verified!==true&&!uuid(verified?.receiptId))||r.expiresAt<=now())throw error('controller_termination_unverified')
+        // Only the trusted verifier may supply the identity of the local evidence.
+        if(verified!==true)r.terminationReceiptId=verified.receiptId
         r.payload={...r.payload,simulatedStopped:true}
       }
       let result

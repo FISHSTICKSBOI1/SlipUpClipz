@@ -41,8 +41,21 @@ function createLocalAudioBroker({ filename, key, authorize, now = Date.now }) {
     return row
   }
   function aad(t,hash,expiry){return JSON.stringify([t.objectKey,t.owner,t.writeId,hash,expiry])}
+  function decrypt(b,row) {
+    const blob=Buffer.from(row.ciphertext)
+    try {
+      const decipher=createDecipheriv('aes-256-gcm',credential,blob.subarray(0,12))
+      decipher.setAAD(Buffer.from(aad(b,row.sha256,row.expires)))
+      decipher.setAuthTag(blob.subarray(-16))
+      const bytes=Buffer.concat([decipher.update(blob.subarray(12,-16)),decipher.final()])
+      if(digest(bytes)!==row.sha256)throw Error()
+      return bytes
+    } catch { fail('storage_unavailable',503) }
+  }
   return Object.freeze({
-    close:()=>db.close(),
+    close() {
+      try { db.close() } finally { credential.fill(0) }
+    },
     async put(t,bytes,options={}) {
       inspectWav(bytes,{reference:t.referenceId!==undefined})
       bytes=Buffer.from(bytes)
@@ -54,6 +67,7 @@ function createLocalAudioBroker({ filename, key, authorize, now = Date.now }) {
         const row=lookup(b)
         if(row){
           if(row.fence_id||row.sha256!==hash||row.expires!==expiresAt||!row.ciphertext)fail('storage_unavailable',503)
+          decrypt(b,row)
         }else{
           const iv=randomBytes(12), cipher=createCipheriv('aes-256-gcm',credential,iv)
           cipher.setAAD(Buffer.from(aad(b,hash,expiresAt)))
@@ -67,15 +81,7 @@ function createLocalAudioBroker({ filename, key, authorize, now = Date.now }) {
     async read(t,options={}) {
       const b=await target('read',t,options), row=lookup(b)
       if(!row?.ciphertext||row.fence_id||row.expires<=now())fail('output_unavailable',410)
-      const blob=Buffer.from(row.ciphertext)
-      try {
-        const decipher=createDecipheriv('aes-256-gcm',credential,blob.subarray(0,12))
-        decipher.setAAD(Buffer.from(aad(b,row.sha256,row.expires)))
-        decipher.setAuthTag(blob.subarray(-16))
-        const bytes=Buffer.concat([decipher.update(blob.subarray(12,-16)),decipher.final()])
-        if(digest(bytes)!==row.sha256)throw Error()
-        return bytes
-      } catch { fail('storage_unavailable',503) }
+      return decrypt(b,row)
     },
     async fence(t,options={}) {
       const b=await target('erase',t,options)

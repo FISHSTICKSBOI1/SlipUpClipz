@@ -86,15 +86,17 @@ test('transport-authenticated workers cannot impersonate the owner of an occupie
 
 test('authenticated worker cannot finish without independent, exact termination evidence',async()=>{
   const f=setup(), job=f.id(), id=randomUUID(), key=randomBytes(32)
+  const receiptId=randomUUID()
   let evidence
   const controller=f.controller({authenticateWorker:async()=>({id,key,expiresAt:f.now()+30000}),
-    verifyTermination:async binding=>JSON.stringify(binding)===JSON.stringify(evidence)})
+    verifyTermination:async binding=>JSON.stringify(binding)===JSON.stringify(evidence)&&{receiptId}})
   const c=f.channel('client',controller)
   const w=createChannel({controller,key,role:'worker',now:f.now})
   await f.submit(c,job)
   const {epoch}=await w('claim',job,{workerId:id})
   await w('start',job,{workerId:id,epoch})
-  const payload={workerId:id,epoch,state:'succeeded',resultHash:digest(wav()),simulatedStopped:true}
+  const payload={workerId:id,epoch,state:'succeeded',resultHash:digest(wav()),simulatedStopped:true,
+    terminationReceiptId:randomUUID()}
   await assert.rejects(w('finish',job,payload),{code:'controller_termination_unverified'})
   evidence={jobId:job.jobId,executionId:job.executionId,workerId:id,epoch,
     state:'succeeded',resultHash:digest(wav())}
@@ -102,7 +104,9 @@ test('authenticated worker cannot finish without independent, exact termination 
   assert.equal((await c('status',job)).state,'running')
   const attempts=await Promise.allSettled([w('finish',job,payload),w('finish',job,payload)])
   assert.equal(attempts.filter(x=>x.status==='fulfilled').length,1)
-  assert.equal((await c('status',job)).resultHash,payload.resultHash)
+  const finished=await c('status',job)
+  assert.equal(finished.resultHash,payload.resultHash)
+  assert.equal(finished.receiptId,receiptId)
 })
 test('single-slot concurrent claims, incorrect receipt and out-of-order start are rejected',async()=>{
   const f=setup(),c=f.channel(),w=f.channel('worker'),a=f.id(),b=f.id(),workerId=randomUUID()
