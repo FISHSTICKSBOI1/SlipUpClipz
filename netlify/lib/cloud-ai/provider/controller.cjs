@@ -60,16 +60,18 @@ function createController({ repository, clientKey, workerKey, authenticateWorker
   return Object.freeze({ transportSecurity:'in-process-only; verified TLS required before remote use',
     async exchange(role, frame, peer) {
       if(role!=='client'&&role!=='worker')throw error('controller_authentication')
-      let key=role==='client'?clientCredential:workerCredential, workerPrincipal, workerExpiresAt
+      let key=role==='client'?clientCredential:workerCredential, workerPrincipal, workerExpiresAt, hostGeneration
       if(role==='worker' && authenticateWorker){
         let worker
         try { worker=await bounded(signal=>authenticateWorker(peer,{signal}),2000) }
         catch { throw error('controller_authentication') }
         if(!uuid(worker?.id)||!validKey(worker?.key)||clientCredential.equals(worker.key)||
-          !Number.isSafeInteger(worker.expiresAt)||worker.expiresAt<=now())throw error('controller_authentication')
+          !Number.isSafeInteger(worker.expiresAt)||worker.expiresAt<=now()||
+          (worker.hostGeneration!==undefined&&!uuid(worker.hostGeneration)))throw error('controller_authentication')
         key=Buffer.from(worker.key)
         workerPrincipal=worker.id
         workerExpiresAt=worker.expiresAt
+        hostGeneration=worker.hostGeneration
       }
       const r=open(key,'request',frame)
       delete r.terminationReceiptId
@@ -83,7 +85,8 @@ function createController({ repository, clientKey, workerKey, authenticateWorker
         const { epoch, state, resultHash }=r.payload
         if(!uuid(epoch)||!['succeeded','failed','cancelled'].includes(state)||
           (state==='succeeded'?!sha256(resultHash):resultHash!=null))throw error('controller_invalid_receipt')
-        const binding=Object.freeze({jobId:r.jobId,executionId:r.executionId,workerId:workerPrincipal,epoch,state,resultHash:resultHash??null})
+        const binding=Object.freeze({jobId:r.jobId,executionId:r.executionId,workerId:workerPrincipal,epoch,state,
+          resultHash:resultHash??null,...(hostGeneration&&{hostGeneration})})
         let verified
         try { verified=await bounded(signal=>verifyTermination(binding,{signal}),Math.min(2000,r.expiresAt-now())) }
         catch { throw error('controller_termination_unverified') }

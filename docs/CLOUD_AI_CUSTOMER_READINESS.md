@@ -256,6 +256,97 @@ keeps it unavailable for delivery.
 
 ### Next provider integration test
 
+#### Linux host boundary and transport
+
+The existing launcher uses the same signed, exclusive assignment journal on
+Linux. Its trusted Python helper creates an execution-specific cgroup v2
+subtree, moves its bootstrap into it before running user code, drops to a
+separate UID/GID, clears supplementary groups and the environment, and sets
+`no_new_privs`. It observes the direct child and `cgroup.events`, kills
+remaining descendants through `cgroup.kill`, and removes only its own empty
+group. Process groups alone cannot contain a descendant that calls `setsid`.
+Use root-owned protected paths on a disposable host and hide writable cgroups
+and privileged control sockets from inference. This helper does not create
+container, mount, or network isolation. [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+
+If the helper is killed, the cgroup can remain populated and the verifier
+rejects the unacknowledged execution. The signed journal identifies the
+launcher, host generation, assignment and attempt, and records the boot ID
+and cgroup inode alongside the child PID. For any launched Linux process the
+controller's verifier also requires the configured accelerator-release
+callback. There is currently no real implementation of that callback.
+
+The dedicated worker listener uses TLS 1.3 with client certificates, explicit
+trust roots and server hostname validation. It resolves the peer certificate
+hash against a trusted inventory on every request. Expiry and revocation
+deny subsequent requests, including on existing connections. Rotate by
+enrolling the replacement certificate and retiring the old pin. Requests
+still use the existing authenticated frames and controller replay and epoch
+checks. This listener is unwired. The test uses real TLS with synthetic
+certificates, an in-memory inventory and repository, and a stubbed termination
+verifier. Production enrollment, secure key distribution, durable revocation,
+and host-generation association are pending. Assign each new host generation
+a unique worker UUID and durably bind it to the Pod ID and boot identity before
+admission. Never remap an existing worker ID to a replacement host. Store
+certificate pins and epochs outside inference, use a separate credential for
+object access, and keep terminated generations permanently ineligible to start.
+
+#### Provider selection and v2 observations
+
+| Option | Lifecycle, privacy, and operating cost |
+| --- | --- |
+| Dedicated Secure Cloud Pod | Direct control of the custom image and supervisor. Can keep a model warm, with idle GPU cost. The provider must first demonstrate the host privileges and CUDA-compatible network isolation required by the launcher. |
+| Managed Serverless | Flex workers can scale to zero with cold starts. Active workers cost money while idle. Managed retries, worker eviction, cancellation, and job status do not establish termination of the assigned process tree or prevent late work under our execution ID. Keep reference audio out of the job payload. |
+| Secure Cloud Pod plus separately authenticated supervisor | Preferred for the first synthetic customer transaction. Keep the existing controller, storage authorization, and settlement outside the inference container. This adds a control channel and host inventory while letting us test the trust boundary directly. Revisit Serverless after its retry and fencing semantics can be demonstrated. |
+
+Sources for provider behavior and pricing are [Pod lifecycle](https://docs.runpod.io/pods/manage-pods),
+[Serverless request operations](https://docs.runpod.io/serverless/endpoints/send-requests),
+and [Serverless billing](https://docs.runpod.io/serverless/pricing). No quote or
+live account status was checked during this milestone.
+
+The smoke runner already uses HTTPS with Bearer authentication on REST v2
+for Pod creation, inventory, lookup, catalog and deletion. Its optional
+balance query still uses GraphQL because v2 has no equivalent. Use an
+operator-confirmed balance as the fallback and remove the legacy query
+before GraphQL retirement. No existing REST v1 call was found. See
+[RunPod API migration guidance](https://docs.runpod.io/api-reference-v2/migrate-from-v1).
+
+The new read-only v2 observer distinguishes the documented states and checks
+the exact Pod ID, name and Secure Cloud tier. It refuses redirects and keeps
+timeouts, permission errors, malformed replies and rate limits unknown.
+`EXITED` is resumable. `DELETE` returning 204, an exact lookup reporting
+`TERMINATED`, or a 404 are control-plane observations. None alone is an
+execution receipt. Reconcile deletion with authenticated inventory, the
+durable association and credential revocation, and independently validate
+what RunPod guarantees about processes and pending actions. Detect image or
+container restart before re-admitting the worker. [Get Pod](https://docs.runpod.io/api-reference-v2/pods/get-a-pod) · [Terminate Pod](https://docs.runpod.io/api-reference-v2/pods/terminate-a-pod)
+
+#### Operator recovery and private storage
+
+Keep a durable incident record for unknown host, unverified termination,
+storage cleanup pending and settlement outcome unknown. Record the job,
+execution, epoch, host generation, reason and verifier receipt identities.
+Disable new claims for the suspect generation. Retry observations with
+backoff and escalate missing receipts or provider outages to an authorized
+operator. Release occupancy only after the execution fence is verified or
+the exact generation is independently proven dead and permanently denied
+new starts. Consult the existing settlement record before any financial
+transition. Ambiguous evidence must neither capture nor refund credits.
+Retry reference and output cleanup independently.
+
+The SQLite broker contract is the integration boundary. A production adapter
+needs a private bucket, broker-only scoped credentials, authenticated
+encryption and SHA-256 verification, immutable conditional writes, and a
+durable mapping from the write ID to the committed object version. Keep
+multipart disabled for the first pilot. If enabled later, persist every
+upload ID, fence new and queued writes, abort outstanding parts, and verify
+all versions and delete markers through complete listings before acknowledging
+cleanup. A key's absence from a current-object lookup alone is insufficient.
+Define retention for replicas, backups and tombstones with the provider.
+The real object-store adapter and erasure verification are still pending.
+
+#### First controlled synthetic transaction
+
 Use synthetic input with the pinned image and an isolated backend. Verify
 CUDA with restricted worker egress, including child processes. Kill the
 supervisor after a durable start and interrupt the finish acknowledgement.

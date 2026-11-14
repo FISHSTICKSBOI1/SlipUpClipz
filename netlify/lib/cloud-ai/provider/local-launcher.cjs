@@ -10,14 +10,21 @@ const { digest } = require('./profile.cjs')
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
 const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 const windowsHelper = path.join(__dirname, 'windows-job-launch.py')
+const linuxHelper = path.join(__dirname, 'linux-cgroup-launch.py')
 
-// Windows synthetic fixture. Only accept trusted binaries and a protected
-// registry. The evidence key never crosses into the job helper or worker.
-function createLocalLauncher({ directory, executable, args = [], authorize, python, evidenceKey, launcherId }) {
-  if (process.platform !== 'win32' || ![directory, executable, python].every(p => typeof p === 'string' && path.isAbsolute(p)) ||
+// Only accept trusted binaries and a protected registry. The evidence key
+// never crosses into the helper or worker.
+function createLocalLauncher({ directory, executable, args = [], authorize, python, evidenceKey, launcherId, linux }) {
+  const isLinux = process.platform === 'linux'
+  if ((!isLinux && process.platform !== 'win32') || ![directory, executable, python].every(p => typeof p === 'string' && path.isAbsolute(p)) ||
       typeof authorize !== 'function' || !Buffer.isBuffer(evidenceKey) || evidenceKey.length !== 32 || !uuid(launcherId)) {
     throw error('controller_configuration')
   }
+  const positiveId = value => Number.isInteger(value) && value > 0 && value < 4294967295
+  if (isLinux && (typeof linux?.cgroupRoot !== 'string' || !path.isAbsolute(linux.cgroupRoot) ||
+      !positiveId(linux.uid) || !positiveId(linux.gid) || !uuid(linux.hostGeneration) ||
+      typeof linux.verifyAcceleratorRelease !== 'function')) throw error('controller_configuration')
+  const host = isLinux && Object.freeze({...linux})
   const credential = Buffer.from(evidenceKey)
   const commandArgs = [...args]
   const active = new Map()
@@ -58,8 +65,11 @@ function createLocalLauncher({ directory, executable, args = [], authorize, pyth
 
   async function authorized(operation, binding) {
     const {jobId, executionId, workerId, epoch} = binding
-    const b = {jobId, executionId, workerId, epoch, launcherId}
+    const b = {jobId, executionId, workerId, epoch, launcherId, ...(host && {hostGeneration: host.hostGeneration})}
     if (![jobId, executionId, workerId, epoch].every(uuid) || jobId === executionId) throw error('controller_invalid_request')
+    if (host && binding.hostGeneration !== undefined && binding.hostGeneration !== host.hostGeneration) {
+      throw error('controller_stale_authorization')
+    }
     if (await authorize(operation, {...binding, ...b}) !== true) throw error('controller_authentication')
     return b
   }
@@ -91,16 +101,25 @@ function createLocalLauncher({ directory, executable, args = [], authorize, pyth
       try { record(b, 'intent', intent) }
       catch (e) { if (e.code === 'EEXIST') throw error('controller_duplicate_execution'); throw e }
 
-      const proc = spawn(python, ['-I', '-B', windowsHelper, file(b, 'stop'), String(binding.deadline), executable, ...commandArgs],
-        {cwd: directory, env: {SystemRoot: process.env.SystemRoot}, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']})
+      const helperArgs = [isLinux ? linuxHelper : windowsHelper, file(b, 'stop'), String(binding.deadline)]
+      if (host) helperArgs.push(host.cgroupRoot, intent.attemptId, String(host.uid), String(host.gid))
+      const proc = spawn(python, ['-I', '-B', ...helperArgs, executable, ...commandArgs],
+        {cwd: directory, env: isLinux ? {} : {SystemRoot: process.env.SystemRoot}, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe']})
       const parts = [], control = []
-      let size = 0, controlSize = 0, stopped = false
+      let size = 0, controlSize = 0, stopped = false, evidenceLost = false
       const stop = () => {
         stopped = true
         try { requestStop(b, intent) } catch { proc.kill() }
       }
       const deadline = setTimeout(stop, remaining)
-      const hardStop = setTimeout(() => proc.kill(), remaining + 3000)
+      const hardStop = setTimeout(() => {
+        evidenceLost = true
+        proc.kill()
+        // A descendant can retain the output descriptor after helper loss.
+        // Closing our side bounds the wait without claiming it exited.
+        proc.stdout.destroy()
+        proc.stderr.destroy()
+      }, remaining + 5000)
       deadline.unref()
       hardStop.unref()
       const promise = new Promise((resolve, reject) => {
@@ -121,11 +140,12 @@ function createLocalLauncher({ directory, executable, args = [], authorize, pyth
           clearTimeout(hardStop)
           binding.signal?.removeEventListener('abort', stop)
           try {
-            if (code !== 0 || controlSize > 4096) throw error('controller_termination_unverified')
+            if (code !== 0 || evidenceLost || controlSize > 4096) throw error('controller_termination_unverified')
             const result = JSON.parse(Buffer.concat(control).toString('utf8'))
-            const ran = ['exited', 'stopped', 'descendants_stopped'].includes(result.outcome) &&
-              Number.isInteger(result.pid) && result.pid > 0 && /^\d+$/.test(result.created) &&
-              Number.isInteger(result.exitCode) && Number.isInteger(result.members) && result.members > 0 && result.active === 0
+            const processIdentity = isLinux ? /^[a-f0-9-]{36}:\d+$/.test(result.created)
+              : /^\d+$/.test(result.created) && Number.isInteger(result.members) && result.members > 0
+            const ran = ['exited', 'stopped', 'descendants_stopped'].includes(result.outcome) && processIdentity &&
+              Number.isInteger(result.pid) && result.pid > 0 && Number.isInteger(result.exitCode) && result.active === 0
             if (!ran && result.outcome !== 'stopped_before_start') throw error('controller_termination_unverified')
             const wav = ran && result.outcome === 'exited' && result.exitCode === 0 && !stopped &&
               Date.now() < binding.deadline && !fs.existsSync(file(b, 'stop')) ? Buffer.concat(parts) : null
@@ -164,12 +184,15 @@ function createLocalLauncher({ directory, executable, args = [], authorize, pyth
       return {...b, exited: !!observed, fenced: !!observed, receiptId: observed?.receiptId,
         resultHash: observed?.resultHash ?? null}
     },
-    async verifyTermination(binding) {
+    async verifyTermination(binding, {signal} = {}) {
       const b = await authorized('verify', binding)
       const intent = read(b, 'intent')
       const observed = matches(intent, b) && evidence(b, intent)
       if (!observed || !uuid(observed.receiptId)) return false
       if (binding.state === 'succeeded' && (!sha256(binding.resultHash) || observed.resultHash !== binding.resultHash)) return false
+      if (host && (binding.hostGeneration !== host.hostGeneration ||
+          (observed.pid && await host.verifyAcceleratorRelease(Object.freeze({...observed}),{signal}) !== true))) return false
+      if (signal?.aborted) return false
       return {receiptId: observed.receiptId}
     },
   })
