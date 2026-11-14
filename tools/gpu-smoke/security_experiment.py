@@ -163,6 +163,7 @@ class Experiment:
                     emergency_console is not True or not isinstance(operator,str) or
                     not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',operator) or
                     type(quote_checked_at) is not int or not now-300 <= quote_checked_at <= now or
+                    expires_at > quote_checked_at+300 or
                     type(balance_milliusd) is not int or balance_milliusd < rate * 1000):
                 raise ValueError('approval or budget rejected')
             self.db.execute('UPDATE run SET state=?,result=?',('authorized',str(expires_at)))
@@ -182,12 +183,13 @@ class Experiment:
                     sha256(transport_bytes) != manifest['transport_sha256'] or
                     any(sha256(read_artifact(name)) != checksum for name,checksum in manifest['artifacts'].items())):
                 raise ValueError('artifact integrity mismatch')
-            self.db.execute('UPDATE run SET state=?,started=?,result=NULL',('creating',now))
+            self.db.execute('UPDATE run SET state=?,started=?',('creating',now))
             self.event(now,'create_requested')
             started = now
         try:
             spec = {**manifest['pod'],'env':identity_environment(manifest,digest)}
-            pod = provider.create(spec)
+            dispatch = getattr(provider,'create_approved',None)
+            pod = dispatch(self,run_id,digest) if dispatch else provider.create(spec)
             if not matches_request(pod,manifest,digest,started):
                 raise ValueError('create identity mismatch')
             with self.transaction():
@@ -208,6 +210,18 @@ class Experiment:
         except Exception as exc:
             self.cleanup('create_uncertain',safe_error(exc))
             raise RuntimeError('create failed or uncertain') from None
+
+    def consume_dispatch(self, run_id, digest):
+        with self.transaction():
+            row,manifest = self.state()
+            now = self.timestamp(row)
+            if (row['state'] != 'creating' or row['requested'] or row['digest'] != digest or
+                    manifest['run_id'] != run_id or now >= row['armed_until'] or now >= int(row['result']) or
+                    now != int(self.clock()) or
+                    self.db.execute("SELECT 1 FROM audit WHERE action='create_dispatched'").fetchone()):
+                raise ValueError('create dispatch is not authorized')
+            self.event(now,'create_dispatched')
+            return {**manifest['pod'],'env':identity_environment(manifest,digest)}
 
     def probe(self, provider, run_phase):
         try:
@@ -361,7 +375,11 @@ class Experiment:
             state = self.outcome('delete_requested',pod_id,reset_absence=True)
             if state in FINAL:
                 return state
-            provider.delete(pod_id)
+            delete = getattr(provider,'delete_approved',None)
+            if delete:
+                delete(self,pod_id)
+            else:
+                provider.delete(pod_id)
             with self.transaction():
                 self.event(self.timestamp(self.state()[0]),'delete_acknowledged',pod_id)
         else:

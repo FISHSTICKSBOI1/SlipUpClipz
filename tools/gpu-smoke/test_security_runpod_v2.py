@@ -17,7 +17,7 @@ import unittest
 
 
 class Server:
-    def __init__(self):
+    def __init__(self, tls_context=None):
         self.calls = []
         self.pod = None
         self.replies = {}
@@ -42,6 +42,8 @@ class Server:
                     return
                 self.send_response(status)
                 self.send_header('Content-Type',content)
+                if status == 307:
+                    self.send_header('Location','https://127.0.0.1:1/v2/pods')
                 if status == 429:
                     self.send_header('Retry-After','25')
                 self.end_headers()
@@ -55,6 +57,8 @@ class Server:
                 pass
 
         self.http = ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        if tls_context:
+            self.http.socket = tls_context.wrap_socket(self.http.socket,server_side=True)
         self.thread = threading.Thread(target=self.http.serve_forever,daemon=True)
         self.thread.start()
 
@@ -62,7 +66,8 @@ class Server:
         if method == 'POST' and path=='/v2/pods':
             mock = fixtures.MockProvider()
             pod = mock.create(body)
-            self.pod = {**pod,'cost':.89,'future_field':'ignored'}
+            self.pod = {**pod,'cost':.89,'future_field':'ignored',
+                        'createdAt':getattr(self,'created_at',pod['createdAt'])}
             return 201,self.pod,'application/json'
         if path.startswith('/v2/pods/'):
             if method=='DELETE':
@@ -202,11 +207,12 @@ class HttpIntegration(unittest.TestCase):
         f=self.fixture
         f.start()
         f.controller.cleanup('operator')
-        original=self.api.delete
-        def raced(pod_id):
-            RunpodV2(self.server.http.server_port,'test-operator').delete(pod_id)
-            original(pod_id)
-        self.api.delete=raced
+        original=self.api._request
+        def raced(method,path,expected,payload=None):
+            if method=='DELETE':
+                RunpodV2(self.server.http.server_port,'test-operator').delete(path.rsplit('/',1)[1])
+            return original(method,path,expected,payload)
+        self.api._request=raced
         self.assertEqual(f.watchdog.tick(self.api),'deletion_uncertain')
         self.assertEqual(f.advance(),'deletion_uncertain')
         self.assertEqual(f.advance(),'deletion_confirmed')

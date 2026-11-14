@@ -37,7 +37,8 @@ no-isolation inference path.
   **$1.00/hour all-in, no top-up and a $0.50 outlay ceiling**. At the public
   $0.89/hour compute rate and the previous $0.004/hour 30 GB disk quote, 15
   minutes is about $0.224 and 30 minutes is about $0.447 before applicable
-  fees. Verify current quote, minimum billing, transfer, taxes, balance and
+  fees. RunPod documents per-second Pod billing and no data ingress or
+  egress charge. Verify the regional quote, minimum balance, taxes and
   auto-pay before asking for a run digest. No live quote was obtained.
   Refuse launch if these costs cannot fit the ceiling. A watchdog and
   time limit do not guarantee a provider-side financial cap during an
@@ -103,15 +104,22 @@ fencing. The loopback HTTP fixture kills the watchdog after the server
 receives deletion, then restarts it to reconcile the same journal. It
 cannot prove survival if the local computer loses power or network access.
 
-The adapter currently connects only to numeric loopback and accepts only
-synthetic tokens. It implements bounded REST v2 create, lookup, inventory
+The adapter has a separate production configuration with a fixed HTTPS
+origin, OS certificate trust, hostname verification, and separate connect and
+read timers. Activation is disabled in source with no CLI or environment
+override. The watchdog CLI accepts only loopback and synthetic tokens. The
+HTTPS fixture exercises the same request path and validates certificate
+trust, expiry, and hostnames. It implements bounded REST v2 create, lookup, inventory
 pagination, delete, and queued and volume checks. It refuses redirects
 and has no legacy API fallback. It records a retry window after HTTP 429
 and escalates if the window extends beyond the deadline. A DELETE reply
 does not become a confirmation. The run report separately reports
 control-plane disappearance, credential revocation, execution authorization
 invalidation, and host fencing. Only the first can be established in the
-synthetic procedure, and it is simulated by this fixture.
+synthetic procedure, and it is simulated by this fixture. The fixture also
+verifies an HMAC over the final report and rejects a tampered report. Keep
+the audit key separate from provider credentials. This protects report
+integrity for parties sharing that key and does not attest provider behavior.
 
 Bind the live watchdog to a separate credential reference after review,
 validate the pinned SSH key and actual boot identity, and capture independent proof of
@@ -127,6 +135,25 @@ the protected journal after a crash. There is no installed Windows service,
 scheduled task, or external supervisor, so PC shutdown or disconnection
 requires the operator to take over. Automatic recovery does not issue
 another create command.
+
+Before requesting approval for a real experiment, review the one-run live
+entry point and rehearse its operator takeover. Bind the nominated operator,
+the region and actual GPU/disk quote, exact image and artifact hashes,
+the approved SSH host fingerprint and dual-stack canary, the run ID and
+expiring digest, $1/hour maximum, no automatic funding, 20-minute cleanup
+trigger and 30-minute submission deadline. Require explicit acknowledgement
+that $0.50 is a target and that an outage may extend charges. The present
+HTTPS exercise uses a local simulator and does not establish these checkout
+facts or activate a live entry point.
+
+For a supervised rehearsal, have the watchdog process open the protected
+journal before submission and verify its heartbeat. Hand the operator the
+non-secret run ID, manifest digest, full generated name, UTC start and
+deadline, and exact Pod ID as soon as it is available. Keep that record on
+a second device so an outage does not make the journal the only copy.
+Use the exact same journal after a watchdog crash. Keep the operator on
+the separate connection until reconciliation finishes. End the rehearsal
+if the operator or emergency connection is unavailable.
 
 ### Manual reconciliation after a lost create or delete response
 
