@@ -1,6 +1,6 @@
 'use strict'
 
-// Usage: node salad-pilot-group.cjs create|read GROUP APPROVED_PROBES_JSON
+// Usage: node salad-pilot-group.cjs create|read GROUP [APPROVED_PROBES_JSON] --profile step2|step3 [--reader-dpapi RECORD]
 
 const { readFile } = require('node:fs/promises')
 const readline = require('node:readline')
@@ -12,9 +12,25 @@ const organization = 'slipupclipz'
 const project = 'default'
 const origin = 'https://api.salad.com'
 const image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f'
-const command = ['/opt/qwen/venv/bin/python', '-B', '/opt/qwen/salad_host_preflight.py']
 const probeNames = ['startup_probe', 'readiness_probe', 'liveness_probe']
 const credential = /^[\x21-\x7e]{1,512}$/
+const profiles = {
+  step2: { image, command: ['/opt/qwen/venv/bin/python', '-B', '/opt/qwen/salad_host_preflight.py'] },
+  step3: {
+    image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:e3d2fc21f227ab0d0deb099e46e08daa723313c21a0fe12f28906af076d82cb0',
+    command: ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_host_preflight.py; exec sleep 900'],
+    startup_probe: step3Probe(0),
+    readiness_probe: step3Probe(1),
+    liveness_probe: step3Probe(0),
+  },
+}
+
+function step3Probe(exitCode) {
+  return {
+    exec: { command: ['/bin/sh', '-c', `exit ${exitCode}`] },
+    initial_delay_seconds: 0, period_seconds: 10, timeout_seconds: 5, success_threshold: 1, failure_threshold: 3,
+  }
+}
 
 async function maskedPrompt(label) {
   const input = process.stdin
@@ -57,14 +73,17 @@ function saladApi({ key, base = origin, allowTestLoopback = false, group }) {
       !(base === origin || (allowTestLoopback && /^http:\/\/127\.0\.0\.1:[0-9]+$/.test(base)))) {
     throw Error('Salad configuration')
   }
-  const collection = base + '/api/public/organizations/' + organization + '/projects/' + project + '/containers'
+  const organizationPath = base + '/api/public/organizations/' + organization
+  const collection = organizationPath + '/projects/' + project + '/containers'
   const path = collection + '/' + group
-  return async function request(method, suffix, expected, body) {
+  return async function request(method, suffix, expected, body, signal) {
     const headers = { 'Salad-Api-Key': key, 'Cache-Control': 'no-cache, no-store' }
     if (body !== undefined) headers['Content-Type'] = 'application/json'
-    const response = await fetch((suffix === null ? collection : path + suffix), {
+    const url = suffix === 'log-entries' ? organizationPath + '/log-entries' : suffix === null ? collection : path + suffix
+    const timeout = AbortSignal.timeout(10_000)
+    const response = await fetch(url, {
       method, headers, body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(10_000),
+      redirect: 'error', cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     })
     if (response.status === expected && expected === 200) return response.json()
     await response.body?.cancel()
@@ -77,8 +96,10 @@ function exactGroup(record, group, id) {
     record.organization_name === organization && record.project_name === project
 }
 
-function approvedGroup(probes) {
-  const approved = { image, command, gpuClass: gpu3090 }
+function approvedGroup(profile, probes) {
+  if (profile === 'step3' && probes === undefined) return { ...structuredClone(profiles.step3), gpuClass: gpu3090 }
+  if (profile !== 'step2') throw Error('Salad profile')
+  const approved = { ...structuredClone(profiles.step2), gpuClass: gpu3090 }
   for (const name of probeNames) {
     const argv = probes?.[name]?.exec?.command
     if (!Array.isArray(argv) || !argv.length || argv.some(arg => typeof arg !== 'string' || !arg.length)) {
@@ -89,9 +110,9 @@ function approvedGroup(probes) {
   return approved
 }
 
-async function manageGroup({ action, group, probes, reader, ...connection }) {
+async function manageGroup({ action, group, profile = 'step2', probes, reader, ...connection }) {
   if (!['create', 'read'].includes(action)) throw Error('Salad action')
-  const approved = approvedGroup(probes)
+  const approved = approvedGroup(profile, probes)
   const request = saladApi({ ...connection, group })
   if (action === 'create') {
     if (!credential.test(reader?.username ?? '') || !credential.test(reader?.password ?? '')) {
@@ -143,16 +164,22 @@ function readDpapiSecret(record, expectedName) {
 
 async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output = console.log, readReader = readReaderDpapi } = {}) {
   try {
-    const [action, group, probeFile, flag, readerRecord] = args
-    const dpapi = args.length === 5 && flag === '--reader-dpapi'
-    if (!(args.length === 3 || dpapi) || !['create', 'read'].includes(action) || !groupName.test(group)) throw Error('usage')
-    const probes = JSON.parse(await readFile(probeFile, 'utf8'))
-    approvedGroup(probes)
+    const [action, group, ...options] = args
+    const profileIndex = options.indexOf('--profile')
+    if (profileIndex < 0 || !['create', 'read'].includes(action) || !groupName.test(group)) throw Error('usage')
+    const [, profile] = options.splice(profileIndex, 2)
+    const readerIndex = options.indexOf('--reader-dpapi')
+    const dpapi = readerIndex >= 0
+    const [, readerRecord] = dpapi ? options.splice(readerIndex, 2) : []
+    if ((dpapi && !readerRecord) || !['step2', 'step3'].includes(profile) ||
+        options.length !== (profile === 'step2' ? 1 : 0)) throw Error('usage')
+    const probes = profile === 'step2' ? JSON.parse(await readFile(options[0], 'utf8')) : undefined
+    approvedGroup(profile, probes)
     const key = await prompt('Salad management key: ')
     const reader = action !== 'create' ? undefined : dpapi ? readReader(readerRecord) : {
       username: await prompt('GHCR reader username: '), password: await prompt('GHCR read-only token: '),
     }
-    const id = await run({ action, group, probes, key, reader })
+    const id = await run({ action, group, profile, probes, key, reader })
     if (typeof id === 'string' && uuid.test(id)) output('GROUP_ID ' + id)
   } catch (error) {
     if (typeof error?.groupId === 'string' && uuid.test(error.groupId)) output('GROUP_ID ' + error.groupId)
@@ -165,4 +192,4 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
 
 if (require.main === module) runCli(process.argv.slice(2)).then(code => { process.exitCode = code })
 
-module.exports = { manageGroup, runCli, maskedPrompt, saladApi, exactGroup, image, readDpapiSecret }
+module.exports = { manageGroup, runCli, maskedPrompt, saladApi, exactGroup, image, readDpapiSecret, approvedGroup }

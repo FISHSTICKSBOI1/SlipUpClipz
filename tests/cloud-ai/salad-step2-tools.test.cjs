@@ -114,7 +114,7 @@ test('Salad CLI emits only the failure line when the API reflects its auth heade
   const file = await scratch(t)
   await writeFile(file('probes.json'), JSON.stringify(probes))
   const output = []
-  assert.equal(await pilot.runCli(['read', group, file('probes.json')], {
+  assert.equal(await pilot.runCli(['read', group, file('probes.json'), '--profile', 'step2'], {
     prompt: async () => 'fixture-wrong-key', run: input => pilot.manageGroup({ ...input, ...connection }),
     output: line => output.push(line),
   }), 1)
