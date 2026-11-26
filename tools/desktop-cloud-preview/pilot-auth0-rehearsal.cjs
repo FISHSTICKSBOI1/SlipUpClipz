@@ -43,7 +43,7 @@ async function complete({ clientId, code, verifier, nonce, subjects, keys, jose,
 }
 
 async function rehearse({ clientId, subjects, connection, dependencyRoot }, send = fetch) {
-  if (connection !== 'slipupclipz-cloud-ai-pilot' || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw Error()
+  if (connection !== 'SlipUpClipz-Cloud-AI-Pilot' || process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') throw Error()
   const packageFile = resolve(dependencyRoot ?? resolve(__dirname, '../../netlify/lib/cloud-ai'), 'package.json')
   const jose = await import(pathToFileURL(createRequire(packageFile).resolve('jose')).href)
   const jwks = await readPilotJwks(send)

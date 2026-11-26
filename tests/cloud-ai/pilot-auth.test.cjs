@@ -12,7 +12,7 @@ try {
   josePath = createRequire(join(directory,'package.json')).resolve('jose')
 } catch { /* Run with the pinned pilot dependencies installed. */ }
 
-test('Cloud pilot accepts only enrolled development subjects, audience, Native client and scope',
+test('Cloud pilot requires an enrolled development subject, audience, Native client, scope and permission',
   {skip:!josePath},async () => {
     const jose = await import(pathToFileURL(josePath).href)
     const clientId = 'syntheticCloudNativeClient'
@@ -34,10 +34,12 @@ test('Cloud pilot accepts only enrolled development subjects, audience, Native c
     const accepted=await policy.authenticate(await jwt())
     assert.equal(accepted.subject,policy.accounts[0])
     assert.equal((await policy.authenticate(await jwt({sub:'auth0|pilotB'}))).subject,policy.accounts[1])
+    assert.equal(await policy.authenticate(await jwt({permissions:undefined})),null,
+      'a token with the required scope must also include the permission')
     for (const claims of [
       {aud:'urn:other:rewards'}, {aud:clientId}, {iss:'https://wrong.invalid/'}, {sub:'auth0|other'},
       {sub:'google-oauth2|pilotA'}, {azp:'differentCloudClient'}, {scope:'read:only'},
-      {permissions:undefined}, {permissions:[]}, {permissions:'cloud-ai:generate'},
+      {permissions:[]}, {permissions:['read:only']}, {permissions:'cloud-ai:generate'},
       {gty:'client-credentials'}, {iat:now+1}, {exp:now-1}, {exp:now+901},
     ]) assert.equal(await policy.authenticate(await jwt(claims)),null)
     assert.equal(await policy.authenticate(await jwt({}, {jku:'https://wrong.invalid/jwks'})),null)

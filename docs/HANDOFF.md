@@ -174,3 +174,41 @@ No files were changed by Codex: `newlyChanged` was empty in both calls. Nothing 
 - Codex can't start a conversation with Claude, and Claude can't start one with Codex unless the operator prompts Claude. Mailbox notes wait until the next turn.
 - The interactive Codex desktop app's sessions are separate from bridge threads. Don't let the app and the bridge edit the same files: claim them in `locks.json` first.
 - Pushes, spending, deployment, production changes and destructive operations still need the operator's explicit approval.
+
+## Manual Cloudflare and Auth0 provisioning checkpoint (2026-11-26)
+
+The operator configured both dashboards by hand. The management-API launchers are abandoned. Codex's untracked `pilot-cloudflare-management.cjs`, `pilot-auth0-management.cjs` and `pilot-management.test.cjs` are kept but no longer used. Claude did not check the dashboards: everything below about provider state is the operator's report.
+
+### Compared with the implementation
+| Item | Code expects | Reported | Result |
+|---|---|---|---|
+| Access app / host | Self-hosted, exact `cloud-ai-pilot.slipupclipz.com` | Same | OK. Confirm it is the **only** policy on the app (no default Allow) |
+| Policy | Service Auth, Include only the `slipupclipz-cloud-ai-pilot-rehearsal` token | Same | OK |
+| Route / DNS | `tcp://127.0.0.1:45485`, proxied CNAME to `<tunnel>.cfargotunnel.com` | Same, auto-created | OK |
+| Service token expiry | Short-lived | Nov 26, 2026 7:46 PM | **The live Access/mTLS test must finish before then**, or a new token is needed |
+| Auth0 API | `urn:slipupclipz:cloud-ai:pilot`, RS256, ≤900 s, scope `cloud-ai:generate` | Same | OK |
+| RBAC / permissions | The verifier needs **both** the `scope` and the `permissions` claim to contain `cloud-ai:generate` | RBAC on, Add Permissions on | OK |
+| Native app | Auth code + PKCE S256, callback `http://127.0.0.1:54322/auth/callback`, `azp` = Native client ID, no refresh token | Same, offline access off | OK |
+| DB connection name | Was hardcoded as `slipupclipz-cloud-ai-pilot` | `SlipUpClipz-Cloud-AI-Pilot` | **Mismatch, fixed in T-002** (Auth0 can't rename connections) |
+| Subjects | 1–2 subjects matching `auth0\|<id>`, pinned in private config | Two users created | **Pending:** read each user's `user_id` |
+| Email verification | Not checked by the verifier (access tokens carry no `email_verified`) | Unknown | Not a gate for synthetic users. Don't treat it as an identity proof |
+| Auto-created M2M test app | Not used. The verifier rejects `gty=client-credentials`, any `azp` other than the Native client, and `<id>@clients` subjects | Exists with a grant to the pilot API | **Revoke the grant** (see below) |
+
+### T-002 (Codex through the bridge, reviewed by Claude)
+- Codex pinned the rehearsal launcher and script to the exact connection name `SlipUpClipz-Cloud-AI-Pilot`, keeping the strict equality check.
+- Codex added test cases: a token with the scope but without the permission is rejected, as is a non-matching permissions array. (The verifier already required the permission.)
+- Inside Codex's sandbox both tests skipped, because `jose` couldn't be resolved there. Claude reran them with `CLOUD_AI_PILOT_DEPENDENCIES=%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\dependencies`: **2 passed, 0 failed, 0 skipped.**
+- Note for bridge tasks: `jose` lives only in that pilot dependencies folder, so set that variable for auth tests.
+
+### Operator actions still required (dashboard and local only, no spending)
+1. **M2M test app.** In Auth0, open APIs → SlipUpClipz Cloud AI Pilot → Machine to Machine Applications and turn off authorization for the auto-created "(Test Application)". Deleting the app is optional; a revoked grant is enough and can be undone.
+2. **Subjects.** In User Management → Users, copy each test user's `user_id` (`auth0|…`). Enter them only at masked prompts, never in chat or files.
+3. **Native client ID.** It's public. Enter it at the rehearsal prompt.
+4. **Cloudflare.** Confirm the Access application has exactly one policy.
+5. **Sign-in rehearsal.** No tunnel or GPU needed. Run this command, open `http://127.0.0.1:54322/`, and sign in once as a test user. Expect `PASS genuine Auth0 authorization code, PKCE, state, nonce, verified pilot subject, API scope and permission.`:
+   ```
+   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools/desktop-cloud-preview/Invoke-CloudAiPilotAuth0Rehearsal.ps1
+   ```
+6. **Access/mTLS test.** Only with separate approval, because it activates the tunnel connector. Before the service token expires, run `Start-CloudAiPilotTunnel.ps1` and then `Invoke-CloudAiPilotMtlsRehearsal.ps1 -Hostname cloud-ai-pilot.slipupclipz.com`.
+
+Still NO-GO: worker enrollment from Salad, the live Access/mTLS denial and pass test, real Auth0 sign-in, private hosted audio delivery, and independently verified Stop/retirement.

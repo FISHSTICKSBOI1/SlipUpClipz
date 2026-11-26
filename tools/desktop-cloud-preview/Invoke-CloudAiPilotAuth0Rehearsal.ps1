@@ -5,7 +5,7 @@ $result = 1
 try {
     $client = Read-Host 'Pilot Native client ID (public)'
     $subject = Read-Host 'Verified pilot database subject from Auth0 (masked)' -AsSecureString
-    $inputRecord = @{ clientId = $client; connection = 'slipupclipz-cloud-ai-pilot'
+    $inputRecord = @{ clientId = $client; connection = 'SlipUpClipz-Cloud-AI-Pilot'
         subjects = @([Net.NetworkCredential]::new('', $subject).Password)
         dependencyRoot = Join-Path $env:LOCALAPPDATA 'SlipUpClipzDev\cloud-ai-pilot-control\dependencies'
     }
