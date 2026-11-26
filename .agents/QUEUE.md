@@ -12,3 +12,4 @@ File locks live in `.agents/locks.json` (`owner`: claude | codex). Release locks
 | T-005 | codex | done | write | mTLS + tunnel launchers | Prep second-user Auth0 + Access/mTLS rehearsal; Claude reviewed diff, reran offline checks (both exit 0) |
 | T-006 | codex | done | write | salad-identity.cjs + test | Offline Salad IMDS JWT verifier, contract marked ASSUMED; Claude reviewed, 26/26 pass |
 | T-007 | codex | done | write | gpu-smoke salad_identity_probe + preflight flag + test | Redacted IMDS/JWKS probe, stdlib ES256; Claude set JWKS URL, 12/12 OK, RFC 6979 vector verified |
+| T-008 | claude | done | write | gpu-smoke salad_host_preflight.py, derive_salad_probe_oci.py | Rebuilt probe OCI locally: manifest sha256:8f40c20f..., reproducible, not pushed |
