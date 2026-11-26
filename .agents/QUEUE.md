@@ -16,3 +16,4 @@ File locks live in `.agents/locks.json` (`owner`: claude | codex). Release locks
 | T-009 | codex | done | write | push_oci_layout.py, salad-pilot-group.cjs, salad-watchdog-rehearsal.cjs (+tests) | Step 2 tooling; offline fakes only; see HANDOFF step 2 runbook |
 | T-010 | codex | done | write | salad-pilot-group.cjs profiles, salad-step3-supervisor.cjs, tests | Step 3 supervisor; Claude review + Codex plugin adversarial review fixes; 15/15 |
 | T-011 | codex | done | write | log-attestation, attestations pg, migration 010, enrollment core, step3 supervisor, tests | Control-host log-attested enrollment + operator gate; Claude fixed PG harness (stdio, cleanup masking) and Salad time format; 34/34 with PG |
+| T-012 | codex | done | write | salad_enrollment_key.py + tests + interop | Worker in-memory P-256 key, fingerprint line, RFC 6979 proofs; Node interop verified |
