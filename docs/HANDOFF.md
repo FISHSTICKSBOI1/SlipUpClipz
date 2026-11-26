@@ -361,3 +361,12 @@ If any tool fails while a group exists: Salad portal → Container Groups → ex
   - The Ed25519 rehearsal key files' ACLs aren't checked by the tool. Keep them in the protected pilot directory.
   - `PROBES.json` must hold the exact approved exec probes, which `matches()` compares. For the probe image (exit 78, never ready), the probes only need to exist and round-trip exactly.
 - **Runbook correction:** the tools print single `PASS`/`FAIL` codes, not the individual PASS lines described in the runbook above. Use these codes.
+
+## Step 2a — private image push PASSED (2026-11-26)
+- **First attempt failed** for two reasons:
+  - The window broke because `Start-Process` stripped the inner quotes from an inline `-Command`. Fixed with `tools/gpu-smoke/Invoke-PilotImagePush.ps1`, run with `-File` (0 parse errors).
+  - The push itself failed: authentication with the existing publisher DPAPI record **succeeded**, but GHCR answers the upload POST with `Location: /v2/<repo>/blobs/upload/<session>` (singular), which the strict check (OCI spec form `/uploads/`) rejected before any data was sent. Fix: accept both forms on the same origin and repository; all other checks unchanged.
+- The push now prints sanitized stage lines and a fixed `reason=` on failure, never URLs, headers or credentials. Push tests: 8/8 OK. The diagnosis printed only the path *shape*, with the session ID masked.
+- **Result:** `PASS OCI_PUSH` for `ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f`. 18 of 21 blobs were already in the registry and were skipped; only the 3 new blobs were sent. The registry returned the identical manifest digest.
+- **Privacy check:** an anonymous token request and an anonymous manifest GET both returned **401**. The saved **reader** DPAPI record (`read:packages`) returned **200** with the **identical digest**. Both credentials were the existing November 24 records; nothing was regenerated or displayed.
+- **Starting Salad credit:** $49.87 (operator). No Salad group exists yet. Next is step 2b, group creation, which waits for the operator's go-ahead.
