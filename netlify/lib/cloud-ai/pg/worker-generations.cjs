@@ -8,13 +8,26 @@ const { error } = require('../provider/protocol.cjs')
 function createWorkerGenerations({transaction, resolveSecret, now = Date.now}) {
   if (typeof transaction !== 'function' || typeof resolveSecret !== 'function') throw error('controller_configuration')
   const lock = db => db.query('SELECT pg_catalog.pg_advisory_xact_lock(724192, 5)')
-  const change = action => transaction(async db => { await lock(db); return action(db) })
+  const change = (action, {signal, timeoutMs = 5_000} = {}) => transaction(async db => {
+    signal?.throwIfAborted()
+    await db.query("SELECT set_config('statement_timeout', $1, true)", [String(timeoutMs)])
+    await lock(db)
+    signal?.throwIfAborted()
+    const result = await action(db)
+    signal?.throwIfAborted()
+    return result
+  })
+  // The standalone host schema also uses this store and has no pilot migrations.
+  const hardened = async db => (await db.query(`SELECT to_regprocedure(
+    'cloud_ai.worker_generation_enrollment_open(uuid)') IS NOT NULL AS enabled`)).rows[0].enabled
+  const enrollmentOpen = async db => await hardened(db)
+    ? 'AND cloud_ai.worker_generation_enrollment_open(g.generation_id)' : ''
   return Object.freeze({
-    register({generationId,workerId,podId,bootId}) {
+    register({generationId,workerId,podId,bootId}, options) {
       return change(db => db.query(`INSERT INTO cloud_ai.worker_generations
-        (generation_id,worker_id,pod_id,boot_id) VALUES ($1,$2,$3,$4)`,[generationId,workerId,podId,bootId]))
+        (generation_id,worker_id,pod_id,boot_id) VALUES ($1,$2,$3,$4)`,[generationId,workerId,podId,bootId]), options)
     },
-    enroll({generationId,certificate,secretRef,expiresAt,replacesPin}) {
+    enroll({generationId,certificate,secretRef,expiresAt,replacesPin}, options) {
       const cert = new X509Certificate(certificate)
       const pin = createHash('sha256').update(cert.raw).digest('hex')
       if (!Number.isSafeInteger(expiresAt) || expiresAt <= now() || expiresAt > Date.parse(cert.validTo) ||
@@ -28,10 +41,15 @@ function createWorkerGenerations({transaction, resolveSecret, now = Date.now}) {
             WHERE generation_id=$1 AND pin=$2 AND revoked_at IS NULL`,[generationId,replacesPin])
           if (!changed.rowCount) throw error('controller_authentication')
         }
-        await db.query(`INSERT INTO cloud_ai.worker_certificates (pin,generation_id,secret_ref,expires_at)
-          VALUES ($1,$2,$3,to_timestamp($4::double precision / 1000))`,[pin,generationId,secretRef,expiresAt])
+        if (await hardened(db)) {
+          await db.query('SELECT cloud_ai.register_worker_certificate($1,$2,$3,$4)',
+            [generationId,cert.raw,secretRef,new Date(expiresAt)])
+        } else {
+          await db.query(`INSERT INTO cloud_ai.worker_certificates (pin,generation_id,secret_ref,expires_at)
+            VALUES ($1,$2,$3,$4)`,[pin,generationId,secretRef,new Date(expiresAt)])
+        }
         return pin
-      })
+      }, options)
     },
     invalidate(generationId) {
       // Credential invalidation does not alter an execution or release capacity.
@@ -48,13 +66,15 @@ function createWorkerGenerations({transaction, resolveSecret, now = Date.now}) {
         WHERE e.job_id=$1 AND e.execution_id=$2 AND e.worker_id=$3 AND e.epoch=$4
           AND e.fingerprint=$5 AND e.host_generation=$6 AND e.state='running'
           AND NOT e.cancel_requested AND g.invalidated_at IS NULL
+          ${await enrollmentOpen(db)}
           AND EXISTS (SELECT 1 FROM cloud_ai.worker_certificates c WHERE c.generation_id=g.generation_id
             AND c.revoked_at IS NULL AND c.expires_at > clock_timestamp())`,
       [jobId,executionId,workerId,epoch,fingerprint,hostGeneration])).rowCount === 1)
     },
     async forInstance(instanceId, signal) {
-      const { rows } = await transaction(db => db.query(`SELECT generation_id,worker_id
+      const { rows } = await transaction(async db => db.query(`SELECT generation_id,worker_id
         FROM cloud_ai.worker_generations g WHERE pod_id=$1 AND invalidated_at IS NULL
+          ${await enrollmentOpen(db)}
           AND EXISTS (SELECT 1 FROM cloud_ai.worker_certificates c WHERE g.generation_id=c.generation_id
             AND c.revoked_at IS NULL AND c.expires_at > clock_timestamp())
         LIMIT 2`, [instanceId]))
@@ -65,6 +85,7 @@ function createWorkerGenerations({transaction, resolveSecret, now = Date.now}) {
       const row = await transaction(async db => (await db.query(`SELECT g.generation_id,g.worker_id,g.pod_id,
         c.secret_ref,c.expires_at FROM cloud_ai.worker_certificates c JOIN cloud_ai.worker_generations g USING(generation_id)
         WHERE c.pin=$1 AND c.revoked_at IS NULL AND g.invalidated_at IS NULL
+          ${await enrollmentOpen(db)}
           AND c.expires_at > clock_timestamp()`,[pin])).rows[0])
       if (!row || signal?.aborted) return null
       const key = await resolveSecret(row.secret_ref,{signal})

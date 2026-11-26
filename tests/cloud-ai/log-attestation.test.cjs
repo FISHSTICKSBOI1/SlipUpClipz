@@ -149,6 +149,37 @@ test('late conflicting line revokes an issued generation before provider Stop', 
   assert.ok(f.state.deleted)
 })
 
+for (const failure of ['timeout', 'revocation failure']) {
+  test(`post-issuance monitoring ${failure} triggers compromise and retirement`, { timeout: 15_000 }, async t => {
+    const f = await fixture(t)
+    const controller = f.config.controller
+    const enrollmentState = controller.enrollmentState
+    let reads = 0
+    let monitoringSignal
+    controller.enrollmentState = async (binding, { signal }) => {
+      if (++reads === 1) return enrollmentState(binding)
+      monitoringSignal = signal
+      if (failure === 'timeout') return new Promise(() => {})
+      throw Error('monitor failed')
+    }
+    if (failure === 'revocation failure') {
+      controller.close = async (_binding, compromised) => {
+        f.state.calls.push(['revoke', f.state.at, compromised])
+        throw Error('revoke failed')
+      }
+    }
+    assert.equal(await f.run(), 1)
+    assert.equal(monitoringSignal.aborted, failure === 'timeout')
+    const revoke = f.state.calls.findIndex(([call]) => call === 'revoke')
+    assert.equal(f.state.calls[revoke][2], true)
+    assert.ok(revoke < f.state.calls.findIndex(([call]) => call === 'stop'))
+    assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED'))
+    assert.equal(f.state.output.includes('ALERT REVOCATION_UNCONFIRMED'), failure === 'revocation failure')
+    if (failure === 'revocation failure') assert.ok(f.state.output.some(line => line.startsWith('MANUAL FALLBACK:')))
+    assert.ok(f.state.deleted)
+  })
+}
+
 for (const [name, options, reason] of [
   ['missing by startup deadline', { logs: () => [] }, 'startup-deadline'],
   ['multiple running instances', { instances: () => [instance, { ...instance, id: id(9) }] }, 'poll'],

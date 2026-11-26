@@ -581,3 +581,28 @@ Run 2 = push v3, create the stopped group, one `-Phase Run -MaxMinutes 12`. That
 
 ## Worker enrollment fallback design (2026-11-26)
 See `docs/CLOUD_AI_WORKER_ENROLLMENT_FALLBACK.md` (commit `7ced9545`). Recommendation: **Option B (log-attested key binding) with an operator approval gate for the first pilot**, revised after a Codex adversarial review that recommended pure D. C (env-var ticket) is rejected. **Next exact action:** owner approves B+gate (or D), then Codex implements the worker key line, the supervisor attestation, a trusted attestation record (possible migration 010) and the `log-attested` adapters via the bridge, offline and with tests. No GPU runs until then.
+
+## Log-attested synthetic enrollment (Option B + mandatory D gate): implemented offline (2026-11-26)
+**Owner approval:** B combined with mandatory D operator approval, **synthetic-only**. Signed Salad workload identity (IMDS) stays the preferred long-term solution. Isolation and GPU-memory cleanup remain **hard production gates**.
+
+| Task | Commit | What |
+|---|---|---|
+| T-011 (Codex, bridge) | `a92d2003` | Control host: explicit opt-in mode `log-attested-synthetic`, refused without the synthetic policy and **never selected on IMDS failure** (any `fallback` option is rejected, and the IMDS path is unchanged). Strict evidence from **provider labels only** (`resource.type=container`, project, group, instance_id, machine_id) plus the exact JSON line `{slipup_enrollment_key, lease, v:1}`. Fail closed on missing, duplicate, conflicting, stale (before Start or after the startup deadline), replayed (wrong lease), forged (`text_log` or identity fields inside `json_log`) or ambiguous evidence. 30 s completeness re-query. **Typed approval of the first 16 fingerprint hex characters, with no bypass.** Migration **010**: a trusted attestation record (written by the controller, read-only to the enroller, `approved_by_operator_at NOT NULL`) gates nonce release and issuance; one use; the raw nonce column isn't granted. Post-issuance monitoring revokes the generation on conflict or drift and then retires. |
+| T-012 (Codex, bridge) | `61e3b921` | Worker: `tools/gpu-smoke/salad_enrollment_key.py`. Stdlib P-256 key from `os.urandom` (rejection-sampled), never serialized or printed; SPKI fingerprint; compact fingerprint line; RFC 6979 deterministic signatures (A.2.5 vectors). Node verifies proofs exactly as `pilot-enrollment.cjs` does. |
+| T-013 (Codex, bridge) | this commit | Fixes from the adversarial review. Migration **011**: the enroller loses direct certificate `INSERT`; `register_worker_certificate` parses the certificate and requires its SPKI SHA-256 to equal the approved attestation key, with the generation valid and reserved; **`invalidated_at` is irreversible** (trigger); lookups reject generations from closed runs. Supervisor: every log-attested DB call is bounded by a timeout; a monitoring timeout or error counts as compromise, so it revokes, prints a fixed `ALERT`, and retires; a failed revoke prints `ALERT REVOCATION_UNCONFIRMED` plus the manual fallback and still retires. |
+
+**Claude's review fixes in T-011:** the PG test's `pg_ctl` hung on Windows piped stdio (fixed with `stdio: 'ignore'`), and cleanup errors were masking the real result (now reported separately); log-query times used milliseconds, which Salad rejects (fixed to `YYYY-MM-DDTHH:MM:SSZ`, as live-verified in step 3).
+
+**Verification (Claude, outside Codex's sandbox, with `SLIPUP_CLOUD_TEST_PG_BIN` = PostgreSQL 17 and `CLOUD_AI_TEST_OPENSSL` = Git's OpenSSL):** full `npm run test:cloud` **254/254 pass, 0 skipped** (baseline before this work: 237/237). T-011 targeted tests 34/34; T-013 16/16 plus adjacent 23/23 (Codex). Enrollment-key interop 1/1; Python `test_salad_*` OK. Tests cover concurrency (exactly one consume wins), replay, wrong fingerprint, forged logs, delayed logs, duplicate instances, operator mismatch or timeout, revocation (including against reversal), and shutdown or emergency stop while approval is pending.
+
+**Adversarial review (Codex plugin, read-only):** five high findings; three fixed in T-013. **Accepted residuals (synthetic pilot only):**
+1. Operator approval is a **procedural control on the trusted control host**. The controller's DB role can record approval, so a compromised control host (which also holds the CA) could approve without a human. A DB-enforced separate operator identity is required before any non-synthetic use.
+2. A seconds-long TOCTOU between the provider inventory check and issuance. Mitigated by post-issuance monitoring, which revokes on machine or instance drift.
+3. The SQL DER parser in migration 011 is hand-written, security-critical code. It's covered by matching-key and wrong-key tests only; give it another review before production.
+
+**Not yet done:**
+- The worker-side enrollment client (nonce polling, mTLS with the issued certificate, a key held via `memfd` and never on disk).
+- Image v4.
+- Delivering the Cloudflare Access token to the container. Needed for the live enrollment rehearsal.
+
+**Next exact action:** owner decides whether to build the worker enrollment client and image v4 offline, then approves a supervised enrollment rehearsal: one RTX 3090 run, synthetic, with operator approval at the prompt and a fresh short-lived Access token. Codex weekly usage was 84% before T-013.

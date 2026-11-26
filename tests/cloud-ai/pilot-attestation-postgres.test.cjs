@@ -2,9 +2,9 @@
 
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
-const { createHash, randomUUID } = require('node:crypto')
-const { execFileSync } = require('node:child_process')
-const { mkdtempSync, realpathSync, rmSync } = require('node:fs')
+const { createHash, randomUUID, X509Certificate } = require('node:crypto')
+const { execFileSync, spawn } = require('node:child_process')
+const { mkdtempSync, readFileSync, realpathSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join, resolve } = require('node:path')
 const { createServer } = require('node:net')
@@ -33,13 +33,40 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
     const listener = createServer()
     const clients = []
     let started = false
+    let server
+    let serverExit
     try {
       listener.listen(0, connection.host)
       await once(listener, 'listening')
       connection.port = listener.address().port
       await new Promise(done => listener.close(done))
       run('initdb', ['-A', 'trust', '-U', connection.user, '-D', data, '--locale=C', '--encoding=UTF8'])
-      run('pg_ctl', ['-D', data, '-l', join(root, 'postgres.log'), '-o', `-h 127.0.0.1 -p ${connection.port}`, '-w', 'start'])
+      if (process.platform === 'win32') {
+        // Starting postgres directly works under restricted Windows tokens where pg_ctl start fails.
+        server = spawn(join(resolve(bin), 'postgres.exe'), ['-D', data, '-h', connection.host, '-p', String(connection.port)],
+          { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] })
+        serverExit = once(server, 'close').catch(() => null)
+        await new Promise((ready, reject) => {
+          let log = ''
+          const timer = setTimeout(() => reject(Error(`Disposable PostgreSQL startup timed out\n${log}`)), 10_000)
+          serverExit.then(() => {
+            clearTimeout(timer)
+            reject(Error(`Disposable PostgreSQL exited during startup\n${log}`))
+          })
+          const checkReady = chunk => {
+            log += chunk
+            if (log.includes('database system is ready to accept connections')) {
+              clearTimeout(timer)
+              server.stderr.off('data', checkReady)
+              server.stderr.resume()
+              ready()
+            }
+          }
+          server.stderr.setEncoding('utf8').on('data', checkReady)
+        })
+      } else {
+        run('pg_ctl', ['-D', data, '-l', join(root, 'postgres.log'), '-o', `-h 127.0.0.1 -p ${connection.port}`, '-w', 'start'])
+      }
       started = true
       const setup = new Client(connection)
       clients.push(setup)
@@ -52,7 +79,7 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
         BEGIN; SET LOCAL ROLE cloud_ai_migrator;
         CREATE TABLE cloud_ai.pilot_migration_history (version text PRIMARY KEY, sha256 text NOT NULL)`)
       const migrations = pilotMigrationFiles()
-      assert.match(migrations.at(-1).version, /010_pilot_enrollment_attestations\.sql$/)
+      assert.match(migrations.at(-1).version, /011_pilot_enrollment_hardening\.sql$/)
       for (const { version, sql, checksum } of migrations) {
         assert.equal(checksum, hash(sql))
         await setup.query(sql)
@@ -79,14 +106,25 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
       const control = createPilotLogAttestationController(transaction(controller))
       const reader = createPilotLogAttestationReader(transaction(enroller))
       const workers = createWorkerGenerations({ transaction: transaction(enroller), resolveSecret: async () => Buffer.alloc(32) })
+      const launcher = createWorkerGenerations({ transaction: transaction(controller), resolveSecret: async () => Buffer.alloc(32) })
       const denied = { code: 'pilot_enrollment_denied' }
-      const keySha256 = hash('attested key')
-      const wrongKey = hash('wrong key')
+      function certificate(name) {
+        execFileSync(process.env.CLOUD_AI_TEST_OPENSSL ?? 'openssl', ['req','-x509','-newkey','ec',
+          '-pkeyopt','ec_paramgen_curve:P-256','-nodes','-days','1','-subj',`/CN=${name}`,
+          '-addext','basicConstraints=critical,CA:FALSE','-keyout',`${name}.key`,'-out',`${name}.pem`],
+        { cwd: root, stdio: 'ignore', windowsHide: true, timeout: 5_000 })
+        return new X509Certificate(readFileSync(join(root, `${name}.pem`)))
+      }
+      const approvedCert = certificate('approved')
+      const wrongCert = certificate('wrong')
+      const keyDigest = cert => hash(cert.publicKey.export({ type: 'spki', format: 'der' }))
+      const keySha256 = keyDigest(approvedCert)
+      const wrongKey = keyDigest(wrongCert)
+      const register = binding => workers.register({ generationId: binding.generationId, workerId: randomUUID(),
+        podId: binding.instanceId, bootId: randomUUID() })
       async function activate() {
         const binding = { organization: 'slipupclipz', project: 'default', leaseId: randomUUID(), groupId: randomUUID(),
           instanceId: randomUUID(), machineId: 'machine-one', generationId: randomUUID(), deadline: Date.now() + 120_000 }
-        await workers.register({ generationId: binding.generationId, workerId: randomUUID(),
-          podId: binding.instanceId, bootId: randomUUID() })
         await setup.query('UPDATE cloud_ai.shared_gpu SET state=$1', [{ spent: {}, disabled: false,
           lease: { id: binding.leaseId, phase: 'initializing', deadline: binding.deadline,
             startupDeadline: binding.deadline - 1000 },
@@ -95,8 +133,17 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
       }
       const binding = await activate()
       const signed = { binding, keySha256 }
+      const unreserved = { ...binding, generationId: randomUUID() }
+      await register(unreserved)
       assert.equal(await control.reserve(binding, binding.deadline - 2000), false)
+      await setup.query('BEGIN')
+      try {
+        await setup.query('SELECT pg_advisory_xact_lock(724192, 5)')
+        await assert.rejects(control.reserve(binding, binding.deadline - 1000, { timeoutMs: 25 }), { code: '57014' })
+      } finally { await setup.query('ROLLBACK') }
       assert.equal(await control.reserve(binding, binding.deadline - 1000), true)
+      await assert.rejects(register({ ...binding, generationId: randomUUID() }), /pilot log generation denied/)
+      await register(binding)
       assert.equal(await reader.releaseChallenge(signed), null)
       await assert.rejects(authorizer(signed), denied)
       await assert.rejects(enroller.query('UPDATE cloud_ai.pilot_enrollment_attestations SET status = $1', ['active']), { code: '42501' })
@@ -116,22 +163,60 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
       assert.equal(record.expiresAt - record.issuedAt, 60_000)
       const redemption = { ...signed, nonceSha256: hash(challenge.nonce),
         evidenceSha256: hash(challenge.evidence), validUntil: record.expiresAt }
-      const pin = hash('issued certificate pin')
-      const insertCertificate = expires => enroller.query(`INSERT INTO cloud_ai.worker_certificates
-        (pin,generation_id,secret_ref,expires_at) VALUES ($1,$2,'test',$3)`, [pin,binding.generationId,new Date(expires)])
+      const pin = hash(approvedCert.raw)
+      const insertCertificate = (expiresAt, cert = approvedCert, generationId = binding.generationId) => workers.enroll({
+        generationId, certificate: cert.raw, secretRef: 'test', expiresAt,
+      })
+      await assert.rejects(enroller.query(`INSERT INTO cloud_ai.worker_certificates
+        (pin,generation_id,secret_ref,expires_at) VALUES ($1,$2,'test',$3)`,
+      [pin,binding.generationId,new Date(binding.deadline)]), { code: '42501' })
+      await assert.rejects(insertCertificate(binding.deadline, approvedCert, unreserved.generationId), /pilot log certificate denied/)
       await assert.rejects(insertCertificate(binding.deadline), /pilot log certificate denied/)
       assert.equal(await consume({ ...redemption, keySha256: wrongKey }), false)
       assert.equal(await consume({ ...redemption, evidenceSha256: hash(randomUUID()) }), false)
       assert.deepEqual((await Promise.all([consume(redemption), consume(redemption)])).sort(), [false,true])
       assert.equal(await reader.releaseChallenge(signed), null)
       await assert.rejects(insertCertificate(binding.deadline + 1), /pilot log certificate denied/)
-      await insertCertificate(binding.deadline)
+      await assert.rejects(insertCertificate(binding.deadline, wrongCert), /pilot log certificate denied/)
+      assert.equal(await insertCertificate(binding.deadline), pin)
       assert.equal((await control.enrollmentState(binding)).issued, true)
-      assert.ok(await workers.lookup(pin))
+      const credential = await workers.lookup(pin)
+      assert.ok(credential)
+      const launch = { jobId: randomUUID(), executionId: randomUUID(), workerId: credential.id, epoch: randomUUID(),
+        fingerprint: hash('launch'), hostGeneration: binding.generationId }
+      await setup.query(`INSERT INTO cloud_ai.controller_executions
+        (job_id,execution_id,worker_id,epoch,fingerprint,host_generation,state,authorization_until,cancel_requested,cleanup_pending)
+        VALUES ($1,$2,$3,$4,$5,$6,'running',$7,false,false)`,
+      [launch.jobId,launch.executionId,launch.workerId,launch.epoch,launch.fingerprint,launch.hostGeneration,binding.deadline])
+      assert.equal(await launcher.authorizeLaunch(launch), true)
+      for (const status of ['revoked', 'compromised']) {
+        await setup.query('UPDATE cloud_ai.pilot_enrollment_attestations SET status=$1 WHERE lease_id=$2', [status,binding.leaseId])
+        assert.equal(await workers.lookup(pin), null)
+        assert.equal(await launcher.authorizeLaunch(launch), false)
+      }
+      await setup.query("UPDATE cloud_ai.pilot_enrollment_attestations SET status='consumed' WHERE lease_id=$1", [binding.leaseId])
+      await setup.query('UPDATE cloud_ai.pilot_log_enrollment_runs SET closed_at=clock_timestamp() WHERE lease_id=$1',
+        [binding.leaseId])
+      assert.equal((await enroller.query('SELECT invalidated_at FROM cloud_ai.worker_generations WHERE generation_id=$1',
+        [binding.generationId])).rows[0].invalidated_at, null)
+      assert.equal(await workers.lookup(pin), null)
+      assert.equal(await workers.forInstance(binding.instanceId), null)
+      assert.equal(await launcher.authorizeLaunch(launch), false)
       await setup.query("UPDATE cloud_ai.shared_gpu SET state = jsonb_set(state,'{saladPilot,worker}',$1)", [
         JSON.stringify({ hostGeneration: binding.generationId }),
       ])
       assert.deepEqual(await control.close(binding, true), { workerGeneration: binding.generationId })
+      for (const role of ['cloud_ai_migrator','cloud_ai_enroller','cloud_ai_gpu_controller','cloud_ai_app','cloud_ai_broker']) {
+        await setup.query(`SET ROLE ${role}`)
+        try {
+          const code = ['cloud_ai_migrator','cloud_ai_enroller'].includes(role) ? 'P0001' : '42501'
+          for (const value of ['NULL', 'clock_timestamp()']) {
+            await assert.rejects(setup.query(`UPDATE cloud_ai.worker_generations SET invalidated_at=${value}
+              WHERE generation_id=$1`, [binding.generationId]), { code })
+          }
+        } finally { await setup.query('RESET ROLE') }
+      }
+      await assert.rejects(setup.query('UPDATE cloud_ai.worker_generations SET invalidated_at=NULL'), /invalidation is irreversible/)
       assert.equal(await workers.lookup(pin), null)
       await assert.rejects(authorizer(signed), denied)
       assert.equal(await consume(redemption), false)
@@ -140,6 +225,7 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
 
       const next = await activate()
       assert.equal(await control.reserve(next, next.deadline - 1000), true)
+      await register(next)
       assert.equal(await control.approve({ binding: next, keySha256 }), false)
       assert.equal(await control.approve({ binding: next, keySha256: wrongKey }), true)
       const second = await reader.releaseChallenge({ binding: next, keySha256: wrongKey })
@@ -153,6 +239,7 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
       const expired = await activate()
       const expiring = { binding: expired, keySha256: hash('expiring key') }
       assert.equal(await control.reserve(expired, expired.deadline - 1000), true)
+      await register(expired)
       assert.equal(await control.approve(expiring), true)
       const past = await reader.releaseChallenge(expiring)
       await setup.query(`UPDATE cloud_ai.pilot_enrollment_attestations SET
@@ -165,19 +252,26 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
         evidenceSha256: hash(past.evidence), validUntil: Date.now() + 30_000 }), false)
 
       const legacy = await activate()
+      await register(legacy)
       const legacyNonce = await authorizer({ binding: legacy, keySha256 })
       assert.equal(await consume({ binding: legacy, keySha256, nonceSha256: hash(legacyNonce),
         evidenceSha256: hash('legacy identity proof'), validUntil: Date.now() + 30_000 }), true)
+      assert.ok(await workers.lookup(await insertCertificate(legacy.deadline, wrongCert, legacy.generationId)))
     } finally {
       await Promise.allSettled(clients.map(client => client.end()))
       // Match shared-gpu-postgres.test.cjs: a fast stop and retried removal so Windows file locks
       // cannot turn cleanup into an error that masks the real assertion outcome.
       try {
         if (started) run('pg_ctl', ['-D', data, '-m', 'fast', '-w', 'stop'])
-        rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 })
       } catch (error) {
-        // Never let cleanup mask the test body's real result; report it instead.
         console.error('cleanup failed: ' + (error?.code ?? 'unknown'))
+      } finally {
+        if (server) {
+          if (server.exitCode === null) server.kill()
+          await serverExit
+        }
+        try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }) }
+        catch (error) { console.error('cleanup failed: ' + (error?.code ?? 'unknown')) }
       }
     }
   })

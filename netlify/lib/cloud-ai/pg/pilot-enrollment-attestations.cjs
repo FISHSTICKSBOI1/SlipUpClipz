@@ -20,50 +20,55 @@ function attestationIds(binding, keySha256) {
   return [lease,group,binding.instanceId,generation,deadline,keySha256]
 }
 
-function queryOne(transaction) {
+function boundedTransaction(transaction) {
   if (typeof transaction !== 'function') throw deny()
-  return (sql, params) => transaction(async db => (await db.query(sql, params)).rows[0] ?? null)
+  return (action, { signal, timeoutMs = 5_000 } = {}) => transaction(async db => {
+    signal?.throwIfAborted()
+    await db.query("SELECT set_config('statement_timeout', $1, true)", [String(timeoutMs)])
+    signal?.throwIfAborted()
+    const result = await action(db)
+    signal?.throwIfAborted()
+    return result
+  })
 }
 
 function createPilotLogAttestationController(transaction) {
-  const query = queryOne(transaction)
+  const transact = boundedTransaction(transaction)
   return Object.freeze({
-    async reserve(binding, startupDeadline) {
+    async reserve(binding, startupDeadline, options) {
       if (!Number.isSafeInteger(startupDeadline) || startupDeadline <= 0 || startupDeadline > binding?.deadline) throw deny()
-      const row = await query('SELECT cloud_ai.reserve_pilot_log_enrollment($1,$2,$3,$4,$5) AS ok',
-        [...runIds(binding),startupDeadline])
+      const { rows: [row] } = await transact(db => db.query(
+        'SELECT cloud_ai.reserve_pilot_log_enrollment($1,$2,$3,$4,$5) AS ok', [...runIds(binding),startupDeadline]), options)
       return row?.ok === true
     },
-    async approve({ binding, keySha256 }, { signal } = {}) {
+    async approve({ binding, keySha256 }, options) {
       const ids = attestationIds(binding, keySha256)
       if (!machine.test(binding.machineId ?? '')) throw deny()
       const nonce = randomBytes(32).toString('hex')
-      return transaction(async db => {
-        signal?.throwIfAborted()
+      return transact(async db => {
         const { rows: [row] } = await db.query('SELECT cloud_ai.approve_pilot_log_enrollment($1,$2,$3,$4,$5,$6,$7,$8) AS ok',
           [...ids.slice(0, 5),binding.machineId,keySha256,nonce])
-        signal?.throwIfAborted()
         return row?.ok === true
-      })
+      }, options)
     },
-    async close(binding, compromised) {
+    async close(binding, compromised, options) {
       if (typeof compromised !== 'boolean') throw deny()
-      return transaction(async db => {
+      return transact(async db => {
         const { rows: [result] } = await db.query(
           'SELECT cloud_ai.close_pilot_log_enrollment($1,$2,$3,$4,$5) AS ok', [...runIds(binding),compromised])
         if (result?.ok !== true) return null
         const { rows: [receipt] } = await db.query(`SELECT state #>> '{saladPilot,worker,hostGeneration}' AS generation
           FROM cloud_ai.shared_gpu WHERE singleton AND state #>> '{saladPilot,binding,leaseId}' = $1`, [binding.leaseId])
         return { workerGeneration: receipt?.generation ?? null }
-      })
+      }, options)
     },
-    async enrollmentState(binding) {
-      const row = await query(`SELECT a.status, a.expires_at, g.invalidated_at,
+    async enrollmentState(binding, options) {
+      const { rows: [row] } = await transact(db => db.query(`SELECT a.status, a.expires_at, g.invalidated_at,
         EXISTS (SELECT 1 FROM cloud_ai.worker_certificates c WHERE c.generation_id = a.generation_id
           AND c.revoked_at IS NULL AND c.expires_at > clock_timestamp()) AS issued
         FROM cloud_ai.pilot_enrollment_attestations a
         JOIN cloud_ai.worker_generations g USING (generation_id)
-        WHERE a.lease_id = $1 AND a.group_id = $2 AND a.generation_id = $3 AND a.deadline = $4`, runIds(binding))
+        WHERE a.lease_id = $1 AND a.group_id = $2 AND a.generation_id = $3 AND a.deadline = $4`, runIds(binding)), options)
       if (!row || row.invalidated_at !== null) return null
       return { status: row.status, expiresAt: row.expires_at.getTime(), issued: row.issued }
     },
@@ -71,11 +76,21 @@ function createPilotLogAttestationController(transaction) {
 }
 
 function createPilotLogAttestationReader(transaction) {
-  const query = queryOne(transaction)
-  async function readAttestation({ binding, keySha256 }, { signal } = {}) {
+  const transact = boundedTransaction(transaction)
+  const query = async (input, options) => {
+    try {
+      return await transact(async db => (await db.query(
+        'SELECT * FROM cloud_ai.read_pilot_log_enrollment($1,$2,$3,$4,$5,$6)',
+        attestationIds(input.binding, input.keySha256))).rows[0], options)
+    } catch (error) {
+      if (options.signal?.aborted) return null
+      throw error
+    }
+  }
+  async function readAttestation(input, options = {}) {
+    const { signal } = options
     if (signal?.aborted) return null
-    const row = await query('SELECT * FROM cloud_ai.read_pilot_log_enrollment($1,$2,$3,$4,$5,$6)',
-      attestationIds(binding, keySha256))
+    const row = await query(input, options)
     if (!row || signal?.aborted) return null
     return { attestationId: row.attestation_id,
       binding: { organization: 'slipupclipz', project: 'default', leaseId: row.lease_id, groupId: row.group_id,
@@ -84,10 +99,10 @@ function createPilotLogAttestationReader(transaction) {
   }
   return Object.freeze({
     readAttestation,
-    async releaseChallenge(input, { signal } = {}) {
+    async releaseChallenge(input, options = {}) {
+      const { signal } = options
       if (signal?.aborted) return null
-      const row = await query('SELECT * FROM cloud_ai.read_pilot_log_enrollment($1,$2,$3,$4,$5,$6)',
-        attestationIds(input.binding, input.keySha256))
+      const row = await query(input, options)
       return row && !signal?.aborted ? { evidence: row.attestation_id, nonce: row.nonce } : null
     },
   })

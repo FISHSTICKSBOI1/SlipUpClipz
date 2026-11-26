@@ -16,6 +16,7 @@ const { approvedGroup, exactGroup, readDpapiSecret, saladApi } = require('./sala
 const pollInterval = 15_000
 const logInterval = 30_000
 const drainLimit = 600_000
+const attestationCallLimit = 5_000
 const approved = approvedGroup('step3')
 const fallback = 'MANUAL FALLBACK: Open the Salad portal, stop the exact container group, and verify its instances are gone.'
 const phases = new Set(['allocating', 'creating', 'deploying', 'failed', 'pending', 'running', 'stopped', 'stopping', 'succeeded'])
@@ -187,12 +188,13 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       let runStatus = 0
       let compromised = false
       if (run) {
-        if (logMode && (interrupt.signal.aborted ||
-            await log.controller.reserve(logBinding, log.startupDeadline) !== true)) throw Error('reservation')
+        if (logMode && await attestationCall(options => log.controller.reserve(logBinding, log.startupDeadline, options),
+          interrupt.signal, log.startupDeadline - now()) !== true) throw Error('reservation')
         stage = 'start'
         try {
           if (logMode && (interrupt.signal.aborted ||
-              await log.authority.claimOneShotStart(armBinding, interrupt.signal) !== true ||
+              await attestationCall(({ signal }) => log.authority.claimOneShotStart(armBinding, signal),
+                interrupt.signal, log.startupDeadline - now()) !== true ||
               interrupt.signal.aborted || now() >= log.startupDeadline)) throw Error('watchdog')
           // Let the single Start request settle before sending Stop, including on a signal.
           evidence.startRequestedAt = now()
@@ -212,8 +214,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
 
       retiring = true
       if (logMode) {
+        if (compromised) output('ALERT ATTESTATION_COMPROMISED')
         revocation = await closeAttestation(compromised)
-        if (!revocation) output('WORKER_GENERATION_REVOCATION_UNCONFIRMED')
+        if (!revocation) {
+          output('ALERT REVOCATION_UNCONFIRMED')
+          output(fallback)
+        }
       }
       stage = 'stop'
       // Confirm the binding again before mutating a name-addressed resource.
@@ -318,17 +324,35 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       return logMode ? matchesLogPilot(record, log.profile, leaseId) : matchesSaladGroup(record, approved)
     }
 
-    async function closeAttestation(compromised) {
+    async function attestationCall(action, parent, budget = attestationCallLimit) {
+      parent?.throwIfAborted()
+      const timeoutMs = Math.min(attestationCallLimit, Math.max(1, Math.ceil(budget)))
       const timeout = new AbortController()
-      const timer = setTimeout(() => timeout.abort(), 5_000)
+      const signal = parent ? AbortSignal.any([parent, timeout.signal]) : timeout.signal
+      const timer = setTimeout(() => timeout.abort(), timeoutMs)
+      let abort
       try {
-        const closed = await Promise.race([
-          log.controller.close(logBinding, compromised),
-          new Promise(resolve => timeout.signal.addEventListener('abort', () => resolve(null), { once: true })),
-        ])
+        const elapsed = new Promise((_, reject) => {
+          abort = () => reject(signal.reason)
+          signal.addEventListener('abort', abort, { once: true })
+        })
+        const result = await Promise.race([elapsed, Promise.resolve().then(() => {
+          signal.throwIfAborted()
+          return action({ signal, timeoutMs })
+        })])
+        signal.throwIfAborted()
+        return result
+      } finally {
+        signal.removeEventListener('abort', abort)
+        clearTimeout(timer)
+      }
+    }
+
+    async function closeAttestation(compromised) {
+      try {
+        const closed = await attestationCall(options => log.controller.close(logBinding, compromised, options))
         return closed && (closed.workerGeneration === null || closed.workerGeneration === logBinding.generationId) ? closed : null
       } catch { return null }
-      finally { clearTimeout(timer) }
     }
 
     async function observeAttestation() {
@@ -345,7 +369,9 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       const checkInventory = async signal => {
         const snapshot = await poll(signal)
         if (!matchesProfile(snapshot.record) || ['failed','succeeded','stopped'].includes(snapshot.record.current_state?.status) ||
-            await log.authority.supervisionIsCurrent(armBinding, signal) !== true) throw Error('attestation drift')
+            await attestationCall(({ signal }) => log.authority.supervisionIsCurrent(armBinding, signal), signal) !== true) {
+          throw Error('attestation drift')
+        }
         const running = singleRunning(snapshot)
         const instance = snapshot.instances[0]
         if (instance) {
@@ -385,18 +411,19 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
               if (monotonic() >= approvalEnds || startupRemaining() <= 0) throw Error('approval window')
             } catch { return 'operator-approval' }
             const confirm = within(startupRemaining())
-            await log.prepareGeneration(bound, { signal: confirm })
+            await attestationCall(options => log.prepareGeneration(bound, options), confirm, startupRemaining())
             await checkInventory(confirm)
             if (await checkLogs(confirm) !== candidate) throw Error('attestation drift')
             nextLog = monotonic() + logInterval
             confirm.throwIfAborted()
-            if (startupRemaining() <= 0 || await log.controller.approve({ binding: bound, keySha256: candidate },
-              { signal: confirm }) !== true) return 'attestation-authorization'
+            if (startupRemaining() <= 0 || await attestationCall(options => log.controller.approve(
+              { binding: bound, keySha256: candidate }, options), confirm, startupRemaining()) !== true) return 'attestation-authorization'
             approvedKey = candidate
           } else if (approvedKey && candidate !== approvedKey) return 'attestation-drift'
         }
         if (approvedKey) {
-          const state = await log.controller.enrollmentState(bound)
+          const state = await attestationCall(options => log.controller.enrollmentState(bound, options),
+            signal, remainingRun())
           if (!state || !['active','consumed'].includes(state.status)) return 'attestation-drift'
           if (state.status === 'consumed' && state.issued === true) issued = true
           else if (issued) return 'attestation-drift'

@@ -30,6 +30,7 @@ function pilotMigrationFiles() {
     'shared-gpu-migrations/008_pilot_enrollment_permits.sql',
     'shared-gpu-migrations/009_synthetic_pilot_receipts.sql',
     'shared-gpu-migrations/010_pilot_enrollment_attestations.sql',
+    'shared-gpu-migrations/011_pilot_enrollment_hardening.sql',
   ].map(file => readMigration(file, path.resolve(directory, '..', file)))
 }
 async function assertLocal(client, config, role) {
