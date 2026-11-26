@@ -1,0 +1,162 @@
+"""Usage: python push_oci_layout.py OCI_LAYOUT_DIR (interactive publisher prompts)."""
+import base64
+import getpass
+import hashlib
+import http.client
+import json
+import re
+import sys
+import warnings
+from contextlib import ExitStack
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.request import parse_http_list, parse_keqv_list
+
+DIGEST = "sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f"
+REGISTRY = "https://ghcr.io"
+REPOSITORY = "fishsticksboi1/slipupclipz-salad-pilot"
+MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json"
+BLOCK_SIZE = 1024 * 1024
+
+
+class Registry:
+    def __init__(self, origin, *, allow_test_loopback=False):
+        url = urlsplit(origin)
+        if origin != REGISTRY and not (
+            allow_test_loopback and url.scheme == "http" and url.hostname == "127.0.0.1"
+            and url.port and origin == f"http://127.0.0.1:{url.port}"
+        ):
+            raise ValueError("registry origin")
+        self.origin = origin
+        self.connection = (http.client.HTTPSConnection if url.scheme == "https"
+                           else http.client.HTTPConnection)
+        self.authority = url.netloc
+        self.prefix = f"/v2/{REPOSITORY}"
+        self.token = None
+
+    def request(self, method, path, expected, *, headers=None, body=None, read_limit=0):
+        conn = self.connection(self.authority, timeout=120, blocksize=BLOCK_SIZE)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            with conn.getresponse() as response:
+                if response.status not in expected:
+                    raise ValueError("registry response")
+                data = response.read(read_limit + 1) if read_limit else b""
+                if len(data) > read_limit:
+                    raise ValueError("registry response size")
+                return response.status, response.headers, data
+        finally:
+            conn.close()
+
+    def authenticate(self, username, password):
+        _, headers, _ = self.request("GET", "/v2/", {401})
+        scheme, _, challenge = headers["WWW-Authenticate"].partition(" ")
+        params = parse_keqv_list(parse_http_list(challenge))
+        if scheme.lower() != "bearer" or params.get("realm") != self.origin + "/token":
+            raise ValueError("registry challenge")
+        if params.get("service") != self.authority:
+            raise ValueError("registry service")
+        query = urlencode({"service": self.authority, "scope": f"repository:{REPOSITORY}:pull,push"})
+        basic = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+        _, _, data = self.request("GET", "/token?" + query, {200},
+                                  headers={"Authorization": "Basic " + basic}, read_limit=BLOCK_SIZE)
+        reply = json.loads(data)
+        self.token = reply.get("token") or reply["access_token"]
+        if not re.fullmatch(r"[!-~]+", self.token):
+            raise ValueError("registry token")
+
+    def authorized(self, method, path, expected, *, headers=None, **kwargs):
+        return self.request(method, path, expected,
+                            headers={**(headers or {}), "Authorization": "Bearer " + self.token}, **kwargs)
+
+    def upload_blob(self, digest, size, source):
+        status, _, _ = self.authorized("HEAD", self.prefix + "/blobs/" + digest, {200, 404})
+        if status == 200:
+            return
+        start = self.prefix + "/blobs/uploads/"
+        _, headers, _ = self.authorized("POST", start, {202}, headers={"Content-Length": "0"})
+        upload = urlsplit(urljoin(self.origin + start, headers["Location"]))
+        if (upload.scheme + "://" + upload.netloc != self.origin or upload.fragment
+                or not re.fullmatch(re.escape(start) + r"[A-Za-z0-9._~-]+", upload.path)
+                or upload.path.rsplit("/", 1)[-1] in {".", ".."}):
+            raise ValueError("upload location")
+        # Preserve the registry's opaque upload state in the query string.
+        if any(key == "digest" for key, _ in parse_qsl(upload.query, keep_blank_values=True)):
+            raise ValueError("upload location digest")
+        query = (upload.query + "&" if upload.query else "") + urlencode({"digest": digest})
+        path = urlunsplit(("", "", upload.path, query, ""))
+        self.authorized("PUT", path, {201}, body=source,
+                        headers={"Content-Type": "application/octet-stream", "Content-Length": str(size)})
+
+
+def sha256(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def blob_path(layout, digest):
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError("blob digest")
+    return layout / "blobs" / "sha256" / digest[7:]
+
+
+def push(layout, username, password, *, origin=REGISTRY, allow_test_loopback=False):
+    registry = Registry(origin, allow_test_loopback=allow_test_loopback)
+    with blob_path(layout, DIGEST).open("rb") as source:
+        manifest = source.read(BLOCK_SIZE + 1)
+    if len(manifest) > BLOCK_SIZE or sha256(manifest) != DIGEST:
+        raise ValueError("manifest digest")
+    parsed = json.loads(manifest)
+    if parsed["schemaVersion"] != 2 or parsed.get("mediaType", MEDIA_TYPE) != MEDIA_TYPE:
+        raise ValueError("manifest type")
+
+    with ExitStack() as files:
+        blobs = {}
+        for descriptor in [parsed["config"], *parsed["layers"]]:
+            digest, size = descriptor["digest"], descriptor["size"]
+            if type(size) is not int or size < 0:
+                raise ValueError("blob size")
+            if digest in blobs:
+                if blobs[digest][0] != size:
+                    raise ValueError("conflicting blob size")
+                continue
+            source = files.enter_context(blob_path(layout, digest).open("rb"))
+            actual = hashlib.sha256()
+            length = 0
+            while block := source.read(BLOCK_SIZE):
+                actual.update(block)
+                length += len(block)
+            if "sha256:" + actual.hexdigest() != digest or length != size:
+                raise ValueError("blob digest or size")
+            source.seek(0)
+            blobs[digest] = (size, source)
+        registry.authenticate(username, password)
+        for digest, (size, source) in blobs.items():
+            registry.upload_blob(digest, size, source)
+
+    path = registry.prefix + "/manifests/" + DIGEST
+    registry.authorized("PUT", path, {201}, headers={"Content-Type": MEDIA_TYPE}, body=manifest)
+    _, _, stored = registry.authorized("GET", path, {200}, headers={"Accept": MEDIA_TYPE}, read_limit=BLOCK_SIZE)
+    if sha256(stored) != DIGEST:
+        raise ValueError("remote manifest digest")
+
+
+def main(args):
+    try:
+        if len(args) != 1 or not sys.stdin.isatty() or not sys.stderr.isatty():
+            raise ValueError("usage")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            username = getpass.getpass("GHCR publisher username: ")
+            password = getpass.getpass("GHCR publisher token: ")
+        if not username or ":" in username or not password:
+            raise ValueError("missing publisher credential")
+        push(Path(args[0]), username, password)
+    except (Exception, KeyboardInterrupt):
+        print("FAIL OCI_PUSH")
+        return 1
+    print("PASS OCI_PUSH")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

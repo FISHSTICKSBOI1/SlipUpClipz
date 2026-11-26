@@ -342,3 +342,22 @@ If any tool fails while a group exists: Salad portal → Container Groups → ex
 ### What step 2 proves and doesn't
 - **Proves:** private, digest-preserving image delivery; that Salad accepts the exact restricted configuration; and that the independent watchdog credential can Stop, confirm empty, delete and sign retirement for the exact group.
 - **Doesn't prove:** Stop/retirement on a **running** instance, IMDS, cgroup or CUDA. Those are step 3 ($0.05–$0.10, separate approval).
+
+## T-009 — step 2 tooling (Codex, reviewed by Claude)
+- **Added:**
+  - `tools/gpu-smoke/push_oci_layout.py` (162 lines, stdlib). Pins manifest `sha256:8f40c20f…` and checks each blob's digest before upload. Streams uploads, skips blobs the registry already has, PUTs the manifest by digest, then reads it back and requires the identical digest. The publisher credential comes from `getpass`; Basic auth is sent only for the same-origin token exchange. Rejects `http://` except test loopback. Output is only `PASS OCI_PUSH` or `FAIL OCI_PUSH`.
+  - `tools/desktop-cloud-preview/salad-pilot-group.cjs create|read GROUP PROBES.json`. Exact RTX 3090 High body, `autostart_policy: false`, full argv command, reader-only `registry_authentication`. The Salad key and reader credential come from masked prompts, and it refuses to run with `NODE_TLS_REJECT_UNAUTHORIZED=0`. After creating, it requires a stopped, empty group that passes `matchesSaladGroup`.
+  - `tools/desktop-cloud-preview/salad-watchdog-rehearsal.cjs GROUP GROUP_ID LEASE_ID DEADLINE_MS PRIVATE_PEM PUBLIC_PEM RECEIPT_JSON --never-started`. Sequence: Stop, then stopped+empty, then another stopped+empty read 15 s later, then DELETE, then a 404, then **5 s later (Claude's addition)** a second 404, then sign and verify the `salad-retirement.cjs` receipt. A group missing before Stop gives `FAIL SALAD_GROUP_MISSING_OPERATOR_REVIEW`; other failures give `FAIL SALAD_WATCHDOG_REHEARSAL`; success gives `PASS SALAD_WATCHDOG_REHEARSAL`. Refuses to overwrite an existing receipt. `--never-started` is an operator statement that no worker generation exists, so the tool is **only for step 2**; step 3 needs the real revocation path.
+  - `salad-shared.cjs`: Codex extracted `matches()` and `emptyStopped()` into exported functions without changing logic. `emptyStopped` now also requires an array inventory, which is stricter.
+- **Claude's rerun outside the sandbox:**
+  - `python -B -m unittest discover -s tools/gpu-smoke -p test_push_oci_layout.py`: Ran 6, OK.
+  - `node --test tests/cloud-ai/salad-step2-tools.test.cjs tests/cloud-ai/salad-shared.test.cjs tests/cloud-ai/salad-authority.test.cjs`: 16 pass, 0 fail. The step 2 tests pass again after the 5 s gap.
+  - Full `npm run test:cloud` with `CLOUD_AI_PILOT_DEPENDENCIES`: **218 tests, 216 pass, 0 fail, 2 skipped** (PostgreSQL wasn't configured for this run).
+- **Unverified request shapes** (live step 2 will exercise them):
+  - GHCR: the Bearer token exchange, finalizing an upload with a PUT, and PUT of a manifest by digest.
+  - Salad: `container.registry_authentication.basic`, readback of exec probes, create returning 201, Stop and DELETE returning 202.
+  - If any of these differs, the tools fail closed, and the operator follows the manual fallback.
+- **Residual notes:**
+  - The Ed25519 rehearsal key files' ACLs aren't checked by the tool. Keep them in the protected pilot directory.
+  - `PROBES.json` must hold the exact approved exec probes, which `matches()` compares. For the probe image (exit 78, never ready), the probes only need to exist and round-trip exactly.
+- **Runbook correction:** the tools print single `PASS`/`FAIL` codes, not the individual PASS lines described in the runbook above. Use these codes.

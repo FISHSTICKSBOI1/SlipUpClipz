@@ -9,6 +9,27 @@ const groupName = /^slipupclipz-cloud-desktop-[a-z0-9-]{1,34}$/
 const pinnedImage = /^ghcr\.io\/fishsticksboi1\/slipupclipz-salad-pilot@sha256:[0-9a-f]{64}$/
 const gpu3090 = 'a5db5c50-cbcb-4596-ae80-6a0c8090d80f'
 
+function matchesSaladGroup(group, approved) {
+  const c = group.container
+  return group.replicas === 1 && group.autostart_policy === false && group.pending_change === false &&
+    group.restart_policy === 'never' && group.priority === 'high' &&
+    !group.networking && !group.queue_connection && !group.queue_autoscaler &&
+    !group['scheduled-scaling-enabled'] && !group.scheduled_scaling_enabled &&
+    !group['scaling-actions']?.length && !group.scaling_actions?.length &&
+    c?.image === approved.image && (c.priority === undefined || c.priority === 'high') &&
+    c.image_caching === true && !Object.keys(c.environment_variables ?? {}).length &&
+    isDeepStrictEqual(c.command, approved.command) &&
+    c.resources?.cpu === 4 && c.resources.memory === 16384 && c.resources.storage_amount === 53687091200 &&
+    isDeepStrictEqual(c.resources.gpu_classes, [approved.gpuClass]) &&
+    ['startup_probe', 'readiness_probe', 'liveness_probe'].every(name =>
+      isDeepStrictEqual(group[name], approved[name]))
+}
+
+function emptyStopped(group, instances) {
+  return group.current_state?.status === 'stopped' && Array.isArray(instances) && instances.length === 0 &&
+    objects.every(name => group.current_state?.instance_status_counts?.[name] === 0)
+}
+
 /** Staging-only control plane. The watchdog and worker registry are trusted server-side ports. */
 function createIsolatedSaladProvider({ target, key, authority, send = fetch }) {
   if (target?.organization !== 'slipupclipz' || target.project !== 'default' ||
@@ -62,32 +83,11 @@ function createIsolatedSaladProvider({ target, key, authority, send = fetch }) {
     return Object.freeze({ leaseId, groupId: approved.id, group: approved.group, deadline, image: approved.image, hourlyMicros })
   }
 
-  function matches(group) {
-    const c = group.container
-    return group.replicas === 1 && group.autostart_policy === false && group.pending_change === false &&
-      group.restart_policy === 'never' && group.priority === 'high' &&
-      !group.networking && !group.queue_connection && !group.queue_autoscaler &&
-      !group['scheduled-scaling-enabled'] && !group.scheduled_scaling_enabled &&
-      !group['scaling-actions']?.length && !group.scaling_actions?.length &&
-      c?.image === approved.image && (c.priority === undefined || c.priority === 'high') &&
-      c.image_caching === true && !Object.keys(c.environment_variables ?? {}).length &&
-      isDeepStrictEqual(c.command, approved.command) &&
-      c.resources?.cpu === 4 && c.resources.memory === 16384 && c.resources.storage_amount === 53687091200 &&
-      isDeepStrictEqual(c.resources.gpu_classes, [approved.gpuClass]) &&
-      ['startup_probe', 'readiness_probe', 'liveness_probe'].every(name =>
-        isDeepStrictEqual(group[name], approved[name]))
-  }
-
-  function emptyStopped(group, instances) {
-    return group.current_state?.status === 'stopped' && instances.length === 0 &&
-      objects.every(name => group.current_state?.instance_status_counts?.[name] === 0)
-  }
-
   const provider = Object.freeze({
     async start(input) {
       const bind = binding(input)
       const { group, instances } = await snapshot(input.signal)
-      if (!matches(group) || !emptyStopped(group, instances)) throw Error('salad_start_preflight')
+      if (!matchesSaladGroup(group, approved) || !emptyStopped(group, instances)) throw Error('salad_start_preflight')
       // The authority atomically consumes this group's only Start permit, after verifying
       // the independent watchdog is armed for this lease/deadline. Lost replies stay consumed.
       if (await authority.claimOneShotStart(bind, input.signal) !== true) throw Error('salad_start_not_armed')
@@ -112,7 +112,7 @@ function createIsolatedSaladProvider({ target, key, authority, send = fetch }) {
       const count = objects.map(name => counts?.[name])
       const validCount = count.every(n => Number.isSafeInteger(n) && n >= 0) &&
         count.reduce((total, n) => total + n, 0) <= 1
-      if (!matches(group) || !groupStates.has(status) || ['failed', 'succeeded', 'stopped'].includes(status) ||
+      if (!matchesSaladGroup(group, approved) || !groupStates.has(status) || ['failed', 'succeeded', 'stopped'].includes(status) ||
           !validCount || instances.length > 1) return { ...result, phase: 'interrupted' }
       if (!instances.length) return { ...result, phase: status === 'running' ? 'interrupted' : 'allocating' }
       const instance = instances[0]
@@ -141,4 +141,7 @@ function createIsolatedSaladProvider({ target, key, authority, send = fetch }) {
   return provider
 }
 
-module.exports = { createIsolatedSaladProvider, isIsolatedSaladProvider: provider => brand.has(provider) }
+module.exports = {
+  createIsolatedSaladProvider, isIsolatedSaladProvider: provider => brand.has(provider),
+  matchesSaladGroup, emptyStopped, groupName, uuid, gpu3090,
+}
