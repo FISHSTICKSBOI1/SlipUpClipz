@@ -77,19 +77,33 @@ def main():
     phases = parser.add_subparsers(dest='phase', required=True)
     host = phases.add_parser('host')
     host.add_argument('--cgroup-fixture', required=True, type=Path)
+    host.add_argument('--salad-identity', action='store_true',
+                      help='run the Salad workload identity diagnostic')
+    host.add_argument('--worker-command', nargs=argparse.REMAINDER,
+                      help='approved isolation wrapper and worker phase command (place last)')
     worker = phases.add_parser('worker')
     worker.add_argument('--ipv4', required=True, type=ipaddress.IPv4Address)
     worker.add_argument('--ipv6', required=True, type=ipaddress.IPv6Address)
     worker.add_argument('--port', required=True, type=int)
     args = parser.parse_args()
     if args.phase == 'host':
+        if args.worker_command is not None and not (args.salad_identity and args.worker_command):
+            parser.error('--worker-command requires --salad-identity and a worker command')
+        identity_status = 0
+        if args.salad_identity:
+            probe_path = Path(__file__).resolve().with_name('salad_identity_probe.py')
+            identity_status = subprocess.run([sys.executable, '-I', '-B', str(probe_path)]).returncode
         if subprocess.run([sys.executable, '-I', '-B', str(args.cgroup_fixture), '-q'], timeout=25).returncode:
             raise RuntimeError('cgroup_fixture_failed')
         status = dict(line.split(':',1) for line in Path('/proc/self/status').read_text().splitlines() if ':' in line)
         print(json.dumps({'cgroup_fixture':'passed','euid':os.geteuid(),
                           'capabilities':status['CapEff'].strip(),'identity':local_identity(),
                           'provider_fence_proven':False}))
-        return 0
+        worker_status = 0
+        if args.worker_command:
+            sys.stdout.flush()
+            worker_status = subprocess.run(args.worker_command).returncode
+        return int(bool(identity_status or worker_status))
     if os.geteuid() == 0:
         parser.error('worker phase requires an unprivileged user')
     if not (args.ipv4.is_global and args.ipv6.is_global and 1024 <= args.port <= 65535):

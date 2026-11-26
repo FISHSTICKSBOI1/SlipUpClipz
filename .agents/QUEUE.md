@@ -11,3 +11,4 @@ File locks live in `.agents/locks.json` (`owner`: claude | codex). Release locks
 | T-004 | claude | done | write | Invoke-CloudAiPilotAuth0Rehearsal.ps1 | Keep window open, trim inputs, .NET paths; dummy prompts + callback listener verified |
 | T-005 | codex | done | write | mTLS + tunnel launchers | Prep second-user Auth0 + Access/mTLS rehearsal; Claude reviewed diff, reran offline checks (both exit 0) |
 | T-006 | codex | done | write | salad-identity.cjs + test | Offline Salad IMDS JWT verifier, contract marked ASSUMED; Claude reviewed, 26/26 pass |
+| T-007 | codex | done | write | gpu-smoke salad_identity_probe + preflight flag + test | Redacted IMDS/JWKS probe, stdlib ES256; Claude set JWKS URL, 12/12 OK, RFC 6979 vector verified |
