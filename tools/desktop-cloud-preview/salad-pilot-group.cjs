@@ -109,10 +109,13 @@ async function manageGroup({ action, group, probes, reader, ...connection }) {
     await request('POST', null, 201, body)
   }
   const record = await request('GET', '', 200)
+  // The group UUID is not secret; the watchdog needs it even if verification below fails.
+  const id = typeof record?.id === 'string' && uuid.test(record.id) && record.name === group ? record.id : null
   const inventory = await request('GET', '/instances', 200)
   if (!exactGroup(record, group) || !matchesSaladGroup(record, approved) || !emptyStopped(record, inventory?.instances)) {
-    throw Error('Salad group verification')
+    throw Object.assign(Error('Salad group verification'), { groupId: id })
   }
+  return id
 }
 
 async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output = console.log } = {}) {
@@ -125,8 +128,10 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
     const reader = action === 'create' ? {
       username: await prompt('GHCR reader username: '), password: await prompt('GHCR read-only token: '),
     } : undefined
-    await run({ action, group, probes, key, reader })
-  } catch {
+    const id = await run({ action, group, probes, key, reader })
+    if (typeof id === 'string' && uuid.test(id)) output('GROUP_ID ' + id)
+  } catch (error) {
+    if (typeof error?.groupId === 'string' && uuid.test(error.groupId)) output('GROUP_ID ' + error.groupId)
     output('FAIL SALAD_PILOT_GROUP')
     return 1
   }
