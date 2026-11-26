@@ -116,8 +116,9 @@ async function fixture(t, options = {}) {
     output: line => state.output.push(line), ...input,
   })
   const read = async file => JSON.parse(await readFile(join(outDir, file + '.json'), 'utf8'))
-  const assertRetired = async reason => {
-    assert.equal(state.calls.filter(c => c.url === path + '/stop').length, 1)
+  const assertRetired = async (reason, stops = options.stopStatus >= 500 ? 4 : 1) => {
+    // A failing Stop is retried (bounded) before relying on drain; Claude/Codex review.
+    assert.equal(state.calls.filter(c => c.url === path + '/stop').length, stops)
     assert.deepEqual(state.calls.slice(-3).map(({ method, url }) => [method, url]),
       [['DELETE', path], ['GET', path], ['GET', path]])
     assert.equal(state.calls.at(-1).at - state.calls.at(-2).at, 5_000)
@@ -149,6 +150,8 @@ test('captures only sanitized probe evidence, drains, deletes and verifies a rec
   assert.equal(evidence.instance_id, labels.instance_id)
   assert.equal(evidence.machine_id, labels.machine_id)
   assert.equal(evidence.stopHttpStatus, 500)
+  assert.ok(f.state.output.includes('STOP_NOT_CONFIRMED http=500'))
+  assert.ok(f.state.output.some(line => line.startsWith('MANUAL FALLBACK')))
   assert.ok(!/secret-text-log|secret-claim-value|unexpected-capability-field/.test(JSON.stringify(evidence)))
   assert.deepEqual(f.state.calls.find(call => call.url === logsPath).body, {
     query: `resource.type = "container" and resource.labels.project_name = "default" and resource.labels.container_group_name = "${group}"`,
@@ -156,6 +159,8 @@ test('captures only sanitized probe evidence, drains, deletes and verifies a rec
   })
   assert.deepEqual(f.state.output, [
     'PHASE stopped instances=0', 'PHASE running instances=1', 'CAPTURED capability', 'CAPTURED identity',
+    'STOP_NOT_CONFIRMED http=500',
+    'MANUAL FALLBACK: Open the Salad portal, stop the exact container group, and verify its instances are gone.',
     'PHASE stopping instances=1', 'PHASE stopped instances=0', 'PHASE stopped instances=0', 'PASS SALAD_STEP3_PROBE',
   ])
 })
@@ -303,4 +308,15 @@ test('Step 3 group creation uses only the pinned profile and the reader record',
   assert.deepEqual(output, ['GROUP_ID ' + groupId, 'PASS SALAD_PILOT_GROUP'])
   assert.equal(await pilotCli(['read', group], deps), 1)
   assert.equal(await pilotCli(['read', group, 'probes.json', '--profile', 'step3'], deps), 1)
+})
+
+test('emergency-stop still stops and deletes when the receipt keys are unusable', async t => {
+  const f = await fixture(t)
+  const other = require('node:crypto').generateKeyPairSync('ed25519')
+  assert.equal(await f.run({ action: 'emergency-stop',
+    publicKey: other.publicKey.export({ type: 'spki', format: 'pem' }) }), 1)
+  const tail = f.state.calls.slice(-3).map(({ method, url }) => [method, url])
+  assert.deepEqual(tail.map(([method]) => method), ['DELETE', 'GET', 'GET'])
+  assert.ok(f.state.output.some(line => line.startsWith('RETIRED_WITHOUT_RECEIPT')))
+  assert.ok(f.state.output.includes('FAIL SALAD_STEP3 stage=receipt-keys http=0'))
 })

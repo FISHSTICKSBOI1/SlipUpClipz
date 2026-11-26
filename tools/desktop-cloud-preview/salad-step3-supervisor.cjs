@@ -82,17 +82,25 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
     validate({ action, group, groupId, leaseId, maxMinutes })
     const receiptFile = join(outDir, 'receipt.json')
     const evidenceFile = join(outDir, 'evidence.json')
-    const signingKey = createPrivateKey(privateKey)
-    const verifyingKey = createPublicKey(publicKey)
-    const encoding = { format: 'der', type: 'spki' }
-    if (!createPublicKey(signingKey).export(encoding).equals(verifyingKey.export(encoding))) throw Error('key binding')
     let retired = false
-    const sign = createRetirementSigner({
-      privateKey: signingKey, now, verifyRetirement: () => retired,
-      // The host preflight probe has no worker generation to revoke.
-      verifyRevocation: binding => binding.workerGeneration === null,
-    })
-    const verify = createRetirementVerifier({ publicKey: verifyingKey, now })
+    // Claude/Codex review: emergency-stop must never depend on the receipt keys. In run mode a key
+    // problem aborts BEFORE Start (nothing billed); in emergency mode we still stop and delete.
+    let sign = null
+    let verify = null
+    try {
+      const signingKey = createPrivateKey(privateKey)
+      const verifyingKey = createPublicKey(publicKey)
+      const encoding = { format: 'der', type: 'spki' }
+      if (!createPublicKey(signingKey).export(encoding).equals(verifyingKey.export(encoding))) throw Error('key binding')
+      sign = createRetirementSigner({
+        privateKey: signingKey, now, verifyRetirement: () => retired,
+        // The host preflight probe has no worker generation to revoke.
+        verifyRevocation: binding => binding.workerGeneration === null,
+      })
+      verify = createRetirementVerifier({ publicKey: verifyingKey, now })
+    } catch (error) {
+      if (run) throw error
+    }
     if (run) {
       if (!(await stat(outDir)).isDirectory()) throw Error('output directory')
       for (const file of [receiptFile, evidenceFile]) {
@@ -174,10 +182,23 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           if (monotonic() >= drainDeadline) throw error
         }
       }
-      try {
-        await request('POST', '/stop', 202, undefined, AbortSignal.timeout(timeUntil(drainDeadline)))
-      } catch (error) {
-        evidence.stopHttpStatus = httpStatus(error)
+      // Claude/Codex review: retry transient Stop failures (bounded), revalidating the exact group each time.
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          await request('POST', '/stop', 202, undefined, AbortSignal.timeout(timeUntil(drainDeadline)))
+          evidence.stopAttempts = attempt
+          break
+        } catch (error) {
+          evidence.stopHttpStatus = httpStatus(error)
+          const status = evidence.stopHttpStatus
+          if ((status >= 400 && status < 500 && status !== 429) || attempt === 4 || monotonic() >= drainDeadline) {
+            output('STOP_NOT_CONFIRMED http=' + status)
+            output(fallback)
+            break
+          }
+          await wait(Math.min(pollInterval, timeUntil(drainDeadline)))
+          await readTarget(AbortSignal.timeout(timeUntil(drainDeadline)))
+        }
       }
       stage = 'drain'
       let stoppedAt
@@ -209,6 +230,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       retired = true
       retiring = false
 
+      if (!sign) {
+        // Emergency stop without usable receipt keys: the group is verified deleted, but unsigned.
+        output('RETIRED_WITHOUT_RECEIPT (group stopped, deleted and absent twice; receipt keys unavailable)')
+        output('FAIL SALAD_STEP3 stage=receipt-keys http=0')
+        return 1
+      }
       stage = 'receipt'
       const signed = await sign(target, null)
       if (!verify(target, null, signed)) throw Error('receipt verification')
@@ -297,7 +324,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
     }
   } catch (error) {
     output(`FAIL SALAD_STEP3 stage=${stage} http=${httpStatus(error)}`)
-    if (retiring) output(fallback)
+    // Print the fallback whenever the group may exist in a started state (any stage after preflight).
+    if (retiring || !run || !['setup', 'preflight'].includes(stage)) output(fallback)
     return 1
   }
 }

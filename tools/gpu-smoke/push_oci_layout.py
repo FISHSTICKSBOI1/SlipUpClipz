@@ -18,6 +18,11 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import parse_http_list, parse_keqv_list
 
 DIGEST = "sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f"
+# Reviewed pins: v1 (step 2, pushed) and v2 (step 3; IMDS {"jwt"} envelope fix, not yet pushed).
+ALLOWED_DIGESTS = frozenset({
+    DIGEST,
+    "sha256:e3d2fc21f227ab0d0deb099e46e08daa723313c21a0fe12f28906af076d82cb0",
+})
 REGISTRY = "https://ghcr.io"
 REPOSITORY = "fishsticksboi1/slipupclipz-salad-pilot"
 MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json"
@@ -154,8 +159,21 @@ def blob_path(layout, digest):
     return layout / "blobs" / "sha256" / digest[7:]
 
 
+def layout_digest(layout):
+    """The layout's single manifest digest, which must be one of the reviewed pins."""
+    try:
+        index = json.loads((Path(layout) / "index.json").read_text())
+        digest, = [item["digest"] for item in index["manifests"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        digest = DIGEST  # Layouts without an index (tests) keep the original pin.
+    if digest not in ALLOWED_DIGESTS | {DIGEST}:
+        raise ValueError("manifest not pinned")
+    return digest
+
+
 def push(layout, username, password, *, origin=REGISTRY, allow_test_loopback=False):
     registry = Registry(origin, allow_test_loopback=allow_test_loopback)
+    DIGEST = layout_digest(layout)
     with blob_path(layout, DIGEST).open("rb") as source:
         manifest = source.read(BLOCK_SIZE + 1)
     if len(manifest) > BLOCK_SIZE or sha256(manifest) != DIGEST:
