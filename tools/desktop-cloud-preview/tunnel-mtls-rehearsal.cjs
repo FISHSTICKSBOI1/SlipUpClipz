@@ -30,7 +30,7 @@ function http(url, options) {
 async function main() {
   const live = process.argv[2] !== '--check'
   const config = live ? JSON.parse(readFileSync(0, 'utf8')) : {}
-  if (live && (!/^cloud-ai-pilot\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(config.hostname)
+  if (live && (config.hostname !== 'cloud-ai-pilot.slipupclipz.com'
     || !/^[a-f0-9]{32}\.access$/i.test(config.clientId)
     || !/^[a-f0-9]{64}$/i.test(config.clientSecret))) throw Error()
   const privateRoot = realpathSync(root)

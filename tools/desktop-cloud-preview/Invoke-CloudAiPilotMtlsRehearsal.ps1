@@ -1,4 +1,4 @@
-param([string]$Hostname, [switch]$Check)
+param([string]$Hostname = 'cloud-ai-pilot.slipupclipz.com', [switch]$Check)
 
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:LOCALAPPDATA 'SlipUpClipzDev\cloud-ai-pilot-control'
@@ -22,7 +22,7 @@ try {
         & node $runner --check
         $exitCode = $LASTEXITCODE
     } else {
-        if ($Hostname -cnotmatch '^cloud-ai-pilot\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$' -or
+        if ($Hostname -cne 'cloud-ai-pilot.slipupclipz.com' -or
             $Host.Name -ne 'ConsoleHost' -or [Console]::IsInputRedirected -or
             (Get-NetTCPConnection -LocalPort 45485,45487 -State Listen -ErrorAction SilentlyContinue)) {
             throw 'exact pilot hostname or local probe ports unavailable'

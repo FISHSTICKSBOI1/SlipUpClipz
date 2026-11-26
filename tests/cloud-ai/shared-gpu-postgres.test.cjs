@@ -8,6 +8,8 @@ const { tmpdir } = require('node:os')
 const { join, resolve, basename } = require('node:path')
 const { createConnection, createServer } = require('node:net')
 const { once } = require('node:events')
+const { pathToFileURL } = require('node:url')
+const { createRequire } = require('node:module')
 
 const bin = process.env.SLIPUP_CLOUD_TEST_PG_BIN
 test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps consent and settlement fenced',
@@ -198,10 +200,19 @@ test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps c
           await Promise.all([app.end(),enroller.end()])
         }
       })
+      await setup.query('BEGIN; SET LOCAL ROLE cloud_ai_migrator')
+      try {
+        await setup.query(readFileSync(join(__dirname,
+          '../../db/cloud-ai/shared-gpu-migrations/009_synthetic_pilot_receipts.sql'), 'utf8'))
+        await setup.query('COMMIT')
+      } catch (failure) { await setup.query('ROLLBACK'); throw failure }
       const openssl = process.env.CLOUD_AI_TEST_OPENSSL
-      await t.test('two fenced jobs share one worker through a raw TCP relay and capture one credit each',
+      for (const syntheticOnly of [false,true]) await t.test(syntheticOnly ?
+        'isolated synthetic fixtures complete through mTLS with a distinct exit receipt and test credit' :
+        'two fenced jobs share one worker through a raw TCP relay and capture one credit each',
         { skip: !openssl }, async () => {
           const { createWorkerGenerations } = require('../../netlify/lib/cloud-ai/pg/worker-generations.cjs')
+          const { createControllerRepository } = require('../../netlify/lib/cloud-ai/pg/controller-repository.cjs')
           const { createHostedPilotServer } = require('../../netlify/lib/cloud-ai/hosted-pilot-server.cjs')
           const { createPilotWorker } = require('../../netlify/lib/cloud-ai/provider/hosted-pilot.cjs')
           const { createWorkerTlsTransport } = require('../../netlify/lib/cloud-ai/provider/worker-tls.cjs')
@@ -233,7 +244,8 @@ test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps c
           const registry = createWorkerGenerations({ transaction:transaction(controllerPool), resolveSecret: async () => workerKey })
           const workerId = randomUUID(), generationId = randomUUID(), instance = randomUUID()
           const probe = { exec: { command: ['/fixture-probe'] } }
-          const target = { organization: 'slipupclipz', project: 'default', group: 'slipupclipz-cloud-desktop-fixture',
+          const target = { organization: 'slipupclipz', project: 'default', group: syntheticOnly ?
+            'slipupclipz-cloud-desktop-synthetic-fixture' : 'slipupclipz-cloud-desktop-fixture',
             id: randomUUID(), image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:'+'a'.repeat(64),
             gpuClass: 'a5db5c50-cbcb-4596-ae80-6a0c8090d80f', hourlyMicros: 200000, priority: 'high',
             command: ['/fixture-worker'], startup_probe: probe, readiness_probe: probe, liveness_probe: probe }
@@ -246,21 +258,47 @@ test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps c
               allocating_count: 0, creating_count: 0, running_count: 0, stopping_count: 0,
             } } }
           const { publicKey } = generateKeyPairSync('ed25519')
-          const broker = createPilotMedia({ filename: join(root, 'pilot-audio.sqlite'), key: Buffer.alloc(32, 8),
-            query:brokerPool.query.bind(brokerPool) })
+          const sample = [wav(),wav(1800)], output = [wav(1200),wav(2200)]
+          const fixtureInputs = [0,1].map(i => ({ text:'Pilot prompt '+i,refText:'Pilot reference '+i,
+            consentId:`consent-hosted-${syntheticOnly?'synthetic':'strict'}-${i}`, idempotencyKey:'hosted-'+i }))
+          let eligibleAccounts = ['alice','bob'], tokens = eligibleAccounts, authenticate = options.authenticate, syntheticPolicy
+          if (syntheticOnly) {
+            const {createAuth0PilotVerifier,issuer,audience,scope} = require('../../netlify/lib/cloud-ai/pilot-auth.cjs')
+            const {createSyntheticPilotPolicy} = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
+            const dependencyRoot = process.env.CLOUD_AI_PILOT_DEPENDENCIES ?? join(__dirname,'../../netlify/lib/cloud-ai')
+            const jose = await import(pathToFileURL(createRequire(join(dependencyRoot,'package.json')).resolve('jose')).href)
+            const pair = await jose.generateKeyPair('RS256',{extractable:true})
+            const jwk = await jose.exportJWK(pair.publicKey)
+            jwk.kid = 'synthetic-pilot-fixture'
+            const subjects = ['auth0|fixture-a','auth0|fixture-b'], clientId = 'syntheticHostedNativeClient'
+            const identity = await createAuth0PilotVerifier({clientId,subjects,jwks:{keys:[jwk]},jose})
+            authenticate = identity.authenticate
+            eligibleAccounts = identity.accounts
+            tokens = await Promise.all(subjects.map(subject => new jose.SignJWT({iss:issuer,aud:audience,sub:subject,
+              azp:clientId,scope,permissions:[scope]}).setProtectedHeader({alg:'RS256',typ:'JWT',kid:jwk.kid})
+              .setIssuedAt().setExpirationTime('5m').sign(pair.privateKey)))
+            for (const owner of eligibleAccounts) await setup.query('INSERT INTO cloud_ai.accounts(account_id,balance) VALUES ($1,2)',[owner])
+            syntheticPolicy = createSyntheticPilotPolicy({ deployment:'isolated-synthetic-pilot', target,
+              fixtures:eligibleAccounts.map((owner,i)=>({owner,referenceSha256:createHash('sha256').update(sample[i]).digest('hex'),
+                promptDigest:requestDigest(fixtureInputs[i])})) })
+          }
+          const broker = createPilotMedia({ filename: join(root, syntheticOnly ? 'cloud-ai-synthetic-pilot.sqlite' : 'pilot-audio.sqlite'),
+            key: Buffer.alloc(32, 8), query:brokerPool.query.bind(brokerPool), syntheticPolicy })
           const pilotRuntime = createPostgresRepository({ ...settings, confirmReferenceErasure:broker.confirmReferenceErasure })
           let pilot, relay, fence, starts = 0, work, pilotJob, pilotOwner
           try {
             await enrollment.register({generationId,workerId,podId:instance,bootId:randomUUID()})
             await enrollment.enroll({generationId,certificate:identities.worker.cert,secretRef:'fixture-key',
               expiresAt:Date.now()+120000})
-            pilot = createHostedPilotServer({ repository: pilotRuntime, controllerTransaction: transaction(controllerPool), workerRegistry: registry,
+            const config = { repository: pilotRuntime, controllerTransaction: transaction(controllerPool), workerRegistry: registry,
               workerTls: { ...identities.server, ca: identities.worker.cert }, controllerKey: Buffer.alloc(32,9),
               watchdog: { armIsCurrent: async () => true, readRetirement: async () => null, watchdogPublicKey: publicKey },
-              verifyTermination: binding => binding.epoch === fence?.epoch && binding.executionId === fence.executionId
-                ? { receiptId: randomUUID() } : false,
-              storage: broker, target, saladKey: 'fixture', eligibleAccounts: ['alice', 'bob'],
-              authenticate: options.authenticate,
+              ...(syntheticOnly ? { syntheticOnly,syntheticPolicy,verifySyntheticExit: binding =>
+                binding.epoch === fence?.epoch && binding.executionId === fence.executionId && { ...binding,
+                  kind:'synthetic-direct-process-v1', receiptId:randomUUID(), exitCode:0, exited:true, launchFenced:true }
+              } : {verifyTermination: binding => binding.epoch === fence?.epoch && binding.executionId === fence.executionId
+                ? { receiptId: randomUUID() } : false}),
+              storage: broker, target, saladKey: 'fixture', eligibleAccounts, authenticate,
               async send(url, {method}) {
                 if (method === 'POST') {
                   assert(url.endsWith('/start'))
@@ -272,7 +310,18 @@ test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps c
                 return url.endsWith('/instances') ? Response.json({ instances: starts ?
                   [{ id: instance, state: 'running', ready: true, started: true }] : [] }) : Response.json(group)
               },
-            })
+            }
+            if (syntheticOnly) {
+              for (const changes of [{syntheticOnly:false},{syntheticOnly:'true'},{syntheticPolicy:undefined},
+                {authenticate:async()=>null},{eligibleAccounts:['alice']},{verifySyntheticExit:undefined},
+                {storage:{...broker}},{target:{...target,id:randomUUID()}},{verifyTermination:()=>true}]) {
+                assert.throws(()=>createHostedPilotServer({...config,...changes}),/invalid_synthetic_pilot_configuration/)
+              }
+              assert.throws(()=>createHostedPilotServer({...config,syntheticOnly:false,syntheticPolicy:undefined,
+                verifySyntheticExit:undefined,verifyTermination:()=>false,target:{...target,group:'slipupclipz-cloud-desktop-fixture'}}),
+              /invalid_synthetic_pilot_configuration/)
+            }
+            pilot = createHostedPilotServer(config)
             await once(pilot.server.listen(0,'127.0.0.1'),'listening')
             // Model a raw TCP tunnel. The controller itself must still see the
             // original peer certificate and enforce the worker inventory pin.
@@ -289,35 +338,54 @@ test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps c
             const transport = createWorkerTlsTransport({ origin, tls:{...identities.worker, ca:identities.server.cert} })
             const unregistered = createWorkerTlsTransport({ origin, tls:{...identities.server, ca:identities.server.cert} })
             await assert.rejects(unregistered.pilot('assignment'),{code:'controller_transport_unavailable'})
-            const samples = {alice:wav(),bob:wav(1800)}
-            const generated = {alice:wav(1200),bob:wav(2200)}
             const worker = createPilotWorker({transport,key:workerKey,workerId,runtime:{
-              async run({ owner, reference }) { assert.deepEqual(reference,samples[owner]); return generated[owner] },
+              async run({ owner, reference }) {
+                const i=eligibleAccounts.indexOf(owner)
+                assert.deepEqual(reference,sample[i]); return output[i]
+              },
               async stopAndFence(binding) { fence=binding; return {...binding,exited:true,fenced:true} },
             }})
             const cloud=pilot.service
-            const before=await cloud.balance('alice')
+            const before=await cloud.balance(tokens[0])
             await assert.rejects(cloud.requestCapacity('unknown'),{code:'unauthenticated'})
-            await cloud.requestCapacity('alice')
+            await cloud.requestCapacity(tokens[0])
             await cloud.reconcileCapacity()
-            assert.equal((await cloud.capacityStatus('alice')).phase,'ready')
-            assert.deepEqual(await cloud.balance('alice'),before)
+            assert.equal((await cloud.capacityStatus(tokens[0])).phase,'ready')
+            assert.deepEqual(await cloud.balance(tokens[0]),before)
             const executions = new Set()
-            for (const [owner, other] of [['alice','bob'],['bob','alice']]) {
-              const credits=await cloud.balance(owner)
-              const input={consentId:'consent-hosted-'+owner,text:'Pilot prompt '+owner,
-                refText:'Pilot reference '+owner,idempotencyKey:'hosted-'+owner}
+            for (const i of [0,1]) {
+              const owner=eligibleAccounts[i], token=tokens[i], other=tokens[1-i]
+              const credits=await cloud.balance(token)
+              const input=fixtureInputs[i]
               const digest=requestDigest(input)
-              const sha=createHash('sha256').update(samples[owner]).digest('hex')
+              const sha=createHash('sha256').update(sample[i]).digest('hex')
               await setup.query(`INSERT INTO cloud_ai.consents
                 (consent_id,account_id,reference_sha256,scope,status,evidence_id,expires_at)
                 VALUES($1,$2,$3,'voice-cloning','verified','test-evidence',clock_timestamp()+interval '1 hour')`,[input.consentId,owner,sha])
               await setup.query('INSERT INTO cloud_ai.reference_consent_scopes VALUES ($1,$2)',[input.consentId,digest])
-              const ref=await cloud.authorizeReference(owner,{consentId:input.consentId,sha256:sha,requestDigest:digest})
-              await cloud.stageReference(owner,ref.referenceId,samples[owner])
-              const job=await cloud.createJob(owner,{...input,referenceId:ref.referenceId})
+              const grant={consentId:input.consentId,sha256:sha,requestDigest:digest}
+              if (syntheticOnly) {
+                for (const changes of [{sha256:'0'.repeat(64)},{requestDigest:'0'.repeat(64)}]) {
+                  await assert.rejects(cloud.authorizeReference(token,{...grant,...changes}),{code:'synthetic_fixture_denied'})
+                }
+                await assert.rejects(cloud.authorizeReference(other,grant),{code:'synthetic_fixture_denied'})
+              }
+              const ref=await cloud.authorizeReference(token,grant)
+              if (syntheticOnly) {
+                await assert.rejects(cloud.stageReference(token,ref.referenceId,sample[1-i]),{code:'synthetic_fixture_denied'})
+                await assert.rejects(cloud.stageReference(other,ref.referenceId,sample[i]),{code:'synthetic_fixture_denied'})
+              }
+              await cloud.stageReference(token,ref.referenceId,sample[i])
+              if (syntheticOnly) {
+                for (const changes of [{text:'Unapproved prompt'},{refText:'Unapproved transcript'}]) {
+                  await assert.rejects(cloud.createJob(token,{...input,referenceId:ref.referenceId,...changes}),
+                    {code:'synthetic_fixture_denied'})
+                }
+                assert.deepEqual(await cloud.balance(token),credits)
+              }
+              const job=await cloud.createJob(token,{...input,referenceId:ref.referenceId})
               pilotJob=job.id
-              pilotOwner=owner
+              pilotOwner=token
               work=cloud.workOnce()
               void work.catch(()=>{})
               let performed=false
@@ -327,18 +395,27 @@ test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps c
               }
               assert.equal(performed,true)
               await work
-              assert.deepEqual(await cloud.readOutput(owner,job.id),generated[owner])
+              assert.deepEqual(await cloud.readOutput(token,job.id),output[i])
               await assert.rejects(cloud.readOutput(other,job.id),{code:'job_not_found'})
-              assert.deepEqual(await cloud.balance(owner),{available:credits.available-1,reserved:0})
+              assert.deepEqual(await cloud.balance(token),{available:credits.available-1,reserved:0})
               const {rows:[receipt]}=await setup.query(`SELECT execution_id, completion_evidence->'attestation'->>'kind' AS kind,
                 (SELECT count(*)::int FROM cloud_ai.ledger_entries WHERE kind='capture' AND job_id=$1) AS captures
                 FROM cloud_ai.job_executions WHERE job_id=$1`,[job.id])
-              assert.equal(receipt.kind,'supervised-pilot')
+              assert.equal(receipt.kind,syntheticOnly?'synthetic-pilot':'supervised-pilot')
               assert.equal(receipt.captures,1)
+              const {rows:[controllerReceipt]} = await setup.query(`SELECT pilot_receipt_kind FROM cloud_ai.controller_executions
+                WHERE execution_id=$1`,[receipt.execution_id])
+              assert.equal(controllerReceipt.pilot_receipt_kind,receipt.kind)
+              const wrongScope=createControllerRepository({transaction:transaction(controllerPool),workerGenerations:true,
+                syntheticOnly:!syntheticOnly})
+              await assert.rejects(wrongScope.apply({operation:'status',requestId:randomUUID(),jobId:job.id,
+                executionId:receipt.execution_id,expiresAt:Date.now()+5000}),{code:'controller_receipt_scope'})
+              await assert.rejects(controllerPool.query('UPDATE cloud_ai.controller_executions SET pilot_receipt_kind=$1 WHERE execution_id=$2',
+                [syntheticOnly?'supervised-pilot':'synthetic-pilot',receipt.execution_id]),{code:'42501'})
               const {rows:[reference]}=await setup.query('SELECT state FROM cloud_ai.reference_uploads WHERE reference_id=$1',[ref.referenceId])
               assert.equal(reference.state,'deleted')
               executions.add(receipt.execution_id)
-              assert.equal((await cloud.capacityStatus(owner)).phase,'ready')
+              assert.equal((await cloud.capacityStatus(token)).phase,'ready')
             }
             assert.equal(executions.size,2)
             assert.equal(starts,1)

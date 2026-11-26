@@ -5,7 +5,7 @@ const { memoryPort } = require('./memory-port.cjs')
 const { createReferences, requestDigest } = require('./references.cjs')
 const { createSharedGpu } = require('./shared-gpu.cjs')
 const { batchDispatch } = require('./dispatch-batch.cjs')
-const { isIsolatedHostedProvider } = require('./provider/hosted-pilot.cjs')
+const { isIsolatedHostedProvider, syntheticPolicyFor } = require('./provider/hosted-pilot.cjs')
 const MODEL = Object.freeze({
   id: 'Qwen/Qwen3-TTS-12Hz-0.6B-Base',
   temperature: 1.05,
@@ -54,6 +54,7 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   const port=repository.transaction ? memoryPort(repository, !!sharedGpu) : repository
   const batchSize=sharedGpu?.maxBatchSize ?? 4
   const hosted=isIsolatedHostedProvider(provider)
+  const syntheticPilot=syntheticPolicyFor(provider)
   if(hosted && (sharedGpu?.isolatedHostedPilot!==true || batchSize!==1 || verifyPurchase)) {
     throw Error('invalid_hosted_pilot_configuration')
   }
@@ -69,12 +70,13 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   async function principal(token){
     let p;try{p=await authenticate(token)}catch{fail('unauthenticated',401)}
     if(!p||typeof p.subject!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(p.subject)||!Number.isFinite(p.expiresAt)||p.expiresAt<=now())fail('unauthenticated',401)
-    if(p.cloudAllowed!==true)fail('cloud_access_denied',403);return p.subject
+    if(p.cloudAllowed!==true || (syntheticPilot && !syntheticPilot.accounts.includes(p.subject)))fail('cloud_access_denied',403);return p.subject
   }
-  const references = referenceStorage && createReferences({ port, storage: referenceStorage, principal, bounded, now, policy })
+  const references = referenceStorage && createReferences({ port, storage: referenceStorage, principal, bounded, now, policy, syntheticPilot })
   function text(v,n){if(typeof v!=='string'||!v.trim()||v.length>n)fail('invalid_request');return v.trim()}
   async function createJob(token,input){
     const owner=await principal(token),request={key:identifier(input?.idempotencyKey),referenceId:identifier(input?.referenceId),consentId:identifier(input?.consentId),text:text(input?.text,500),refText:text(input?.refText,300)}
+    syntheticPilot?.assertPrompt(owner,request)
     const fingerprint=createHash('sha256').update(JSON.stringify(request)).digest('hex')
     const prior=await port.replay({owner,key:request.key,fingerprint});if(prior)return prior
     const ref=references
@@ -86,7 +88,9 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
       if(admitted)return admitted
       fail('invalid_reference')
     }
-    return port.admit({owner,request,fingerprint,ref,policy,at:now(),referenceRequestDigest:references && requestDigest(request)})
+    const referenceRequestDigest=references && requestDigest(request)
+    syntheticPilot?.assertFixture(owner,ref.sha256,referenceRequestDigest)
+    return port.admit({owner,request,fingerprint,ref,policy,at:now(),referenceRequestDigest})
   }
   async function cleanup(id){
     await Promise.all(['reference','output'].map(async kind=>{
@@ -108,7 +112,9 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     }))
   }
   async function acknowledgeProvider(id,ack){
-    if(!terminalAck(ack) || (hosted ? ack.evidence?.kind!=='supervised-pilot' : ack.evidence?.kind==='supervised-pilot'))return false
+    const kind=ack?.evidence?.kind
+    if(!terminalAck(ack) || (hosted ? kind!==(syntheticPilot?'synthetic-pilot':'supervised-pilot') :
+      ['supervised-pilot','synthetic-pilot'].includes(kind)))return false
     return port.complete({id,ack,at:now()})
   }
   async function prepareJob(id){

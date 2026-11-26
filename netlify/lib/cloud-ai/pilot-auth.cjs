@@ -6,6 +6,7 @@ const audience = 'urn:slipupclipz:cloud-ai:pilot'
 const scope = 'cloud-ai:generate'
 const subjectPattern = /^auth0\|[a-zA-Z0-9_-]{1,240}$/
 const accountId = subject => 'pilot_' + createHash('sha256').update(issuer + '\0' + subject).digest('hex')
+const authenticators = new WeakMap()
 
 async function readPilotJwks(send = fetch) {
   const res = await send(new URL('.well-known/jwks.json', issuer), {
@@ -33,7 +34,7 @@ async function createAuth0PilotVerifier({ clientId, subjects, jwks, jose, now = 
   const { jwtVerify, createLocalJWKSet } = jose ?? await import('jose')
   const keys = createLocalJWKSet(structuredClone(jwks))
   const accounts = new Map(subjects.map(subject => [subject, accountId(subject)]))
-  return Object.freeze({ accounts: Object.freeze([...accounts.values()]),
+  const policy = Object.freeze({ accounts: Object.freeze([...accounts.values()]),
     async authenticate(token) {
       try {
         if (typeof token !== 'string' || token.length > 4096) return null
@@ -58,6 +59,9 @@ async function createAuth0PilotVerifier({ clientId, subjects, jwks, jose, now = 
       }
     },
   })
+  authenticators.set(policy.authenticate, policy.accounts)
+  return policy
 }
 
-module.exports = { createAuth0PilotVerifier, readPilotJwks, issuer, audience, scope }
+module.exports = { createAuth0PilotVerifier, readPilotJwks, issuer, audience, scope,
+  pilotAccountsFor: authenticate => authenticators.get(authenticate) }

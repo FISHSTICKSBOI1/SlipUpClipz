@@ -48,6 +48,10 @@ test('one start per durable pilot and no release without an independently signed
   assert.deepEqual(await Promise.all([authority.claimOneShotStart(binding), authority.claimOneShotStart(binding)]), [true, false])
   assert.equal(await authority.registeredWorker(binding, instance), 'verified')
   assert.deepEqual(await authority.activeWorker({ leaseId: binding.leaseId }), worker)
+  assert.deepEqual(await authority.activeWorker({ leaseId: binding.leaseId, expectedTarget: binding }),worker)
+  for (const changes of [{groupId:randomUUID()},{group:'slipupclipz-cloud-desktop-other'},{image:'wrong-image'}]) {
+    assert.equal(await authority.activeWorker({leaseId:binding.leaseId,expectedTarget:{...binding,...changes}}),null)
+  }
   armed = false
   assert.equal(await authority.activeWorker({ leaseId: binding.leaseId }), null)
   armed = true

@@ -7,8 +7,11 @@ const { inspectWav } = require('../wav.cjs')
 const { createChannel, terminal } = require('./controller.cjs')
 const { createWorkerSupervisor } = require('./supervisor.cjs')
 const { isIsolatedSaladProvider } = require('./salad-shared.cjs')
+const { requestDigest } = require('../references.cjs')
+const { isSyntheticPilotPolicy } = require('../synthetic-pilot-policy.cjs')
 
 const brand = new WeakSet()
+const syntheticPolicies = new WeakMap()
 const matches = (worker, found) => worker?.id && worker.id === found?.id &&
   worker.hostGeneration === found.hostGeneration
 const sha = /^[a-f0-9]{64}$/
@@ -16,8 +19,9 @@ const id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 
 // The controller is durable. This single-slot handoff is deliberately disposable.
 // After process loss, reconcile the old execution. Never reconstruct or resubmit it.
-function createPilotWorkerBroker({ client, activeWorker, readReference, now = Date.now }) {
-  if (![client, activeWorker, readReference].every(port => typeof port === 'function')) {
+function createPilotWorkerBroker({ client, activeWorker, readReference, syntheticPolicy, now = Date.now }) {
+  if (![client, activeWorker, readReference].every(port => typeof port === 'function') ||
+      (syntheticPolicy !== undefined && !isSyntheticPilotPolicy(syntheticPolicy))) {
     throw error('controller_configuration')
   }
   let slot
@@ -31,7 +35,8 @@ function createPilotWorkerBroker({ client, activeWorker, readReference, now = Da
       executionId: row.executionId, terminal: true, fenced: true, durable: true,
       disposition: row.state === 'absent_fenced' ? 'absent_fenced' : 'terminal',
       evidence: {
-        kind: 'supervised-pilot', protocol: 'slipup-cloud-pilot-v1', receiptId: row.receiptId,
+        kind: syntheticPolicy ? 'synthetic-pilot' : 'supervised-pilot',
+        protocol: 'slipup-cloud-pilot-v1', receiptId: row.receiptId,
         profileDigest: PROFILE_DIGEST, sha256: digest(JSON.stringify(row)),
         ...(row.state === 'succeeded' && { resultSha256: row.resultHash }),
       },
@@ -44,6 +49,7 @@ function createPilotWorkerBroker({ client, activeWorker, readReference, now = Da
     }
     const { jobId, executionId, owner, referenceId, referenceSha256, text, refText, language, model, deadline } = request
     const assignment = { jobId, executionId, owner, referenceId, referenceSha256, text, refText, language, model, deadline }
+    syntheticPolicy?.assertFixture(owner, referenceSha256, requestDigest(assignment))
     const fingerprint = digest(JSON.stringify([owner, referenceSha256, text, refText]))
     const pending = { leaseId, assignment, fingerprint }
     slot = pending
@@ -130,9 +136,11 @@ function createPilotWorkerBroker({ client, activeWorker, readReference, now = Da
   })
 }
 
-function createIsolatedHostedProvider({ lifecycle, broker }) {
+function createIsolatedHostedProvider({ lifecycle, broker, syntheticPolicy }) {
   if (!isIsolatedSaladProvider(lifecycle) || typeof broker?.generate !== 'function' ||
-      typeof broker?.reconcile !== 'function') throw error('controller_configuration')
+      typeof broker?.reconcile !== 'function' || (syntheticPolicy !== undefined && !isSyntheticPilotPolicy(syntheticPolicy))) {
+    throw error('controller_configuration')
+  }
   const provider = Object.freeze({
     ...lifecycle,
     generate() { throw error('shared_dispatch_required') },
@@ -143,6 +151,7 @@ function createIsolatedHostedProvider({ lifecycle, broker }) {
     reconcile: request => broker.reconcile(request),
   })
   brand.add(provider)
+  if (syntheticPolicy) syntheticPolicies.set(provider, syntheticPolicy)
   return provider
 }
 
@@ -169,4 +178,4 @@ function createPilotWorker({ transport, key, workerId, runtime }) {
 }
 
 module.exports = { createPilotWorkerBroker, createPilotWorker, createIsolatedHostedProvider,
-  isIsolatedHostedProvider: provider => brand.has(provider) }
+  isIsolatedHostedProvider: provider => brand.has(provider), syntheticPolicyFor: provider => syntheticPolicies.get(provider) }

@@ -50,17 +50,19 @@ function createSaladPilotAuthority({ repository, armIsCurrent, resolveWorker, re
         return 'verified'
       })
     },
-    async activeWorker({ leaseId, signal }) {
+    async activeWorker({ leaseId, expectedTarget, signal }) {
       const read = () => transact((state, { at }) => !state.disabled && state.lease?.id === leaseId &&
         state.lease.phase === 'ready' && at < state.lease.deadline &&
         at - state.lease.lastObservationAt < 60_000 && !state.saladPilot?.retired ? state.saladPilot : null)
       const entry = await read()
+      if (expectedTarget && !(entry?.binding && entry.binding.groupId === expectedTarget.groupId &&
+          entry.binding.group === expectedTarget.group && entry.binding.image === expectedTarget.image)) return null
       if (!entry?.worker || !await supervisionIsCurrent(entry.binding, signal)) return null
       const worker = await resolveWorker(entry.instanceId, signal)
       const current = await read()
       return !signal?.aborted && worker?.id === entry.worker.id &&
         worker?.hostGeneration === entry.worker.hostGeneration &&
-        isDeepStrictEqual(current?.worker, entry.worker) ? entry.worker : null
+        isDeepStrictEqual(current?.worker, entry.worker) && isDeepStrictEqual(current?.binding, entry.binding) ? entry.worker : null
     },
     async sealedStop(binding, signal) {
       const evidence = await readRetirement(binding, signal)

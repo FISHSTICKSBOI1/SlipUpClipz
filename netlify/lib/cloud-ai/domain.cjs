@@ -23,7 +23,7 @@ function permission(state, job, at) {
 function providerEvidence(ack) {
   const e=ack?.evidence
   if(!e||!((e.kind==='simulation'&&e.protocol==='slipup-gpu-simulation-v1')||
-    (e.kind==='supervised-pilot'&&e.protocol==='slipup-cloud-pilot-v1'))||
+    (['supervised-pilot','synthetic-pilot'].includes(e.kind)&&e.protocol==='slipup-cloud-pilot-v1'))||
     typeof e.receiptId!=='string'||!/^[a-f0-9-]{36}$/.test(e.receiptId)||
     !/^[a-f0-9]{64}$/.test(e.sha256)||!/^[a-f0-9]{64}$/.test(e.profileDigest)||
     (e.resultSha256!==undefined&&(typeof e.resultSha256!=='string'||!/^[a-f0-9]{64}$/.test(e.resultSha256))))return null

@@ -9,7 +9,7 @@ const isDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(val
 const requestDigest = ({ text, refText }) => digest(JSON.stringify([text, refText]))
 const grantView = r => ({ referenceId: r.referenceId, consentId: r.consentId, sha256: r.sha256, expiresAt: r.expiresAt })
 
-function createReferences({ port, storage, principal, bounded, now, policy }) {
+function createReferences({ port, storage, principal, bounded, now, policy, syntheticPilot }) {
   const objects = createReferenceStorage(storage, bounded, policy.storageTimeoutMs)
   for (const operation of ['issueReference', 'startReference', 'finishReference', 'retireReference',
     'dueReferences', 'acknowledgeReference', 'referenceForExecution', 'inspectStagedReference']) {
@@ -20,6 +20,7 @@ function createReferences({ port, storage, principal, bounded, now, policy }) {
       const owner = await principal(token)
       const consentId = identifier(input?.consentId)
       if (!isDigest(input?.sha256) || !isDigest(input?.requestDigest)) fail('invalid_request')
+      syntheticPilot?.assertFixture(owner, input.sha256, input.requestDigest)
       const at = now()
       return grantView(await port.issueReference({
         owner, consentId, sha256: input.sha256, requestDigest: input.requestDigest,
@@ -33,6 +34,7 @@ function createReferences({ port, storage, principal, bounded, now, policy }) {
       const audio = Buffer.from(bytes)
       const info = inspectWav(audio, { reference: true })
       const sha256 = digest(audio)
+      syntheticPilot?.assertReference(owner, sha256)
       if (signal?.aborted) fail('generation_stopped')
       const r = await port.startReference({ owner, referenceId, sha256, at: now() })
       if (r.state === 'ready') return
@@ -53,6 +55,7 @@ function createReferences({ port, storage, principal, bounded, now, policy }) {
     },
     async readReferenceForExecution(input) {
       const request = { ...input, sha256: input.sha256 ?? input.referenceSha256 }
+      syntheticPilot?.assertFixture(request.owner, request.sha256, requestDigest(request))
       const r = await port.referenceForExecution({ ...request, at: now() })
       if (!r) fail('verified_permission_required', 403)
       const bytes = await objects.read(r, { signal: input.signal })
