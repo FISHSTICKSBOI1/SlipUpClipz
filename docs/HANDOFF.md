@@ -388,3 +388,41 @@ If any tool fails while a group exists: Salad portal → Container Groups → ex
 - **Cost:** no instance ever reached Running. Starting credit was $49.87 (operator); **confirm the closing balance in the portal.**
 - **Step 2 proves:** private digest-pinned image delivery; that Salad accepts the exact restricted configuration; and that the independent watchdog credential can Stop, confirm stopped-and-empty twice, delete, confirm absence twice and sign a verifiable retirement receipt for the exact group.
 - **Step 2 doesn't prove:** retirement of a running instance, IMDS, cgroup or CUDA. Those are step 3 (about $0.05–$0.10, separate approval).
+
+## Shutdown checkpoint — 2026-11-26 night (resume here)
+
+**Branch `codex/cloud-ai-shared-lifecycle`.** Last development commit `df5333d6`; this record is the commit after it. Nothing pushed.
+
+### Verified clean at shutdown
+- **Salad** `slipupclipz/default`, listed with the watchdog record: 3 groups, all **stopped** with every instance count 0. They're the pre-existing benchmark groups `slipupclipz-qwen06b-4090-ab-02`, `slipupclipz-qwen06b-4090-cache-batch-03` and `slipupclipz-qwen06b-4090-pilot-01`; none was created tonight. The step 2 group `d57c754b-cd56-4efc-94d7-15ab2f16df9f` is absent (404). No running GPU.
+- **Local:** no `cloudflared` process; no listeners on 45485/45486/45487/54322; no push or pilot processes; `.agents/locks.json` is empty; there's no `bridge.lock`. The running `codex*` processes belong to the Codex desktop app, not to bridge tasks.
+- **Uncommitted work preserved as is (Codex's):**
+  - modified: `docs/CLOUD_AI_HOSTED_DESKTOP_REHEARSAL.md`, `tools/desktop-cloud-preview/tunnel-mtls-rehearsal.cjs`
+  - untracked, abandoned management-API attempt: `pilot-auth0-management.cjs`, `pilot-cloudflare-management.cjs`, `tests/cloud-ai/pilot-management.test.cjs`
+
+### Completed gates (don't repeat)
+| Gate | Evidence |
+|---|---|
+| Auth0 dev provisioning and genuine sign-in (user 1) | exit 0. User 2 is optional: rerun `Invoke-CloudAiPilotAuth0Rehearsal.ps1` |
+| Cloudflare Access service-auth and end-to-end mTLS | 4 PASS lines, exit 0. **The rehearsal service token expired Nov 26 at 7:46 PM**; a new short-lived token is needed for any later tunnel test |
+| Probe image built and pushed privately | `ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f`; anonymous 401, reader 200 with identical digest |
+| Step 2: stopped group created, watchdog retirement | Group `d57c754b…` retired; receipt verified; independent 404 |
+
+### Saved credential records (CurrentUser DPAPI, UTF-16LE, no entropy; values never displayed)
+- GHCR publisher (`write:packages`): `%LOCALAPPDATA%\SlipUpClipzDev\ghcr-salad-pilot-publisher.dpapi`. Used by `push_oci_layout.py --publisher-dpapi`.
+- GHCR reader (`read:packages`): `%LOCALAPPDATA%\SlipUpClipzDev\ghcr-salad-pilot-reader.dpapi`. Used by `salad-pilot-group.cjs … --reader-dpapi`.
+- Salad watchdog (separate key): `%LOCALAPPDATA%\SlipUpClipzDev\salad-pilot-watchdog-member.dpapi`. Used by `salad-watchdog-rehearsal.cjs … --watchdog-dpapi`; it also works for read-only listing.
+- Salad owner/management key record: `%LOCALAPPDATA%\SlipUpClipzDev\salad-pilot-api-key.dpapi`. No tool reads it yet; group creation still prompts for the management key.
+- Step 2 artifacts: `%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step2-2026-11-26\` (params, probes, public key, `receipt.json`; the private key was deleted).
+
+### Step 3 — next session starts here (one supervised probe allocation, about $0.05–$0.10, **needs operator approval**)
+Goal: one RTX 3090 High run of the probe image (no model, no inference, no audio) to answer the Josh questions with evidence and prove watchdog retirement of a **running** instance.
+Preparation needed before approval, all offline:
+1. **Group start path.** `salad-pilot-group.cjs` only creates groups stopped. Add a supervised `start` and arm the watchdog **before** Start, with the absolute deadline (15–30 min) and automatic Stop. Reuse `salad-shared.cjs` and `salad-authority.cjs` (one-shot start permit, observations) rather than new logic.
+2. **Running-instance retirement.** `salad-watchdog-rehearsal.cjs` requires `--never-started` and reads stopped+empty immediately after Stop. Step 3 needs a variant that waits for the instance to drain (bounded), records the instance ID, and revokes or records the worker generation (none exists for the probe; state that explicitly). It must keep the two stopped-empty reads, delete, two 404s, and a signed receipt.
+3. **Evidence capture.** The probe prints two JSON lines (capabilities plus `salad_identity`) and exits 78. Decide how to collect them: Salad Log Explorer filtered to the exact group, instance and interval, or the instance log API. Record only those two lines.
+4. **Probe expectations.** With `restart_policy: never`, exit 78 should end the instance. Confirm the group doesn't restart it, and that startup/readiness probes don't keep it billed.
+5. **Fresh read-only preflight** right before approval: credit balance (last known $49.87), RTX 3090 High quote and capacity.
+6. **Results update `salad-identity.cjs` `ASSUMED_CONTRACT`** (claim names, issuer, audience) and the cgroup/CUDA answers in the Josh questions.
+
+Still NO-GO for customers: worker enrollment wiring, per-job cgroup/CUDA proofs (deferred only for the synthetic pilot), private hosted audio through the local broker, and the first synthetic generation (step 4).
