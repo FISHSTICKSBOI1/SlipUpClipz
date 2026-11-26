@@ -22,6 +22,10 @@ import tarfile
 SOURCE_MANIFEST = 'sha256:0d49ea5f9a854a0be11cb977e0690a534b32de649629f27e0a437fc0d584e1c7'
 HERE = Path(__file__).resolve().parent
 FILES = ('salad_host_preflight.py', 'salad_identity_probe.py')
+# v4 (step 4 enrollment rehearsal): enrollment modules plus the official cloudflared Linux binary,
+# pinned to Cloudflare's published SHA-256 for release 2026.11.2 (also GitHub's asset digest).
+V4_FILES = FILES + ('salad_enrollment_key.py', 'salad_enrollment_client.py', 'salad_enrollment_rehearsal.py')
+CLOUDFLARED_SHA256 = '56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf'
 MEDIA = 'application/vnd.oci.image.'
 
 
@@ -48,13 +52,24 @@ def verified(root, descriptor):
     return path
 
 
-def layer():
+def layer(files=FILES, cloudflared=None):
+    entries = [('opt/qwen/' + name, (HERE / name).read_bytes(), 0o644) for name in files]
+    if cloudflared is not None:
+        data = Path(cloudflared).read_bytes()
+        if hashlib.sha256(data).hexdigest() != CLOUDFLARED_SHA256:
+            raise ValueError('cloudflared digest mismatch')
+        entries.append(('opt/qwen/bin/cloudflared', data, 0o755))
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode='w', format=tarfile.PAX_FORMAT) as tar:
-        for name in FILES:
-            data = (HERE / name).read_bytes()
-            info = tarfile.TarInfo('opt/qwen/' + name)
-            info.size, info.mode, info.mtime = len(data), 0o644, 0
+        if cloudflared is not None:
+            directory = tarfile.TarInfo('opt/qwen/bin')
+            directory.type, directory.mode, directory.mtime = tarfile.DIRTYPE, 0o755, 0
+            directory.uid = directory.gid = 0
+            directory.uname = directory.gname = ''
+            tar.addfile(directory)
+        for path, data, mode in entries:
+            info = tarfile.TarInfo(path)
+            info.size, info.mode, info.mtime = len(data), mode, 0
             info.uid = info.gid = 0
             info.uname = info.gname = ''
             tar.addfile(info, io.BytesIO(data))
@@ -69,6 +84,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--source', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--cloudflared', type=Path, help='v4: verified cloudflared-linux-amd64 (pinned SHA-256)')
     args = parser.parse_args()
     if args.output.exists():
         raise SystemExit('output exists; choose a new directory (never overwrite a layout)')
@@ -82,11 +98,12 @@ def main():
     config = json.loads(verified(args.source, manifest['config']).read_bytes())
     layers = [verified(args.source, item) for item in manifest['layers']]
 
-    tar_bytes, gz_bytes = layer()
+    files = V4_FILES if args.cloudflared else FILES
+    tar_bytes, gz_bytes = layer(files, args.cloudflared)
     new_layer = {'mediaType': MEDIA + 'layer.v1.tar+gzip', 'digest': sha(gz_bytes), 'size': len(gz_bytes)}
     config['rootfs']['diff_ids'].append(sha(tar_bytes))
     config['history'].append({'created': '1970-01-01T00:00:00Z',
-                              'created_by': 'COPY --chown=0:0 --chmod=0644 ' + ' '.join(FILES) + ' /opt/qwen/'})
+                              'created_by': 'COPY --chown=0:0 --chmod=0644 ' + ' '.join(files) + ' /opt/qwen/' + (' + bin/cloudflared (0755)' if args.cloudflared else '')})
     config_bytes = json.dumps(config, sort_keys=True, separators=(',', ':')).encode()
     manifest['config'] = {'mediaType': MEDIA + 'config.v1+json', 'digest': sha(config_bytes), 'size': len(config_bytes)}
     manifest['layers'] = manifest['layers'] + [new_layer]
