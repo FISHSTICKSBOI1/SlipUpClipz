@@ -552,3 +552,11 @@ Run 1's artifacts were moved, not deleted, to `cloud-ai-pilot-control\step3-run1
 
 ### Next exact action (needs operator approval)
 Run 2 = push v3, create the stopped group, one `-Phase Run -MaxMinutes 12`. That's 12 rather than 10, because the image download took about 7 min and ate into the 10-minute window; download time isn't billed. Expected cost ≈ $0.002-0.02; worst case about $0.10. It answers *why* IMDS failed (HTTP status or network-error class) and, if the token is obtainable, its claims, so `ASSUMED_CONTRACT` can be corrected.
+
+## Step 3 run 2 — ended by an accidental operator emergency stop (2026-11-26)
+- **Setup:** pushed v3 (`ca770035...`): `PASS OCI_PUSH`. Created group `slipupclipz-cloud-desktop-step3-3e0c57`, ID `94ffe12e-159d-44b8-9fa9-240ac8c08ac7`; it settled stopped and printed `PASS SALAD_PILOT_GROUP`.
+- **Run (`-MaxMinutes 12`):** the guard was armed (pid 19596) and the supervisor started the group once. Salad events: Started 19:17:42Z, Instance Allocated 19:17:46Z, Downloading 19:17:50Z, **Stopped 19:19:19Z**.
+- **Cause:** the operator accidentally clicked the app's Run button on the emergency-fallback code block in Claude's message, starting `Invoke-SaladStep3.ps1 -Phase Emergency` (pid 32836). It stopped and deleted the group during the image download. Its receipt `step3\emergency\receipt.json` **verifies** (1 Stop attempt, stopped and empty twice, deleted). The supervisor then failed closed: `FAIL SALAD_STEP3 stage=stop http=404` plus the manual fallback, with no Stop or Delete of its own.
+- **After the run:** group 404; the project lists only the three older stopped groups; the run 2 guard was stopped after checking its command line and confirmed gone. The instance **never reached Running**, so the **cost is about $0** (download isn't billed).
+- **Lesson:** don't present emergency or other mutating commands as runnable code blocks while a run is in progress; point to the runbook instead.
+- **No probe evidence from run 2.** The v3 diagnosis of the IMDS failure is still pending. **Next:** run 3 with the same v3 image needs fresh `step3` params (move `step3` to `step3-run2` first) and **operator approval**.
