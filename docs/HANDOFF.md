@@ -675,3 +675,19 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Owner dashboard steps at rehearsal time: a second Access TCP route for port 45489 on a new hostname under the Service Auth policy, a fresh short-lived service token, and starting the connector.
   - Expected cost about $0.002–0.02; worst case about $0.10.
 - **Codex usage:** T-015 used about 2.9M input tokens (97% cached). Weekly was 86% before T-015.
+
+## Step 4 live rehearsal, attempt 1: retired before Start (2026-11-26)
+
+- **Pre-run fixes (Claude):** `35d0e419` widened the startup and run windows (startup up to 18 min, supervisor up to 22 min) to cover the 7–10 minute image download. The step 4 launcher's `Get-Acl` was replaced with .NET. `5829c897` made Create read the saved `salad-pilot-api-key.dpapi` record (`--management-dpapi`), so only the two Access token values are typed.
+- **Setup:** image v4 `87da91fe...` pushed (`PASS OCI_PUSH`). A private 7-day pilot CA and server certificate are in `step4-tls`. The owner added the enrollment TCP route `cloud-ai-pilot-enroll.slipupclipz.com` → `127.0.0.1:45489` to the same Access app and minted a fresh service token.
+- **Access check without credentials (Claude, before and after the connector started):** both hostnames returned **403** with no credentials and **401** with a fake service token.
+- **Run:**
+  - `PASS SALAD_STEP4_PREPARE` (16 min startup window).
+  - Create: group `slipupclipz-cloud-desktop-synthetic-step4-*`, ID `86e6c7d9-987b-47b6-8b28-ee14f17da696`. A read-only diagnosis showed all 7 env names present and every non-secret value identical.
+  - The group stayed **`pending` (`pending_change=true`) for about 10 min** (~15:33 → 15:43), against about 1 min in step 3. This was the first use of the v4 digest, so Salad was probably validating the image. By the time the group reached `stopped` with every field matched, only about 5 min of startup window remained.
+- **Decision:** **Start was never issued, so nothing was billed.** The emergency phase stopped and deleted the group. Output: `RETIRED_WITHOUT_RECEIPT … deleted and absent twice; revocation unconfirmed`. Revocation could not be confirmed because the control host was not running and no enrollment occurred, so no certificate or generation was issued. Claude independently confirmed the **group 404**; only the three older stopped groups remain.
+- **Observations:**
+  - The stored Access client secret was 54 characters long, where a Cloudflare client secret is normally 64. The owner should check it at the next entry.
+  - The operator approval prompt times out after **30 s**.
+  - Attempt 1 state was archived to `%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step4-attempt1`. Its unused retirement keys are there; delete the private PEM at final cleanup.
+- **Next exact action (owner-approved):** one retry with unchanged security windows. Before Prepare: restart the connector, and authenticate the fresh token against both hostnames. If the group is still `pending` after 3 min, retire it without Start. Any further retry or window change needs owner approval.
