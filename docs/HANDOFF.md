@@ -107,3 +107,24 @@ Baseline `d1ee669531345a08e1ceda77e345aa2cf68f53e5` is preserved. Implementation
 - **Fix:** the directory lookup and ACL check now use .NET Framework APIs (`[IO.DirectoryInfo]::GetAccessControl`, `[IO.Path]::Combine`), with no module dependency. The protections are unchanged: no reparse point, a protected DACL, and only the current user SID. Prompts are unchanged, including the masked token prompt. Failures now print the missing command name, which isn't sensitive.
 - **Evidence:** in a standalone Windows PowerShell 5.1 console (`-NoProfile -ExecutionPolicy RemoteSigned -File`), `-SelfTest` printed both `PASS private console and launcher directory checks.` and `PASS interactive Account ID and masked token prompts. No network requests made.`, exit 0. The access check also passed with `$PSModuleAutoLoadingPreference='None'`. No credentials or network requests were used.
 - **Ownership:** Claude owned this file for this fix. Codex may resume ownership. The companion `pilot-*-management.cjs` files and their test remain Codex's uncommitted work.
+
+## Claude fix — launcher window closed before the result was readable (2026-11-26)
+
+- **Cause:** the launcher ended with `exit` and no pause. A window opened with `-File` closes as soon as the script exits, so the sanitized `FAIL` line printed and disappeared at once. The operator's real report `management-cloudflare-8ce24f68….json` contains only `exitCode: 1` and fixed flags (`policyVerified: false`). It doesn't record which check failed.
+- **Changes** to `tools/desktop-cloud-preview/Invoke-CloudAiPilotManagement.ps1`:
+  - In an interactive console (not `-SelfTest`), the launcher now prints `Launcher finished with exit code N. Press Enter to close this window.` and waits. This happens on success, on a Node failure and on a launcher-stage failure.
+  - The report adds three fields: `launcherStage`; `failure`, which is either the Node script's own constructed `FAIL …` sentence (same strict-charset filter as before) or `FAIL management request. Raw error output omitted.`; and `lastPass`. A launcher-stage exception now also writes a minimal report with the stage and exception type.
+  - The stdout filter is now an exact allowlist of the fixed PASS/PENDING lines the two Node scripts construct. Before, any line starting `PASS ` was echoed, and a simulated `PASS token <value>` line got through. It is now dropped.
+- **Tests** (dummy values only, standalone `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File` console, a copy of the launcher next to stand-in Node scripts):
+  - **Success** (exit 0): both PASS lines shown, window still open after the run, report `policyVerified: true`.
+  - **Constructed failure** (exit 1): `FAIL Cloudflare pilot setup. Exact Cloudflare zone failed (HTTP 403)` shown and saved in `failure`, window still open.
+  - **Leaking script** (exit 1, stdout and stderr containing the dummy token and a Bearer header): neither the window nor the report contained the token. `failure` was the generic redacted line.
+  - **`-SelfTest`:** both prompts still pass.
+  - The nine simulated reports were deleted afterwards. The operator's real report was left untouched.
+- **Review of Codex's `pilot-cloudflare-management.cjs` (uncommitted, not modified).** Checks that can fail before the Access-policy step, most likely first:
+  1. Token format must match `^cf(ut|at)_[A-Za-z0-9_-]{40,64}$`. Any other format is rejected locally as `Invalid private Cloudflare input or TLS setting`, without a network call.
+  2. The token's `expires_on` must be set and fall within one hour of the run. A token with no TTL or a longer one fails with `Use an active Cloudflare API token expiring within one hour`.
+  3. Missing read permissions (Zone Read, Cloudflare Tunnel Read, Access apps/policies and service tokens Read) give `… failed (HTTP 403)`.
+  4. Zone, tunnel or Access-application mismatches give the corresponding constructed message.
+
+  Each of these now appears on screen and in the report. Don't replace the token until the displayed line shows it's invalid.

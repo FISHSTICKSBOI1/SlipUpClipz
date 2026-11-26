@@ -10,6 +10,8 @@ $secret = $null
 $child = $null
 $inputs = @{}
 $result = 1
+$report = $null
+$pilotRoot = $null
 $stage = 'interactive console'
 if ($Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected) {
     try { $Host.UI.RawUI.WindowTitle = 'SlipUpClipz pilot private credential entry' } catch { }
@@ -84,9 +86,25 @@ try {
     if (!$child.WaitForExit(300000)) { $child.Kill(); throw 'private request deadline reached' }
     $result = $child.ExitCode
     $output = $stdout.GetAwaiter().GetResult()
-    # Persist only fixed verification flags. The provider response and credentials never enter this report.
+    $err = $stderr.GetAwaiter().GetResult().Trim()
+    # Only fixed PASS lines and the Node script's own constructed FAIL sentence (strict charset) are kept.
+    $failure = $null
+    if ($result) {
+        if ($err -match '^FAIL (Cloudflare pilot setup|development Auth0 setup)\. [A-Za-z0-9., :()_-]{1,200}$') { $failure = $err }
+        else { $failure = 'FAIL management request. Raw error output omitted.' }
+    }
+    # Exact allowlist of the fixed lines the management scripts construct; anything else is dropped.
+    $known = '^(PASS exact hosted Access application and attached Service Auth token|' +
+        'PASS exact tunnel, ingress baseline and DNS collision checks|PASS read-only preflight\. No Cloudflare changes made|' +
+        'PASS exact TCP route saved and all other ingress settings preserved|PASS exact protected pilot TCP route and proxied CNAME verified|' +
+        'PASS development Auth0 read-only preflight\. Pilot API, Native app, connection, grant present: (yes|no)(, (yes|no)){3}|' +
+        'PASS isolated Auth0 API, Native app, database connection and delegated grant\. Public Native client ID: [A-Za-z0-9]{20,128}|' +
+        'PASS approved synthetic subject permissions verified|PENDING provision the synthetic roster in the pilot connection)$'
+    $passes = @($output.Trim() -split '\r?\n' | Where-Object { $_ -cmatch $known })
+    # Persist only fixed flags and sanitized lines. Provider responses and credentials never enter this report.
     $evidence = [ordered]@{ provider=$Provider; checkOnly=$CheckOnly.IsPresent; exitCode=$result
-        recordedUtc=[DateTime]::UtcNow.ToString('o')
+        recordedUtc=[DateTime]::UtcNow.ToString('o'); launcherStage=$stage; failure=$failure
+        lastPass=$(if ($passes.Count) { $passes[-1] } else { $null })
         policyVerified=($output -match '(?m)^PASS exact hosted Access application and attached Service Auth token\r?$')
         routeVerified=($output -match '(?m)^PASS exact protected pilot TCP route and proxied CNAME verified\r?$')
         auth0Verified=($output -match '(?m)^PASS isolated Auth0 API, Native app, database connection and delegated grant\. Public Native client ID: [A-Za-z0-9]{20,128}\r?$')
@@ -94,18 +112,23 @@ try {
     $stage = 'redacted verification report'
     $report = [IO.Path]::Combine($pilotRoot, 'management-'+$Provider.ToLowerInvariant()+'-'+[guid]::NewGuid().ToString('N')+'.json')
     [IO.File]::WriteAllText($report,($evidence | ConvertTo-Json -Compress),[Text.Encoding]::ASCII)
-    $output.Trim() -split '\r?\n' | Where-Object { $_ -match '^(PASS|PENDING) ' } | ForEach-Object { Write-Host $_ }
-    $err = $stderr.GetAwaiter().GetResult().Trim()
-    if ($result) {
-        if ($err -match '^FAIL (Cloudflare pilot setup|development Auth0 setup)\. [A-Za-z0-9., :()_-]{1,200}$') { Write-Host $err }
-        else { Write-Host 'FAIL management request. Raw error output omitted.' }
-    }
+    $passes | ForEach-Object { Write-Host $_ }
+    if ($failure) { Write-Host $failure }
 } catch {
     $result = 1
     $missing = ''
     if ($_.Exception -is [Management.Automation.CommandNotFoundException] -and
         $_.Exception.CommandName -match '^[A-Za-z0-9.-]{1,64}$') { $missing = ' missing command: ' + $_.Exception.CommandName }
-    Write-Host ("FAIL launcher stage [{0}] ({1}{2}). Input details omitted." -f $stage, $_.Exception.GetType().Name, $missing)
+    $line = "FAIL launcher stage [{0}] ({1}{2}). Input details omitted." -f $stage, $_.Exception.GetType().Name, $missing
+    Write-Host $line
+    if ($pilotRoot -and -not $report) {
+        try {
+            $report = [IO.Path]::Combine($pilotRoot, 'management-'+$Provider.ToLowerInvariant()+'-'+[guid]::NewGuid().ToString('N')+'.json')
+            [IO.File]::WriteAllText($report, ([ordered]@{ provider=$Provider; checkOnly=$CheckOnly.IsPresent; exitCode=1
+                recordedUtc=[DateTime]::UtcNow.ToString('o'); launcherStage=$stage; failure=$line } | ConvertTo-Json -Compress),
+                [Text.Encoding]::ASCII)
+        } catch { }
+    }
 } finally {
     if ($secret) { $secret.Dispose() }
     $inputs.Clear()
@@ -114,5 +137,10 @@ try {
         $child.Dispose()
     }
     $Error.Clear()
+    # Keep the private window open so the sanitized result can be read before closing.
+    if (-not $SelfTest -and $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected) {
+        Write-Host ("Launcher finished with exit code {0}. Press Enter to close this window." -f $result)
+        try { $null = [Console]::ReadLine() } catch { }
+    }
 }
 exit $result
