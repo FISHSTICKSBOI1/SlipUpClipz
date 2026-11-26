@@ -8,9 +8,10 @@ const { lstat, readFile, writeFile } = require('node:fs/promises')
 const { setTimeout: sleep } = require('node:timers/promises')
 const { createRetirementSigner, createRetirementVerifier } = require('../../netlify/lib/cloud-ai/provider/salad-retirement.cjs')
 const { emptyStopped, groupName, uuid } = require('../../netlify/lib/cloud-ai/provider/salad-shared.cjs')
-const { maskedPrompt, saladApi, exactGroup, image } = require('./salad-pilot-group.cjs')
+const { maskedPrompt, saladApi, exactGroup, image, readDpapiSecret } = require('./salad-pilot-group.cjs')
 
 const observationInterval = 15_000
+const progress = { stage: 'setup' }
 class MissingGroupBeforeStop extends Error {}
 
 function validateTarget(target, neverStarted) {
@@ -54,13 +55,16 @@ async function rehearse({ target, neverStarted, privateKey, publicKey, wait = sl
   })
   const verify = createRetirementVerifier({ publicKey: verifyKey })
 
+  progress.stage = 'initial read'
   try {
     await readTarget()
   } catch (error) {
     if (error.status === 404) throw new MissingGroupBeforeStop()
     throw error
   }
+  progress.stage = 'stop request'
   await request('POST', '/stop', 202)
+  progress.stage = 'first stopped-empty read'
   await requireStoppedEmpty()
   const firstObservedAt = monotonic()
   const secondReadAt = firstObservedAt + observationInterval
@@ -69,24 +73,31 @@ async function rehearse({ target, neverStarted, privateKey, publicKey, wait = sl
     await wait(Math.ceil(remaining))
     remaining = secondReadAt - monotonic()
   }
+  progress.stage = 'second stopped-empty read'
   await requireStoppedEmpty()
 
+  progress.stage = 'delete request'
   await request('DELETE', '', 202)
+  progress.stage = 'first absence read'
   await request('GET', '', 404)
   // Claude review: space the absence reads so the second is an independent observation.
   await wait(5_000)
+  progress.stage = 'second absence read'
   await request('GET', '', 404)
   retired = true
 
+  progress.stage = 'receipt'
   const evidence = await sign(target, null)
   if (!verify(target, null, evidence)) throw Error('rehearsal receipt verification')
   return { target, evidence }
 }
 
-async function runCli(args, { prompt = maskedPrompt, run = rehearse, output = console.log } = {}) {
+async function runCli(args, { prompt = maskedPrompt, run = rehearse, output = console.log, readSecret = readDpapiSecret } = {}) {
+  progress.stage = 'setup'
   try {
-    const [group, groupId, leaseId, deadlineMs, privateKeyFile, publicKeyFile, receiptFile, attestation] = args
-    if (args.length !== 8 || !/^\d+$/.test(deadlineMs)) throw Error('usage')
+    const [group, groupId, leaseId, deadlineMs, privateKeyFile, publicKeyFile, receiptFile, attestation, flag, record] = args
+    const dpapi = args.length === 10 && flag === '--watchdog-dpapi'
+    if (!(args.length === 8 || dpapi) || !/^\d+$/.test(deadlineMs)) throw Error('usage')
     const target = { group, groupId, leaseId, deadline: Number(deadlineMs), image }
     const neverStarted = attestation === '--never-started'
     validateTarget(target, neverStarted)
@@ -96,12 +107,18 @@ async function runCli(args, { prompt = maskedPrompt, run = rehearse, output = co
     })
     if (existing) throw Error('receipt destination exists')
     const [privateKey, publicKey] = await Promise.all([readFile(privateKeyFile), readFile(publicKeyFile)])
-    const key = await prompt('Dedicated Salad watchdog key: ')
+    const key = dpapi ? readSecret(record, 'salad-pilot-watchdog-member.dpapi')
+      : await prompt('Dedicated Salad watchdog key: ')
     const receipt = await run({ target, neverStarted, key, privateKey, publicKey })
+    progress.stage = 'write receipt'
     await writeFile(receiptFile, JSON.stringify(receipt) + '\n', { flag: 'wx', mode: 0o600 })
   } catch (error) {
-    output(error instanceof MissingGroupBeforeStop
-      ? 'FAIL SALAD_GROUP_MISSING_OPERATOR_REVIEW' : 'FAIL SALAD_WATCHDOG_REHEARSAL')
+    if (error instanceof MissingGroupBeforeStop) output('FAIL SALAD_GROUP_MISSING_OPERATOR_REVIEW')
+    else {
+      // Sanitized: fixed stage name and HTTP status only; never keys, URLs or provider bodies.
+      const status = Number.isInteger(error?.status) ? ' http=' + error.status : ''
+      output('FAIL SALAD_WATCHDOG_REHEARSAL stage=' + progress.stage.replace(/ /g, '-') + status)
+    }
     return 1
   }
   output('PASS SALAD_WATCHDOG_REHEARSAL')

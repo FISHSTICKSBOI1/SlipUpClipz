@@ -121,9 +121,14 @@ async function manageGroup({ action, group, probes, reader, ...connection }) {
 // Decrypt the existing CurrentUser DPAPI reader record (UTF-16LE, no entropy) in a child PowerShell.
 // The token returns over the child's stdout pipe only: never argv, environment, console or logs.
 function readReaderDpapi(record) {
+  return { username: 'fishsticksboi1', password: readDpapiSecret(record, 'ghcr-salad-pilot-reader.dpapi') }
+}
+
+// Same mechanism for any approved record name (e.g. salad-pilot-watchdog-member.dpapi).
+function readDpapiSecret(record, expectedName) {
   const { execFileSync } = require('node:child_process')
   const { basename } = require('node:path')
-  if (basename(record) !== 'ghcr-salad-pilot-reader.dpapi') throw Error('reader record')
+  if (basename(record) !== expectedName) throw Error('credential record')
   const script = 'Add-Type -AssemblyName System.Security;' +
     '$b=[IO.File]::ReadAllBytes($env:SLIPUP_READER_RECORD);' +
     '$p=[Security.Cryptography.ProtectedData]::Unprotect($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser);' +
@@ -132,8 +137,8 @@ function readReaderDpapi(record) {
   const token = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 20_000,
       env: { SystemRoot: process.env.SystemRoot, SLIPUP_READER_RECORD: record } })
-  if (!credential.test(token) || token.length < 20) throw Error('reader record')
-  return { username: 'fishsticksboi1', password: token }
+  if (!credential.test(token) || token.length < 20) throw Error('credential record')
+  return token
 }
 
 async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output = console.log, readReader = readReaderDpapi } = {}) {
@@ -160,4 +165,4 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
 
 if (require.main === module) runCli(process.argv.slice(2)).then(code => { process.exitCode = code })
 
-module.exports = { manageGroup, runCli, maskedPrompt, saladApi, exactGroup, image }
+module.exports = { manageGroup, runCli, maskedPrompt, saladApi, exactGroup, image, readDpapiSecret }

@@ -370,3 +370,21 @@ If any tool fails while a group exists: Salad portal → Container Groups → ex
 - **Result:** `PASS OCI_PUSH` for `ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f`. 18 of 21 blobs were already in the registry and were skipped; only the 3 new blobs were sent. The registry returned the identical manifest digest.
 - **Privacy check:** an anonymous token request and an anonymous manifest GET both returned **401**. The saved **reader** DPAPI record (`read:packages`) returned **200** with the **identical digest**. Both credentials were the existing November 24 records; nothing was regenerated or displayed.
 - **Starting Salad credit:** $49.87 (operator). No Salad group exists yet. Next is step 2b, group creation, which waits for the operator's go-ahead.
+
+## Step 2b/2c — stopped group created and retired by the independent watchdog: PASSED (2026-11-26)
+- **Create** (operator): `GROUP_ID d57c754b-cd56-4efc-94d7-15ab2f16df9f`, `PASS SALAD_PILOT_GROUP`. The group `slipupclipz-cloud-desktop-step2-eeee74` went from Preparing to **Stopped with 0 instances**, and the operator's Read also exited 0. The GHCR reader came from the saved `ghcr-salad-pilot-reader.dpapi` record.
+- **First Retire attempt:** `FAIL SALAD_WATCHDOG_REHEARSAL`, exit 1. The operator believes the watchdog key was pasted twice. The tool printed no reason at that point. A read-only check afterwards with the saved watchdog record showed the group **unchanged** (stopped, all counts 0, no instances, autostart off, exact image), which fits a failed authentication on the first GET with no changes made.
+- **Fixes:**
+  - `salad-watchdog-rehearsal.cjs` now reports `stage=<fixed step> http=<status>` on failure, never keys, URLs or provider bodies.
+  - It accepts `--watchdog-dpapi <salad-pilot-watchdog-member.dpapi>`, decrypted through the shared `readDpapiSecret` helper in `salad-pilot-group.cjs`, which only accepts the exact record name.
+  - Step 2 tests: 9/9.
+- **Retire (rerun with the saved watchdog record):** `PASS SALAD_WATCHDOG_REHEARSAL`, exit 0. Salad accepted Stop on an already-stopped group with 202.
+- **Independent verification:**
+  - A fresh GET of the group returned **404**.
+  - `receipt.json` verifies with the rehearsal public key, bound to the exact group name, UUID, lease, image and deadline.
+  - The same receipt with an altered group ID is rejected.
+  - The rehearsal private key was deleted afterwards. The public key, receipt, params and probes stay in the protected `step2-2026-11-26` folder.
+- **Credentials:** only the existing DPAPI records (GHCR publisher and reader, Salad watchdog) and the operator-entered management key were used. Nothing was regenerated or displayed.
+- **Cost:** no instance ever reached Running. Starting credit was $49.87 (operator); **confirm the closing balance in the portal.**
+- **Step 2 proves:** private digest-pinned image delivery; that Salad accepts the exact restricted configuration; and that the independent watchdog credential can Stop, confirm stopped-and-empty twice, delete, confirm absence twice and sign a verifiable retirement receipt for the exact group.
+- **Step 2 doesn't prove:** retirement of a running instance, IMDS, cgroup or CUDA. Those are step 3 (about $0.05–$0.10, separate approval).
