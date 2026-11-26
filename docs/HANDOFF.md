@@ -52,3 +52,28 @@ Obtain Salad's signed workload identity and exact instance-to-key binding contra
 3. Does the proposed service-token and mTLS revocation plan close existing tunnels as well as future requests? Inspect the existing pin lookup and shutdown paths for gaps.
 4. Can the separately approved synthetic-only entry point enforce complete fixture, wallet and route isolation without bypassing any real-customer controls? Identify the minimum evidence the exception still needs.
 5. Do the one-core failure evidence and controlled-clock changes preserve the original timeout and ordering assertions? Inspect `provider.test.cjs` alongside the actual transport code.
+
+## Commander Review Handoff #002
+
+Branch `codex/cloud-ai-shared-lifecycle` preserves checkpoint `47cd99d007a515601da1ecdf48978d5b01d4f5e2`. Implementation checkpoint `b644c50c9e8902048c20dc90c856af88ec266742` contains all #002 code and operator-runbook updates. Use `git diff 47cd99d0 b644c50c` to review the eight changed paths. This handoff update is a documentation-only child.
+
+### Live evidence and open operator actions
+
+- The exact Auth0 development issuer answered the public discovery request over HTTPS. The response identified the expected `/authorize`, `/oauth/token` and JWKS endpoints and advertised S256 PKCE. The public JWKS returned two RSA signing keys. This does not establish the pilot API, Native client grant, connection, synthetic accounts or a real login. The available browser session exposed no authenticated Auth0 management controls. The local login rehearsal is ready for the verified Native client ID and an independently verified pilot user subject. Use the settings in the [operator runbook](CLOUD_AI_HOSTED_DESKTOP_REHEARSAL.md#owner-handoff).
+- The operator reported creating tunnel `88722346-9e72-4f12-8a48-775735073aff`. The Windows loopback connector readiness listener was absent at the final check. The exact test hostname and saved service-only policy and TCP route were unavailable for verification. Cloudflare step 1 is to confirm an unused hostname in the approved test zone. After that, establish Service Auth before publishing the TCP route, start the connector through the private launcher, and run the remote mTLS tests. No dashboard mutations were performed in this handoff.
+
+### Implementation and focused verification
+
+- Migration 008 stores a digest of an independently approved worker key and a one-use nonce. The controller authorizes it and a separate enrollment role consumes it. PostgreSQL uses the exact group, instance, lease, generation and deadline, checks database time and active startup state, rejects invalidated workers, and records each evidence digest globally at most once. No direct permit-table access is granted to either role. The existing pilot cluster remains on 007. No hosted or persistent database was changed.
+- The worker still has to prove possession of the approved key. The normalized evidence must also carry independently verified identity and key binding. A stolen bearer token and proof from an arbitrary key cannot satisfy admission. The permit adapters are local and unwired from any listener or credential issuer.
+- The Auth0 rehearsal launcher binds only IPv4 loopback port 54322 and exchanges a single authorization code with PKCE. It verifies state, nonce, an approved subject in both signed tokens, exact audiences and the pilot scope and RBAC permission. It reports a redacted result. The token-exchange unit test used synthetic signed tokens. Genuine development login remains pending.
+- Focused command `node --test tests/cloud-ai/pilot-auth.test.cjs tests/cloud-ai/pilot-enrollment.test.cjs tests/cloud-ai/shared-gpu-postgres.test.cjs` passed 10 tests with zero skips using Node 24, PostgreSQL 17, Git OpenSSL and pinned `jose`. This included concurrent and replay denial, wrong key/lease/instance, expiration, invalidation, stop, role grants, and the existing two-job local raw-TCP mTLS check. PowerShell syntax and `git diff --check` passed. The #001 broad suites were left as recorded.
+
+### Next review questions
+
+1. Check the migration's row-lock order against watchdog retirement and registry invalidation. Does the issuer need a second durable authorization after consume to fence the gap before certificate registration and delivery?
+2. Review cross-generation evidence retention and reconciliation after an ambiguous database commit or partial Access/certificate issuance. Define who can revoke an orphan credential, and what evidence remains after cleanup.
+3. Review whether Josh's eventual signed claim contract establishes an independent instance-to-key binding. If it supplies only a bearer JWT, review what separate provider-authenticated key-approval channel is acceptable. The [questions for Josh](CLOUD_AI_HOSTED_DESKTOP_REHEARSAL.md#identity-questions-for-josh) are ready for the operator.
+4. Check AUTH0 audience, PKCE, loopback and dual-token subject binding against actual development tenant behavior after the pilot client and connection are provisioned. Confirm the rewarded Local AI connection is unaffected.
+
+The synthetic-only exception remains inactive and requires explicit approval. No GPU, paid infrastructure, production changes or real customer audio were used.
