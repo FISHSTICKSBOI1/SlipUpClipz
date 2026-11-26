@@ -426,3 +426,28 @@ Preparation needed before approval, all offline:
 6. **Results update `salad-identity.cjs` `ASSUMED_CONTRACT`** (claim names, issuer, audience) and the cgroup/CUDA answers in the Josh questions.
 
 Still NO-GO for customers: worker enrollment wiring, per-job cgroup/CUDA proofs (deferred only for the synthetic pilot), private hosted audio through the local broker, and the first synthetic generation (step 4).
+
+## OpenAI Codex plugin for Claude Code (installed 2026-11-26)
+
+- **Installed:** marketplace `openai-codex` (from `openai/codex-plugin-cc`) and plugin `codex@openai-codex` **v1.0.6**, at **user scope** with the Claude Code CLI (`claude plugin marketplace add openai/codex-plugin-cc`, `claude plugin install codex@openai-codex --scope user`). No repository files were added.
+- **Authentication:** the plugin runs the local `codex` binary, which reuses the existing ChatGPT sign-in. `setup --json` reports `ready: true`, `loggedIn: true`, `authMethod: chatgpt`. Usage counts against the **ChatGPT Plus Codex limits**; no API key and no credits.
+- **Finding the binary:** the plugin calls a bare `codex` (on Windows through a shell). The CLI only exists inside the Codex desktop app (`%LOCALAPPDATA%\OpenAI\Codex\bin\<build>\codex.exe`), so two shims went into `%LOCALAPPDATA%\Programs\codex-shim\`: `codex.cmd` for cmd and `codex` for Git Bash. Both run the newest bundled `codex.exe`. That folder was appended to the **user PATH**; Claude and Codex desktop sessions pick it up after an app restart. To undo, remove the folder from the user PATH and delete it.
+- **Safety defaults (from the plugin source):**
+  - Codex runs with `sandbox: read-only` and `approvalPolicy: never`. Only `task --write` uses `workspace-write`.
+  - `/codex:review` and `/codex:adversarial-review` are read-only.
+  - The Stop **review gate is OFF** (`reviewGateEnabled: false`). Keep it off: the README warns it can loop and drain usage.
+  - The plugin also installs light SessionStart and SessionEnd hooks (5 s timeout) for session tracking.
+- **Verified with one minimal call:** `codex-companion.mjs task --effort low "<read-only question>"` from the worktree. Codex answered correctly about `salad-identity.cjs` and raised a risk (an unconfirmed claim name could reject valid tokens; already tracked for step 3). The working tree was unchanged.
+
+### Plugin commands vs the custom bridge
+| Need | Use |
+|---|---|
+| Independent review of uncommitted changes or a branch | `/codex:review` (add `--base <ref>` for branches) |
+| Challenge a design or assumptions | `/codex:adversarial-review <focus>` |
+| Delegate investigation or a fix, resumable | `/codex:rescue` (`--resume`, `--effort low|medium`, `--background`; `/codex:status`, `/codex:result`, `/codex:cancel`) |
+| **Write tasks that must stay inside a file grant** | **Custom bridge** `tools/agent-bridge/codex-bridge.cjs send --mode write --files …`. The plugin has no file-grant audit or `.agents/locks.json` integration |
+
+### Coordination rules (unchanged)
+- Before any plugin write task (`/codex:rescue` without read-only intent, or `task --write`), Claude records the task and files in `.agents/QUEUE.md` and `.agents/locks.json`. Afterwards Claude reviews `git diff` and reruns the tests outside Codex's sandbox. Codex's sandbox can't write `.agents/` or `D:`; its notes go in `agent-inbox/claude/`.
+- Codex still can't start a conversation with Claude. It replies within each exchange, and `/codex:transfer` can hand a Claude session to a persistent Codex thread.
+- **Usage:** default effort is low for questions and medium for implementation. One review round and one correction round per task. Codex's weekly limit was about 94% used on Nov 26, so prefer `/codex:review` on finished diffs over open-ended rescue runs.
