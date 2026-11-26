@@ -606,3 +606,53 @@ See `docs/CLOUD_AI_WORKER_ENROLLMENT_FALLBACK.md` (commit `7ced9545`). Recommend
 - Delivering the Cloudflare Access token to the container. Needed for the live enrollment rehearsal.
 
 **Next exact action:** owner decides whether to build the worker enrollment client and image v4 offline, then approves a supervised enrollment rehearsal: one RTX 3090 run, synthetic, with operator approval at the prompt and a fresh short-lived Access token. Codex weekly usage was 84% before T-013.
+
+## Step 4 preparation: worker enrollment client and image v4, built offline (2026-11-26)
+
+### Completed and verified
+| Item | Commit | Notes |
+|---|---|---|
+| Earlier findings reconciled (Claude) | `092a8b90` | **ES256 JWKS selection:** EC P-256 keys (`alg` ES256 / `use` sig if present) are filtered **before** requiring a unique `kid`, in the probe and in `salad-identity.cjs`. **Diagnostic shapes:** `kid` limited to `[A-Za-z0-9_-]{1,64}`; claim names limited to `[a-z0-9_]{1,40}`, at most 32. **Delayed emergency stop:** the supervisor writes a heartbeat every 10 s (a timer, so operator prompts keep it fresh), and the launcher guard fires `emergency-stop` within about 90 s of a stale heartbeat, or 3 min without one; the absolute backstop is kept. Guard logic was checked in 5 cases. **Group-name reuse:** an exact-UUID re-read precedes every Stop and DELETE; Salad deletes by name only, so a residual of milliseconds remains. |
+| T-014 (Codex, bridge) | `bb086963` | A **separate loopback enrollment HTTPS listener** (`requestCert:false`, 5 s timeouts) so the worker mTLS listener keeps mandatory client certificates unchanged. `pilot-enrollment-route.cjs`: challenge only for an **approved attestation** key (otherwise a uniform 403); completion runs the log-attested core, registers the certificate through migration 011's key-bound `register_worker_certificate`, and caps expiry at ≤ min(issue+10 min, run deadline). 8 KiB body caps and a per-key rate limit. Python `salad_enrollment_client.py`: CA-pinned with SAN check, bounded polling within the startup deadline, terminal on denial, private key into TLS **only via Linux `memfd_create` (`MFD_CLOEXEC`)**, refuses non-Linux without a test factory. |
+| In-container orchestrator + image builder (Claude) | `0f3119e7` | `salad_enrollment_rehearsal.py`: preflight lines; two `cloudflared access tcp` forwarders (enrollment and worker) whose **only** environment is `PATH` plus the two `TUNNEL_SERVICE_TOKEN_*` variables, which are **removed from the worker's own environment**, with forwarder output discarded; enrollment; one mTLS handshake against the worker listener; fixed output lines only. The derive script gains `--cloudflared` (the binary is re-hashed against the pinned SHA-256). |
+| `cloudflared-linux-amd64` 2026.11.2 (operator-approved download) | — | 40,334,417 bytes at `D:\SlipUpClipz-GPU-Validation\cloudflared-linux-2026.11.2\`. SHA-256 `56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf` matches **both** Cloudflare's release-notes checksum and GitHub's asset digest. It was never executed on the host. |
+| **Image v4 (local only)** | — | `D:\SlipUpClipz-GPU-Validation\salad-enrollment-v4-oci`, manifest **`sha256:87da91feecbf7d7ccd011a4c6991d3629a28c7af52517a600f55e4fcab50c4a7`**. A second build produced the identical digest. The new layer has the 3 enrollment modules plus the updated probe and preflight (0644 root) and `opt/qwen/bin/cloudflared` (0755 root, hash re-verified in the layer); user 10001:10001; 20 layers. Pinned in the push allowlist. **Not pushed.** |
+
+### Test evidence
+- Full `npm run test:cloud` with `SLIPUP_CLOUD_TEST_PG_BIN` (PostgreSQL 17) and `CLOUD_AI_TEST_OPENSSL`: **260/260, 0 skipped**, after T-014. That covers the enrollment route, the disposable-PG + OpenSSL + Python end-to-end enrollment followed by an accepted mTLS request with the issued certificate, and interop.
+- Windows Python: enrollment client, key, orchestrator (4), probe (16) and host preflight suites all OK.
+- **Real Linux (WSL Ubuntu, Python 3.12, OpenSSL 3.0.13):** the memfd path is verified end to end. A test CA issued a certificate for the worker's in-memory public key; `load_cert_chain` through memfd succeeded (private key matched); **no file appeared on disk; no memfd descriptor was left open**; `repr` hides the key. The enrollment-key, client and orchestrator suites pass on Linux.
+- **Environmental, not a code defect:** the 17 probe tests that use a loopback fake IMDS fail under WSL, because WSL loopback TCP is broken on this machine (networking fell back to VirtioProxy; even a bare loopback HTTP request is refused). The same suite passes on Windows, and the probe ran correctly on real Salad Linux in step 3 run 3.
+- The image itself was **not run** locally: loading 7.5 GB into Docker would likely exhaust disk, as before.
+
+### Remaining gap before a live enrollment rehearsal (one integration task, T-015)
+The building blocks are done, but the **control-host composition** for a live run isn't wired yet:
+1. A `step4` group profile: v4 image; command `/bin/sh -c "/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py; exec sleep 900"`; and the **pinned env names** `SLIPUP_PILOT_LEASE`, `SLIPUP_PILOT_CA_PEM`, `SLIPUP_PILOT_STARTUP_DEADLINE_MS`, `SLIPUP_PILOT_ENROLL_HOST`, `SLIPUP_PILOT_WORKER_HOST`, `TUNNEL_SERVICE_TOKEN_ID`, `TUNNEL_SERVICE_TOKEN_SECRET`. `matchesLogPilot` currently requires env == `{SLIPUP_PILOT_LEASE}`; it must compare the others exactly, with secret values by hash and never logged.
+2. A control-host launcher phase that starts, on loopback, the disposable/pilot PostgreSQL (migrations through 011 and roles), the worker mTLS listener (existing 45485) **and** the enrollment listener (new port, e.g. 45489), using the pilot CA whose server certificate carries SAN `IP:127.0.0.1`. Then it runs the step 3 supervisor in `log-attested-synthetic` mode with the operator prompt.
+3. **Operator dashboard work at rehearsal time:**
+   - Create a **second Access-protected TCP route** to `127.0.0.1:<enroll port>` (new hostname, e.g. `cloud-ai-pilot-enroll.slipupclipz.com`) under the same Service Auth policy.
+   - Create a **fresh short-lived Access service token**; the earlier rehearsal token expired.
+   - Start the Windows connector.
+
+### Live rehearsal runbook (draft; usable after T-015 and owner approval)
+1. **Preflight (read-only):** credit balance and RTX 3090 High quote; inventory shows only the three older stopped groups.
+2. **Cloudflare (owner):** add the enrollment TCP route and hostname; mint a short-lived service token (hours); start `Start-CloudAiPilotTunnel.ps1`.
+3. **Push v4** (`push_oci_layout.py` with the publisher DPAPI record): expect `PASS OCI_PUSH`; only the new layer, config and manifest should upload.
+4. **Control host:** start PostgreSQL, the worker and enrollment listeners, and the supervisor (`log-attested-synthetic`, `MAX_MINUTES` ≤ 12; the guard is armed first and heartbeat-driven).
+5. **Create the step4 group (stopped)** with env from DPAPI or masked prompts. Expect `PASS SALAD_PILOT_GROUP` after the pending state.
+6. **Run.** Expect in this order:
+   - `PHASE running`;
+   - `ENROLLMENT_APPROVAL … fingerprint=…`; **the operator confirms the same instance and machine in the Salad portal, then types the first 16 hex characters**;
+   - container lines `forwarders_ready` → `enrolled` → `mtls_accepted`;
+   - supervisor capture, retirement and `PASS`.
+7. **Fail closed on:** any `FAIL`, `ALERT`, `REVOCATION_UNCONFIRMED`, an approval mismatch or timeout, a second fingerprint, or instance/machine drift. The supervisor revokes the generation and retires in every case. **Never rerun Start automatically.**
+8. **Cleanup:**
+   - Confirm the group 404 and that the generation is revoked.
+   - Revoke the Access token and stop the connector.
+   - Delete the rehearsal private PEM.
+   - Confirm the credit balance.
+- **Cost:** about $0.002–0.02 expected; worst case about $0.10. Download time isn't billed.
+
+**Production gates unchanged:** signed Salad workload identity (IMDS still returns 500), in-container process isolation (no cgroup v2), and GPU-memory cleanup proof. The log-attested mode stays **synthetic-only**, and its manual approval can't be removed without a separate architecture review and owner approval.
+
+**Usage:** Codex weekly limit **86%** (5-hour window 32%) after T-014; T-011 through T-014 used about 9.5M input tokens, ~96% cached. **Next exact action:** owner approves T-015 (step4 profile/env pinning + control-host launcher) as one bounded Codex task, then the rehearsal.
