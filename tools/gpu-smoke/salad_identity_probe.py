@@ -8,7 +8,7 @@ import re
 from urllib.parse import urlsplit
 
 
-# ASSUMED contract. Confirm the URL, headers and raw JWT response on Salad.
+# Documented by Salad: URL, Metadata header, JSON {"jwt": ...} envelope. NOT documented: claims, alg, lifetime.
 IMDS_URL = 'http://169.254.169.254/v1/token'
 IMDS_HEADERS = {'Metadata': 'true'}
 HTTP_TIMEOUT = 3
@@ -181,7 +181,11 @@ def redacted_report(header, claims):
 def probe():
     body = fetch(IMDS_URL, IMDS_HEADERS, 'imds_fetch_failed')
     try:
-        token = body.decode('ascii').strip()
+        # Salad's IMDS answers application/json {"jwt": "<compact JWT>"} (docs.salad.com/reference/imds/get-token).
+        envelope = decode_object(body)
+        token = envelope.get('jwt')
+        if set(envelope) != {'jwt'} or not isinstance(token, str):
+            raise ValueError
         protected, payload, signature_segment = token.split('.')
         header = decode_object(decode_segment(protected))
         if header.get('alg') != 'ES256':

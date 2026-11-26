@@ -39,6 +39,10 @@ def compact_token(header=HEADER, signature=SIGNATURE):
     return '.'.join([*segments, signature])
 
 
+
+def imds(token):
+    return json.dumps({'jwt': token}).encode()
+
 class VerificationTests(unittest.TestCase):
     def test_rfc6979_p256_sha256_sample(self):
         public_key = (
@@ -71,7 +75,7 @@ class ProbeTests(unittest.TestCase):
         server = HTTPServer(('127.0.0.1', 0), Handler)
         self.addCleanup(server.server_close)
         server.requests = []
-        server.body = compact_token().encode()
+        server.body = imds(compact_token())
         server.status = 200
         self.server = server
         thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01})
@@ -121,22 +125,30 @@ class ProbeTests(unittest.TestCase):
             'lifetime_seconds': 60,
         })
 
+    def test_imds_envelope_is_required(self):
+        # Raw compact JWT (old assumption) and extra envelope keys are both rejected.
+        for body in (compact_token().encode(), json.dumps({'jwt': compact_token(), 'x': 1}).encode(),
+                     json.dumps({'token': compact_token()}).encode()):
+            with self.subTest(body=body[:12]):
+                self.server.body = body
+                self.assert_error('invalid_token')
+
     def test_tampered_token_signature_is_rejected(self):
-        self.server.body = compact_token(signature='A' + SIGNATURE[1:]).encode()
+        self.server.body = imds(compact_token(signature='A' + SIGNATURE[1:]))
         self.assert_error('invalid_signature')
 
     def test_none_and_hs256_are_rejected(self):
         for alg in ('none', 'HS256'):
             with self.subTest(alg=alg):
-                self.server.body = compact_token(
+                self.server.body = imds(compact_token(
                     {**HEADER, 'alg': alg}, '' if alg == 'none' else SIGNATURE,
-                ).encode()
+                ))
                 self.assert_error('unsupported_alg')
 
     def test_forbidden_headers_are_rejected(self):
         for name in ('jwk', 'jku', 'x5u', 'crit'):
             with self.subTest(name=name):
-                self.server.body = compact_token({**HEADER, name: None}).encode()
+                self.server.body = imds(compact_token({**HEADER, name: None}))
                 self.assert_error('forbidden_header')
 
     def test_unknown_kid_is_rejected(self):
