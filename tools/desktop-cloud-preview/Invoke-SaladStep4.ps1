@@ -90,8 +90,11 @@ try {
             if ([IO.File]::Exists($groupFile) -or [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $p.startupDeadline) {
                 throw 'create window'
             }
+            # Saved DPAPI records for the Salad management key and GHCR reader; only the two fresh
+            # Access service-token values are typed at masked prompts.
             $out = & node $groupTool create $p.group $paramsFile '--profile' 'step4' '--reader-dpapi' `
-                ([IO.Path]::Combine($dev, 'ghcr-salad-pilot-reader.dpapi'))
+                ([IO.Path]::Combine($dev, 'ghcr-salad-pilot-reader.dpapi')) '--management-dpapi' `
+                ([IO.Path]::Combine($dev, 'salad-pilot-api-key.dpapi'))
             $code = [int]$LASTEXITCODE
             $out | Out-Host
             $id = @($out | Where-Object { $_ -cmatch '^GROUP_ID [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' }) |
