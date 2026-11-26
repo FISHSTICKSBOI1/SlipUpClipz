@@ -451,3 +451,73 @@ Still NO-GO for customers: worker enrollment wiring, per-job cgroup/CUDA proofs 
 - Before any plugin write task (`/codex:rescue` without read-only intent, or `task --write`), Claude records the task and files in `.agents/QUEUE.md` and `.agents/locks.json`. Afterwards Claude reviews `git diff` and reruns the tests outside Codex's sandbox. Codex's sandbox can't write `.agents/` or `D:`; its notes go in `agent-inbox/claude/`.
 - Codex still can't start a conversation with Claude. It replies within each exchange, and `/codex:transfer` can hand a Claude session to a persistent Codex thread.
 - **Usage:** default effort is low for questions and medium for implementation. One review round and one correction round per task. Codex's weekly limit was about 94% used on Nov 26, so prefer `/codex:review` on finished diffs over open-ended rescue runs.
+
+## Step 3 offline preparation — verified (2026-11-26, NOT authorized to run)
+
+### State at start
+At HEAD `dd3863db`: Codex's uncommitted files were preserved, `.agents/locks.json` was empty and no bridge run was in progress. Codex was at **81%** of its weekly limit (resets Nov 29), with 0% used in the 5-hour window.
+
+### Salad facts checked in the docs (and what is NOT documented)
+- **IMDS:** `GET http://169.254.169.254/v1/token` with header `Metadata: true` returns **JSON `{"jwt": "..."}`**. The JWKS is at `https://matrix-rest-api.salad.com/.well-known/workload-jwks.json`. **Not documented:** claim names, `alg`, audience, lifetime.
+- **Liveness probe failure reallocates the container to another node.** Startup failure probably does too (inferred). What `restart_policy: never` does when the container exits is **undocumented**. There is **no per-group runtime or billing cap**. Stop returns 202, and instances can take "up to several minutes" to stop; whether Stopping is billed isn't stated.
+- **Logs:** `POST /organizations/slipupclipz/log-entries` with `resource.labels.container_group_name/instance_id/machine_id`. JSON stdout lines arrive as `json_log`. Daily query limits exist (429), with no published numbers.
+
+### Defect found and fixed: probe metadata response format
+The probe treated the IMDS response body as a bare JWT, so on Salad it would always have reported `invalid_token`. Fixed in `248af45f`: the probe now requires exactly the `{"jwt": <string>}` envelope. Probe tests: 13 OK. The probe image was rebuilt locally and reproducibly as **v2 `sha256:e3d2fc21f227ab0d0deb099e46e08daa723313c21a0fe12f28906af076d82cb0`** (new layer 4,162 bytes). **v2 isn't pushed yet; pushing it is part of the approval below.** The v1 image (`8f40c20f...`) stays in GHCR, unused.
+
+### Design (identity-only: no model, no audio, no Cloudflare credential in the container)
+- **Group profile `step3`, pinned in code** (`salad-pilot-group.cjs --profile step3`):
+  - v2 image; one replica; RTX 3090 High (`a5db5c50-...`); `autostart_policy: false`; `restart_policy: never`; 4 vCPU, 16 GiB, 50 GiB; no networking, queue or autoscaling; image caching on; no environment variables.
+  - Command: `/bin/sh -c "/opt/qwen/venv/bin/python -B /opt/qwen/salad_host_preflight.py; exec sleep 900"`. The probe prints its two lines, then the container **idles instead of exiting**, so we never rely on the undocumented exit or restart behavior.
+  - Probes: startup and liveness `exit 0`, so a failing probe never triggers reallocation. Readiness `exit 1`, so the container is never ready and takes no traffic.
+- **Supervisor** `salad-step3-supervisor.cjs` (T-010, Codex via the bridge), using the **watchdog** DPAPI key:
+  - Preflight: exact name and UUID, `matches(step3)`, stopped and empty. The **absolute deadline is fixed before Start**. SIGINT, SIGTERM and uncaught errors all lead to retirement once.
+  - One Start (202), **never retried**.
+  - Polls every 15 s and **aborts to retirement** on: more than one instance, a new instance or machine ID (reallocation), group `failed`, profile drift, or the deadline. Reads logs at most every 30 s, tolerating 429s, and keeps only the two exact probe JSON lines from the recorded instance and machine, re-sanitized against an allowlist. It ends early once both lines are captured.
+  - **Retirement of a running instance:** Stop, retried up to 4 times on 429, 5xx or network errors, revalidating the exact group each time. If Stop can't be confirmed it prints `STOP_NOT_CONFIRMED` plus the manual fallback. Then a drain poll bounded at 10 min, two stopped-and-empty reads at least 15 s apart, DELETE, 404, 404 again 5 s later, and a signed and verified Ed25519 receipt with `workerGeneration: null` (the probe has no worker generation). It writes `receipt.json` and `evidence.json` (sanitized lines, instance and machine IDs, phases, timings, end reason) and refuses to overwrite existing files.
+  - `emergency-stop` mode retires whether the group is running or stopped. **It still stops and deletes if the receipt keys are unusable**, printing `RETIRED_WITHOUT_RECEIPT`.
+  - **Claude's change:** `MAX_MINUTES` is capped at **5-12**, so Stop always comes before the container's 900 s sleep ends.
+- **Independent guard:** `Invoke-SaladStep3.ps1 -Phase Run` first starts a **separate minimized guard process**, then the supervisor. The guard sleeps until deadline + 15 min and then runs `emergency-stop`. It survives the supervisor window being closed or killed, and is disarmed only when the supervisor reports PASS. It doesn't survive logoff or reboot.
+- **Push** (`push_oci_layout.py`) now accepts only the reviewed v1 and v2 manifest pins, read from the layout index. An unpinned layout is rejected.
+
+### Reviews
+- **Claude's review of T-010:** start-once, deadline, interruption handling, bounded drain, instance/machine binding for log capture and fixed outputs were all checked. Every request has a 10 s timeout, and `log-entries` is routed to the organization endpoint.
+- **Codex plugin adversarial review** (read-only, fresh thread, medium effort):
+  - **Fixed:** emergency stop depended on the receipt keys; Stop wasn't retried after a 429; the fallback wasn't printed on some failures after Start; a killed supervisor had no guard (now covered by the guard process).
+  - **Accepted as residual:** a race where a group is recreated under the same name (names are random and only we create groups); a token-controlled `kid` or claim names in evidence (header and claim **names** only, never token values); a JWKS that mixes key types under the same `kid` would be rejected (fails closed; Salad's set is EC-only).
+  - **Hand-written P-256 ECDSA: no finding.** It had already passed the RFC 6979 A.2.5 vector and the invalid-point and changed-message checks.
+
+### Test results (Claude reruns outside Codex's sandbox)
+- `node --test tests/cloud-ai/salad-step3.test.cjs`: **15/15**. Covers the happy path, deadline without logs, reallocation abort, Start not 202 (no retry), drain timeout with the fallback printed, signal-triggered retirement running once, log 429, emergency stop on an already-stopped group, emergency stop with unusable keys, profile drift before Start, and that keys never appear in output.
+- Step 2 tool tests: 9/9. Push tests OK. Probe and host-preflight tests: 13 OK.
+- Full `npm run test:cloud` (with `CLOUD_AI_PILOT_DEPENDENCIES`): **233 tests, 231 pass, 0 fail, 2 skipped** (local PostgreSQL wasn't set up for this run).
+- Not related to this work: 13 `gpu-smoke` RunPod/worker tests error on this machine's Python 3.10 (`hashlib.file_digest` needs 3.11), in files unchanged since `a4c78cf4`.
+
+### Prepared locally (Prepare phase; no live resources)
+`%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step3\` holds `params.json` (group `slipupclipz-cloud-desktop-step3-d1380d`, lease `96562f33-a0df-44cd-a249-0886c9a509c7`) and a fresh Ed25519 rehearsal key pair. The private key must be deleted after the run.
+
+### Remaining assumptions, to be settled by the run
+1. The IMDS JWT is ES256 (Salad's JWKS holds P-256 keys) and carries organization, project, group and machine claims. `salad-identity.cjs` `ASSUMED_CONTRACT` and the probe's allowlist will be corrected from the evidence.
+2. The instances API returns `instance_id` and `machine_id`, and log labels use the same values. If not, the supervisor runs to the deadline and retires; no evidence is lost beyond that run.
+3. The watchdog key may **Start** groups (it has already proven Stop, Delete, list and read).
+4. `sort_order: "desc"` and the log query syntax work as documented.
+5. Image pull time with caching is unknown. If the pull exceeds the run window, the run ends at the deadline without evidence, and download time isn't billed.
+
+### Proposed resources and cost
+One RTX 3090 High replica, `MAX_MINUTES=10`. Billed time is Running only; download and allocation aren't billed. Base rate from the **stale** Nov 25 quote: **$0.20/h**, refresh it before approval.
+- Expected: about 2-5 min Running, roughly **$0.01-$0.02**.
+- Worst case with the supervisor working: 10 min run + 10 min drain, about **$0.07**.
+- Worst case if the supervisor dies: the guard fires at about 25 min, about **$0.09**, plus manual fallback time.
+- Starting credit $49.87.
+
+### Operator runbook (after approval; from the worktree root, each command in its own window)
+1. **Refresh the quote and capacity** (read-only) in the portal. Note the credit balance.
+2. **Push v2:** `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools/desktop-cloud-preview/Invoke-SaladStep3.ps1 -Phase Push`. Expect `PASS OCI_PUSH`. Only the new 4 KB layer, the config and the manifest should upload.
+3. **Create (stopped):** `... -Phase Create`. Enter the **management** key. Expect `GROUP_ID <uuid>` and `PASS SALAD_PILOT_GROUP`; the ID is saved to `step3\group-id.txt`. Wait until the portal shows **Stopped, 0 instances**.
+4. **Run:** `... -Phase Run -MaxMinutes 10`. Expect `GUARD armed pid=...`, then `PHASE ...` lines, `CAPTURED capability`, `CAPTURED identity`, `PHASE stopping/stopped`, `PASS SALAD_STEP3_PROBE`, `GUARD disarmed`.
+   - **Failure conditions:** any `FAIL SALAD_STEP3 stage=...`, `STOP_NOT_CONFIRMED`, `MANUAL FALLBACK`, or a reason other than captured (deadline, reallocation, multiple-instances, group-failed, profile-drift). The tool retires the group in every case. **Never rerun Start automatically.**
+5. **Emergency, at any time:** `... -Phase Emergency`. Or in the portal: Container Groups → `slipupclipz-cloud-desktop-step3-d1380d` → **Stop**, wait for 0 instances, then **Delete**.
+6. **Cleanup:** confirm the group is gone in the portal and the balance is roughly unchanged. Claude verifies the 404 independently, checks `step3\run\receipt.json` and `evidence.json`, and deletes `retirement-private.pem`.
+
+### Approval needed next
+One combined go-ahead for: (a) **pushing v2** to the private GHCR package; (b) **creating** the stopped step 3 group; (c) **one Run** (Start) of one RTX 3090 High replica with `MAX_MINUTES=10`, estimated $0.01-$0.09.

@@ -14,3 +14,4 @@ File locks live in `.agents/locks.json` (`owner`: claude | codex). Release locks
 | T-007 | codex | done | write | gpu-smoke salad_identity_probe + preflight flag + test | Redacted IMDS/JWKS probe, stdlib ES256; Claude set JWKS URL, 12/12 OK, RFC 6979 vector verified |
 | T-008 | claude | done | write | gpu-smoke salad_host_preflight.py, derive_salad_probe_oci.py | Rebuilt probe OCI locally: manifest sha256:8f40c20f..., reproducible, not pushed |
 | T-009 | codex | done | write | push_oci_layout.py, salad-pilot-group.cjs, salad-watchdog-rehearsal.cjs (+tests) | Step 2 tooling; offline fakes only; see HANDOFF step 2 runbook |
+| T-010 | codex | done | write | salad-pilot-group.cjs profiles, salad-step3-supervisor.cjs, tests | Step 3 supervisor; Claude review + Codex plugin adversarial review fixes; 15/15 |
