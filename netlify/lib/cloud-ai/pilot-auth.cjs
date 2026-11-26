@@ -48,7 +48,8 @@ async function createAuth0PilotVerifier({ clientId, subjects, jwks, jose, now = 
             ['jku','jwk','x5u'].some(field => field in protectedHeader) ||
             payload.azp !== clientId || (payload.client_id !== undefined && payload.client_id !== clientId) ||
             payload.gty === 'client-credentials' || typeof payload.scope !== 'string' ||
-            !payload.scope.split(' ').includes(scope) || !Number.isSafeInteger(payload.iat) ||
+            !payload.scope.split(' ').includes(scope) || !Array.isArray(payload.permissions) ||
+            !payload.permissions.includes(scope) || !Number.isSafeInteger(payload.iat) ||
             !Number.isSafeInteger(payload.exp) || payload.iat * 1000 > at ||
             payload.exp <= payload.iat || payload.exp - payload.iat > 900) return null
         return { subject: account, expiresAt: payload.exp * 1000, cloudAllowed: true }

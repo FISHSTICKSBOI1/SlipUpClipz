@@ -10,7 +10,29 @@ const {createGpuSimulator}=require('./gpu-simulator.cjs')
 const {wav,fixture}=require('./fixtures.cjs')
 const {MODEL,createCloudService}=require('../../netlify/lib/cloud-ai/service.cjs')
 const pause=()=>new Promise(resolve=>setTimeout(resolve,2))
-async function until(predicate){for(let i=0;i<100;i++){if(await predicate())return;await pause()}assert.fail('simulation did not reach expected state')}
+async function until(predicate, step = pause) {
+  for (let i=0; i<100; i++) { if (await predicate()) return; await step() }
+  assert.fail('simulation did not reach expected state')
+}
+function controlledPolling(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const advance = async () => {
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(1)
+  }
+  return {
+    until: predicate => until(predicate, advance),
+    observe(pending) {
+      let outcome
+      pending.then(value => { outcome = { value } }, failure => { outcome = { failure } })
+      return async () => {
+        await until(() => outcome, advance)
+        if ('failure' in outcome) throw outcome.failure
+        return outcome.value
+      }
+    },
+  }
+}
 function setup(options={}){
   const key=randomBytes(32),sim=createGpuSimulator({key,...options})
   const make=overrides=>createGpuAdapter({transport:sim.transport,key,readReference:async()=>wav(),pollIntervalMs:1,requestTimeoutMs:100,...overrides})
@@ -27,9 +49,10 @@ test('profile mirrors production synthesize without copying dev experiment setti
   assert.equal(PROFILE.samplingSource,'model.generate_defaults-with-fallback')
   assert.equal(PROFILE.referenceTransform,'none');assert.equal(PROFILE_DIGEST.length,64)
 })
-test('authenticated encrypted submission polls then retrieves exact result with terminal evidence',async()=>{
+test('authenticated encrypted submission polls then retrieves exact result with terminal evidence',async t=>{
+  const clock=controlledPolling(t)
   const f=setup();f.sim.plan({polls:3});const events=[],provider=f.make(),request=f.request()
-  const result=await provider.generate({...request,onProgress:async p=>events.push(p)})
+  const result=await clock.observe(provider.generate({...request,onProgress:async p=>events.push(p)}))()
   assert.deepEqual(result.wav,wav());assert.equal(result.completion.executionId,request.executionId)
   assert.equal(result.completion.evidence.kind,'simulation');assert.equal(events.length,1)
   assert.equal(f.sim.summary().starts,1);assert.equal(f.sim.summary().privateReferences,0)
@@ -53,15 +76,16 @@ test('unsupported models, changed sampling, foreign references and malformed aud
   assert.equal(f.sim.summary().submissions,0)
   assert.throws(()=>f.make({transport:{kind:'https',exchange:()=>{throw Error('must not call')}}}))
 })
-test('duplicate submissions and bounded worker queue do not duplicate GPU execution',async()=>{
+test('duplicate submissions and bounded worker queue do not duplicate GPU execution',async t=>{
+  const clock=controlledPolling(t)
   const f=setup({maxRunning:1,maxQueued:1});f.sim.plan({auto:false});f.sim.plan({auto:false})
-  const request=f.request(),a=f.make().generate(request),duplicate=f.make().generate(request)
-  await until(()=>f.sim.summary().running===1)
-  const second=f.request(),b=f.make().generate(second);await until(()=>f.sim.summary().queued===1)
+  const request=f.request(),a=clock.observe(f.make().generate(request)),duplicate=clock.observe(f.make().generate(request))
+  await clock.until(()=>f.sim.summary().running===1)
+  const second=f.request(),b=clock.observe(f.make().generate(second));await clock.until(()=>f.sim.summary().queued===1)
   const rejected=await f.make().generate(f.request());assert.equal(rejected.completion.disposition,'absent_fenced')
   assert.equal(f.sim.summary().starts,1);assert.deepEqual(f.sim.readReference(request.executionId),wav())
-  f.sim.advance(request.executionId);await Promise.all([a,duplicate]);assert.equal(f.sim.summary().starts,2)
-  f.sim.advance(second.executionId);await b;assert.equal(f.sim.summary().peakRunning,1)
+  f.sim.advance(request.executionId);await a();await duplicate();assert.equal(f.sim.summary().starts,2)
+  f.sim.advance(second.executionId);await b();assert.equal(f.sim.summary().peakRunning,1)
 })
 test('lost submit reply causes discovery, never automatic resubmission',async()=>{
   const f=setup();f.sim.plan({auto:false,cancel:'defer'});f.sim.fault('submit','network-after')
@@ -72,13 +96,14 @@ test('lost submit reply causes discovery, never automatic resubmission',async()=
   assert.equal((await provider.reconcile({...request,cancel:true})).terminal,true)
   assert.equal(f.sim.summary().submissions,1)
 })
-test('missing execution is unknown until permanent cancel fence rejects even a delayed first submit',async()=>{
+test('missing execution is unknown until permanent cancel fence rejects even a delayed first submit',async t=>{
+  const clock=controlledPolling(t)
   const f=setup(),provider=f.make(),request=f.request()
   assert.equal((await provider.reconcile(request)).disposition,'unknown')
-  const release=f.sim.hold('submit'),pending=provider.generate(request)
-  await until(()=>f.sim.summary().requests>=2)
+  const release=f.sim.hold('submit'),pending=clock.observe(provider.generate(request))
+  await clock.until(()=>f.sim.summary().requests>=2)
   const ack=await provider.cancel(request);assert.equal(ack.disposition,'absent_fenced')
-  release();const result=await pending;assert.equal(result.completion.disposition,'absent_fenced');assert.equal(f.sim.summary().starts,0)
+  release();const result=await pending();assert.equal(result.completion.disposition,'absent_fenced');assert.equal(f.sim.summary().starts,0)
   const retry=await f.make().generate(request);assert.equal(retry.completion.disposition,'absent_fenced');assert.equal(f.sim.summary().starts,0)
 })
 test('cancel acknowledgement while execution still runs never proves termination',async()=>{

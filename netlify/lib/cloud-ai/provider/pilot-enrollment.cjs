@@ -1,0 +1,109 @@
+'use strict'
+
+const { createHash, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto')
+const { error } = require('./protocol.cjs')
+
+const audience = 'urn:slipupclipz:cloud-ai:pilot-enrollment'
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+const challengeLifetime = 60_000
+const maxCredentialLifetime = 10 * 60_000
+const digest = bytes => createHash('sha256').update(bytes).digest('hex')
+const denied = () => error('pilot_enrollment_denied')
+
+function enrollmentProof({ binding, nonce, evidence, publicKey }) {
+  return Buffer.from(JSON.stringify([audience, binding.organization, binding.project, binding.groupId,
+    binding.instanceId, binding.leaseId, binding.generationId, nonce, digest(evidence), digest(publicKey)]))
+}
+
+function publicSigningKey(encoded) {
+  if (typeof encoded !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(encoded)) throw denied()
+  const bytes = Buffer.from(encoded, 'base64url')
+  if (bytes.toString('base64url') !== encoded) throw denied()
+  const key = createPublicKey({ key: bytes, type: 'spki', format: 'der' })
+  if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails.namedCurve !== 'prime256v1' ||
+      !key.export({ type: 'spki', format: 'der' }).equals(bytes)) throw denied()
+  return { key, bytes }
+}
+
+function createPilotEnrollmentKey() {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const bytes = publicKey.export({ type: 'spki', format: 'der' })
+  const encoded = bytes.toString('base64url')
+  return Object.freeze({ publicKey: encoded,
+    prove({ binding, nonce, evidence }) {
+      const proof = enrollmentProof({ binding, nonce, evidence, publicKey: bytes })
+      const signature = sign('sha256', proof, { key: privateKey, dsaEncoding: 'ieee-p1363' })
+      return { evidence, nonce, publicKey: encoded, signature: signature.toString('base64url') }
+    },
+    keyForTls: () => privateKey,
+  })
+}
+
+// Offline protocol core. No default identity verifier, HTTP route, issuer or
+// persistent store. A live caller must supply separately reviewed adapters.
+function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consume, issue, now = Date.now }) {
+  if (binding?.organization !== 'slipupclipz' || binding.project !== 'default' ||
+      ![binding.groupId, binding.instanceId, binding.leaseId, binding.generationId].every(id =>
+        typeof id === 'string' && uuid.test(id)) || !Number.isSafeInteger(binding.deadline) ||
+      ![verifyIdentity, verifyInventory, consume, issue].every(port => typeof port === 'function')) {
+    throw error('pilot_enrollment_configuration')
+  }
+  const target = Object.freeze({ organization: binding.organization, project: binding.project,
+    groupId: binding.groupId, instanceId: binding.instanceId, leaseId: binding.leaseId,
+    generationId: binding.generationId, deadline: binding.deadline })
+
+  return async ({ evidence, nonce, publicKey, signature } = {}, signal) => {
+    try {
+      const at = now()
+      if (signal?.aborted || !Number.isSafeInteger(at) || at >= target.deadline ||
+          typeof evidence !== 'string' || !/^[A-Za-z0-9._-]{1,4096}$/.test(evidence) ||
+          typeof nonce !== 'string' || !/^[a-f0-9]{64}$/.test(nonce) ||
+          typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) throw denied()
+      const { key, bytes } = publicSigningKey(publicKey)
+      const raw = Buffer.from(signature, 'base64url')
+      const proof = enrollmentProof({ binding: target, nonce, evidence, publicKey: bytes })
+      if (raw.toString('base64url') !== signature || !verify('sha256', proof,
+        { key, dsaEncoding: 'ieee-p1363' }, raw)) throw denied()
+
+      // This normalized contract requires a trusted audience and key binding.
+      // Merely parsing an IMDS JWT or adding the request key to claims is insufficient.
+      const identity = await verifyIdentity(evidence, { signal })
+      const observedAt = now()
+      if (!identity || identity.audience !== audience || identity.keySha256 !== digest(bytes) ||
+          !['organization','project','groupId','instanceId'].every(field => identity[field] === target[field]) ||
+          !Number.isSafeInteger(identity.issuedAt) || !Number.isSafeInteger(identity.expiresAt) ||
+          !Number.isSafeInteger(observedAt) || identity.issuedAt > observedAt ||
+          observedAt - identity.issuedAt > challengeLifetime || identity.expiresAt <= observedAt ||
+          observedAt >= target.deadline || signal?.aborted) throw denied()
+
+      if (await verifyInventory(target, { signal }) !== true || signal?.aborted) throw denied()
+      const consumeAt = now()
+      const latest = Math.min(identity.expiresAt, target.deadline)
+      if (!Number.isSafeInteger(consumeAt) || consumeAt < observedAt || consumeAt >= latest ||
+          consumeAt - identity.issuedAt > challengeLifetime) throw denied()
+
+      // The store must atomically check the server-issued nonce and its issue/expiry times,
+      // the exact active generation/lease, and the digest's single-use constraint.
+      // An ambiguous result burns the permit. There is no automatic retry or reissue.
+      const claimed = await consume({ binding: target, nonceSha256: digest(nonce),
+        evidenceSha256: digest(evidence), keySha256: digest(bytes), at: consumeAt,
+        maxChallengeAge: challengeLifetime }, { signal })
+      const issueAt = now()
+      if (claimed !== true || signal?.aborted || !Number.isSafeInteger(issueAt) || issueAt < consumeAt || issueAt >= latest ||
+          issueAt - identity.issuedAt > challengeLifetime) throw denied()
+      const expiresAt = Math.min(issueAt + maxCredentialLifetime, target.deadline)
+      // The issuer must persist/fence the generation and scope certificate, frame key,
+      // and Access service identity to this grant before delivery to the enrolled key.
+      const result = await issue(Object.freeze({ binding: target, publicKey: key,
+        expiresAt }), { signal })
+      const replyAt = now()
+      if (signal?.aborted || !result || !Number.isSafeInteger(replyAt) || replyAt < issueAt || replyAt >= latest ||
+          !Number.isSafeInteger(result.expiresAt) || result.expiresAt > expiresAt || result.expiresAt <= replyAt) throw denied()
+      return result
+    } catch {
+      throw denied()
+    }
+  }
+}
+
+module.exports = { audience, createPilotEnrollment, createPilotEnrollmentKey }
