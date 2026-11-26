@@ -2,6 +2,7 @@
 
 const { createHash, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto')
 const { error } = require('./protocol.cjs')
+const { mode, assertSyntheticMode, singleRunning, matchesLogPilot } = require('./log-attestation.cjs')
 
 const audience = 'urn:slipupclipz:cloud-ai:pilot-enrollment'
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -41,7 +42,17 @@ function createPilotEnrollmentKey() {
 
 // Offline protocol core. No default identity verifier, HTTP route, issuer or
 // persistent store. A live caller must supply separately reviewed adapters.
-function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consume, issue, now = Date.now }) {
+function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consume, issue, now = Date.now,
+  enrollmentMode = 'imds', logAttestation, fallback }) {
+  if (fallback !== undefined) throw error('pilot_enrollment_configuration')
+  if (enrollmentMode === mode) {
+    if (verifyIdentity !== undefined || verifyInventory !== undefined) throw error('pilot_enrollment_configuration')
+    const adapters = logAttestedAdapters(binding, logAttestation)
+    verifyIdentity = adapters.verifyIdentity
+    verifyInventory = adapters.verifyInventory
+  } else if (enrollmentMode !== 'imds' || logAttestation !== undefined) {
+    throw error('pilot_enrollment_configuration')
+  }
   if (binding?.organization !== 'slipupclipz' || binding.project !== 'default' ||
       ![binding.groupId, binding.instanceId, binding.leaseId, binding.generationId].every(id =>
         typeof id === 'string' && uuid.test(id)) || !Number.isSafeInteger(binding.deadline) ||
@@ -67,7 +78,9 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
 
       // This normalized contract requires a trusted audience and key binding.
       // Merely parsing an IMDS JWT or adding the request key to claims is insufficient.
-      const identity = await verifyIdentity(evidence, { signal })
+      const identity = enrollmentMode === mode
+        ? await verifyIdentity(evidence, { signal, keySha256: digest(bytes) })
+        : await verifyIdentity(evidence, { signal })
       const observedAt = now()
       if (!identity || identity.audience !== audience || identity.keySha256 !== digest(bytes) ||
           !['organization','project','groupId','instanceId'].every(field => identity[field] === target[field]) ||
@@ -76,7 +89,8 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
           observedAt - identity.issuedAt > challengeLifetime || identity.expiresAt <= observedAt ||
           observedAt >= target.deadline || signal?.aborted) throw denied()
 
-      if (await verifyInventory(target, { signal }) !== true || signal?.aborted) throw denied()
+      const inventoryContext = enrollmentMode === mode ? { signal, identity } : { signal }
+      if (await verifyInventory(target, inventoryContext) !== true || signal?.aborted) throw denied()
       const consumeAt = now()
       const latest = Math.min(identity.expiresAt, target.deadline, identity.issuedAt + challengeLifetime)
       if (!Number.isSafeInteger(consumeAt) || consumeAt < observedAt || consumeAt >= latest) throw denied()
@@ -102,6 +116,35 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
     } catch {
       throw denied()
     }
+  }
+}
+
+function logAttestedAdapters(binding, options) {
+  const { syntheticPolicy, syntheticOnly, target, readAttestation, readInventory } = options ?? {}
+  try {
+    assertSyntheticMode({ enrollmentMode: mode, syntheticPolicy, syntheticOnly, target })
+    if (target.id !== binding?.groupId || ![readAttestation,readInventory].every(port => typeof port === 'function')) throw denied()
+  } catch {
+    throw error('pilot_enrollment_configuration')
+  }
+  const profile = structuredClone(target)
+  const expected = Object.freeze({ ...binding })
+  return {
+    async verifyIdentity(evidence, { signal, keySha256 }) {
+      if (!uuid.test(evidence)) throw denied()
+      const record = await readAttestation({ binding: expected, keySha256 }, { signal })
+      const trusted = record?.binding
+      if (!trusted || evidence !== record.attestationId ||
+          !['organization','project','groupId','instanceId','leaseId','generationId','deadline']
+        .every(field => trusted[field] === expected[field])) throw denied()
+      return { ...trusted, audience, keySha256: record.keySha256, issuedAt: record.issuedAt, expiresAt: record.expiresAt }
+    },
+    async verifyInventory(targetBinding, { signal, identity }) {
+      const snapshot = await readInventory({ signal })
+      const running = singleRunning(snapshot)
+      return matchesLogPilot(snapshot.record, profile, targetBinding.leaseId) &&
+        running?.instanceId === identity.instanceId && running.machineId === identity.machineId
+    },
   }
 }
 

@@ -1,6 +1,7 @@
 'use strict'
 
 // run|emergency-stop GROUP GROUP_ID LEASE_ID MAX_MINUTES PRIVATE_PEM PUBLIC_PEM OUT_DIR --watchdog-dpapi RECORD
+// The isolated control host can supply a branded composition and opt in with --log-attested-synthetic.
 
 const { createPrivateKey, createPublicKey } = require('node:crypto')
 const { lstat, readFile, stat, writeFile } = require('node:fs/promises')
@@ -8,6 +9,8 @@ const { join } = require('node:path')
 const { setTimeout: sleep } = require('node:timers/promises')
 const { createRetirementSigner, createRetirementVerifier } = require('../../netlify/lib/cloud-ai/provider/salad-retirement.cjs')
 const { emptyStopped, groupName, matchesSaladGroup, uuid } = require('../../netlify/lib/cloud-ai/provider/salad-shared.cjs')
+const { mode, assertSyntheticMode, singleRunning, matchesLogPilot, createLogObservation, readLogItems, requireOperator } =
+  require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 const { approvedGroup, exactGroup, readDpapiSecret, saladApi } = require('./salad-pilot-group.cjs')
 
 const pollInterval = 15_000
@@ -71,16 +74,43 @@ function httpStatus(error) {
   return Number.isInteger(error?.status) && error.status >= 100 && error.status <= 599 ? error.status : 0
 }
 
+function saladInventory(request, group, groupId) {
+  const readTarget = async signal => {
+    const record = await request('GET', '', 200, undefined, signal)
+    if (!exactGroup(record, group, groupId)) throw new TargetMismatch()
+    return record
+  }
+  return {
+    readTarget,
+    async readInventory({ signal } = {}) {
+      const record = await readTarget(signal)
+      const { instances } = await request('GET', '/instances', 200, undefined, signal)
+      if (!Array.isArray(instances)) throw Error('instance inventory')
+      return { record, instances }
+    },
+  }
+}
+
+function createSaladEnrollmentInventory({ group, groupId, ...connection }) {
+  if (!uuid.test(groupId ?? '')) throw Error('inventory target')
+  return saladInventory(saladApi({ ...connection, group }), group, groupId).readInventory
+}
+
 async function supervise({ action, group, groupId, leaseId, maxMinutes, privateKey, publicKey, outDir,
   now = Date.now, monotonic = () => performance.now(), wait = sleep, events = process,
-  output = console.log, ...connection }) {
+  output = console.log, enrollmentMode, logAttestation, ...connection }) {
   let stage = 'setup'
   let retiring = false
   const capture = {}
   const evidence = { instance_id: null, machine_id: null, phases: [] }
   const run = action === 'run'
+  const logMode = enrollmentMode === mode
+  let revocation
   try {
     validate({ action, group, groupId, leaseId, maxMinutes })
+    if ((enrollmentMode !== undefined && enrollmentMode !== 'imds' && !logMode) ||
+        (!logMode && logAttestation !== undefined) || connection.fallback !== undefined) throw Error('mode')
+    const log = logMode ? logConfig() : null
     const receiptFile = join(outDir, 'receipt.json')
     const evidenceFile = join(outDir, 'evidence.json')
     let retired = false
@@ -95,8 +125,9 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       if (!createPublicKey(signingKey).export(encoding).equals(verifyingKey.export(encoding))) throw Error('key binding')
       sign = createRetirementSigner({
         privateKey: signingKey, now, verifyRetirement: () => retired,
-        // The host preflight probe has no worker generation to revoke.
-        verifyRevocation: binding => binding.workerGeneration === null,
+        verifyRevocation: binding => logMode
+          ? !!revocation && binding.workerGeneration === revocation.workerGeneration
+          : binding.workerGeneration === null,
       })
       verify = createRetirementVerifier({ publicKey: verifyingKey, now })
     } catch (error) {
@@ -110,15 +141,9 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       }
     }
     const request = saladApi({ ...connection, group })
-    const readTarget = async signal => {
-      const record = await request('GET', '', 200, undefined, signal)
-      if (!exactGroup(record, group, groupId)) throw new TargetMismatch()
-      return record
-    }
+    const { readTarget, readInventory } = saladInventory(request, group, groupId)
     const poll = async signal => {
-      const record = await readTarget(signal)
-      const { instances } = await request('GET', '/instances', 200, undefined, signal)
-      if (!Array.isArray(instances)) throw Error('instance inventory')
+      const { record, instances } = await readInventory({ signal })
       const status = record.current_state?.status
       const state = phases.has(status) ? status : 'unknown'
       evidence.phases.push({ at: now(), state, instances: instances.length })
@@ -127,14 +152,25 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
     }
 
     stage = 'preflight'
+    let logsFrom
     if (run) {
       const { record, instances } = await poll()
-      if (!matchesSaladGroup(record, approved) || !emptyStopped(record, instances)) throw Error('preflight')
+      if (!matchesProfile(record) || !emptyStopped(record, instances)) throw Error('preflight')
+      if (logMode) {
+        const createdAt = typeof record.create_time === 'string' ? Date.parse(record.create_time) : NaN
+        if (!Number.isSafeInteger(createdAt) || createdAt > now()) throw Error('group creation time')
+        logsFrom = Math.min(createdAt, now() - 60_000)
+      }
     }
     const beganAt = now()
     const beganMonotonic = monotonic()
-    const duration = maxMinutes * 60_000
-    const target = { group, groupId, leaseId, image: approved.image, deadline: beganAt + duration }
+    const deadline = log?.deadline ?? beganAt + maxMinutes * 60_000
+    const duration = deadline - beganAt
+    if (logMode && run && (duration > maxMinutes * 60_000 || log.startupDeadline <= beganAt)) throw Error('deadline')
+    const target = { group, groupId, leaseId, image: log?.profile.image ?? approved.image, deadline }
+    const logBinding = logMode ? Object.freeze({ organization: 'slipupclipz', project: 'default',
+      groupId, leaseId, generationId: log.generationId, deadline }) : null
+    const armBinding = logMode ? Object.freeze({ ...target, hourlyMicros: log.profile.hourlyMicros }) : null
     const remainingRun = () => Math.min(target.deadline - now(), duration - (monotonic() - beganMonotonic))
     const interrupt = new AbortController()
     let interruption
@@ -149,25 +185,36 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
     try {
       let reason = 'emergency-stop'
       let runStatus = 0
+      let compromised = false
       if (run) {
+        if (logMode && (interrupt.signal.aborted ||
+            await log.controller.reserve(logBinding, log.startupDeadline) !== true)) throw Error('reservation')
         stage = 'start'
         try {
+          if (logMode && (interrupt.signal.aborted ||
+              await log.authority.claimOneShotStart(armBinding, interrupt.signal) !== true ||
+              interrupt.signal.aborted || now() >= log.startupDeadline)) throw Error('watchdog')
           // Let the single Start request settle before sending Stop, including on a signal.
           evidence.startRequestedAt = now()
           await request('POST', '/start', 202)
           stage = 'poll'
-          reason = await observe()
+          reason = await (logMode ? observeAttestation() : observe())
         } catch (error) {
           reason = stage
           runStatus = httpStatus(error)
         }
+        compromised = ['poll', 'attestation-drift'].includes(reason) && !interrupt.signal.aborted
         if (interruption) reason = interruption
-        else if (stage === 'poll' && remainingRun() <= 0) reason = 'deadline'
+        else if (!logMode && stage === 'poll' && remainingRun() <= 0) reason = 'deadline'
       }
       evidence.reason = reason
       evidence.endedAt = now()
 
       retiring = true
+      if (logMode) {
+        revocation = await closeAttestation(compromised)
+        if (!revocation) output('WORKER_GENERATION_REVOCATION_UNCONFIRMED')
+      }
       stage = 'stop'
       // Confirm the binding again before mutating a name-addressed resource.
       const drainDeadline = monotonic() + drainLimit
@@ -238,8 +285,10 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         return 1
       }
       stage = 'receipt'
-      const signed = await sign(target, null)
-      if (!verify(target, null, signed)) throw Error('receipt verification')
+      if (logMode && !revocation) revocation = await closeAttestation(compromised)
+      const workerGeneration = revocation?.workerGeneration ?? null
+      const signed = await sign(target, workerGeneration)
+      if (!verify(target, workerGeneration, signed)) throw Error('receipt verification')
       evidence.retiredAt = signed.observedAt
       evidence.elapsedSeconds = (monotonic() - beganMonotonic) / 1000
       stage = 'write'
@@ -251,7 +300,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         output(`FAIL SALAD_STEP3 stage=${interruption ? 'interrupted' : reason} http=${runStatus}`)
         return 1
       }
-      output('PASS SALAD_STEP3_PROBE')
+      output(logMode ? 'PASS SALAD_STEP3_LOG_ATTESTED_SYNTHETIC' : 'PASS SALAD_STEP3_PROBE')
       return 0
     } finally {
       for (const [event, handler] of handlers) events.removeListener(event, handler)
@@ -263,6 +312,118 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
 
     async function waitUntil(deadline) {
       while (monotonic() < deadline) await wait(timeUntil(deadline))
+    }
+
+    function matchesProfile(record) {
+      return logMode ? matchesLogPilot(record, log.profile, leaseId) : matchesSaladGroup(record, approved)
+    }
+
+    async function closeAttestation(compromised) {
+      const timeout = new AbortController()
+      const timer = setTimeout(() => timeout.abort(), 5_000)
+      try {
+        const closed = await Promise.race([
+          log.controller.close(logBinding, compromised),
+          new Promise(resolve => timeout.signal.addEventListener('abort', () => resolve(null), { once: true })),
+        ])
+        return closed && (closed.workerGeneration === null || closed.workerGeneration === logBinding.generationId) ? closed : null
+      } catch { return null }
+      finally { clearTimeout(timer) }
+    }
+
+    async function observeAttestation() {
+      const start = evidence.startRequestedAt
+      const startupRemaining = () => Math.min(log.startupDeadline - now(), remainingRun())
+      const observeLogs = createLogObservation({ group, leaseId, start, startupDeadline: log.startupDeadline, monotonic })
+      let nextLog = 0
+      let seenInstance
+      let seenMachine
+      let bound
+      let approvedKey
+      let issued = false
+      const within = ms => AbortSignal.any([interrupt.signal, AbortSignal.timeout(Math.max(1, Math.ceil(ms)))])
+      const checkInventory = async signal => {
+        const snapshot = await poll(signal)
+        if (!matchesProfile(snapshot.record) || ['failed','succeeded','stopped'].includes(snapshot.record.current_state?.status) ||
+            await log.authority.supervisionIsCurrent(armBinding, signal) !== true) throw Error('attestation drift')
+        const running = singleRunning(snapshot)
+        const instance = snapshot.instances[0]
+        if (instance) {
+          const id = instance.instance_id ?? instance.id
+          const machine = instance.machine_id
+          if ((seenInstance && seenInstance !== id) || (seenMachine && seenMachine !== machine)) throw Error('attestation drift')
+          seenInstance = id
+          seenMachine ??= machine
+        } else if (seenInstance) throw Error('attestation drift')
+        if (bound && (running?.instanceId !== bound.instanceId || running.machineId !== bound.machineId)) {
+          throw Error('attestation drift')
+        }
+        if (!bound && running) {
+          bound = Object.freeze({ ...logBinding, ...running })
+          evidence.instance_id = running.instanceId
+          evidence.machine_id = running.machineId
+        }
+      }
+      const checkLogs = async signal => {
+        const items = await readLogItems(request, { group, from: logsFrom, end: now(), signal })
+        return observeLogs(items, bound)
+      }
+      while (!interrupt.signal.aborted && remainingRun() > 0) {
+        const polledAt = monotonic()
+        if (!approvedKey && startupRemaining() <= 0) return 'startup-deadline'
+        const signal = within(approvedKey ? remainingRun() : startupRemaining())
+        await checkInventory(signal)
+        if (bound && monotonic() >= nextLog) {
+          const candidate = await checkLogs(signal)
+          nextLog = monotonic() + logInterval
+          if (candidate && !approvedKey) {
+            const approvalBudget = Math.min(log.approvalTimeoutMs, startupRemaining())
+            const approvalEnds = monotonic() + approvalBudget
+            try {
+              await requireOperator({ binding: bound, group, keySha256: candidate, output, prompt: log.prompt,
+                signal: within(approvalBudget) })
+              if (monotonic() >= approvalEnds || startupRemaining() <= 0) throw Error('approval window')
+            } catch { return 'operator-approval' }
+            const confirm = within(startupRemaining())
+            await log.prepareGeneration(bound, { signal: confirm })
+            await checkInventory(confirm)
+            if (await checkLogs(confirm) !== candidate) throw Error('attestation drift')
+            nextLog = monotonic() + logInterval
+            confirm.throwIfAborted()
+            if (startupRemaining() <= 0 || await log.controller.approve({ binding: bound, keySha256: candidate },
+              { signal: confirm }) !== true) return 'attestation-authorization'
+            approvedKey = candidate
+          } else if (approvedKey && candidate !== approvedKey) return 'attestation-drift'
+        }
+        if (approvedKey) {
+          const state = await log.controller.enrollmentState(bound)
+          if (!state || !['active','consumed'].includes(state.status)) return 'attestation-drift'
+          if (state.status === 'consumed' && state.issued === true) issued = true
+          else if (issued) return 'attestation-drift'
+          else if (now() >= state.expiresAt) return 'enrollment-deadline'
+        }
+        const boundary = approvedKey ? remainingRun() : startupRemaining()
+        const delay = Math.min(pollInterval - (monotonic() - polledAt), boundary)
+        if (delay > 0) await wait(Math.ceil(delay), undefined, { signal: interrupt.signal })
+      }
+      return issued && !interrupt.signal.aborted ? 'captured' : 'deadline'
+    }
+
+    function logConfig() {
+      // Trusted composition supplies the existing watchdog authority and generation registrar,
+      // plus the migration 010 controller store. Both run and emergency use the same binding.
+      const { syntheticOnly, syntheticPolicy, target: profile, generationId, startupDeadline, deadline,
+        controller, authority, prepareGeneration, prompt, approvalTimeoutMs = 30_000 } = logAttestation ?? {}
+      assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target: profile })
+      if (profile.group !== group || profile.id !== groupId || !uuid.test(generationId ?? '') ||
+          !Number.isSafeInteger(deadline) || !Number.isSafeInteger(startupDeadline) || startupDeadline > deadline ||
+          !Number.isSafeInteger(profile.hourlyMicros) || profile.hourlyMicros < 1 || profile.hourlyMicros > 200_000 ||
+          !['reserve','approve','close','enrollmentState'].every(port => typeof controller?.[port] === 'function') ||
+          !['claimOneShotStart','supervisionIsCurrent'].every(port => typeof authority?.[port] === 'function') ||
+          typeof prepareGeneration !== 'function' || (prompt !== undefined && typeof prompt !== 'function') ||
+          !Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs < 1 || approvalTimeoutMs > 30_000) throw Error('mode')
+      return { profile: structuredClone(profile), generationId, startupDeadline, deadline,
+        controller, authority, prepareGeneration, prompt, approvalTimeoutMs }
     }
 
     async function observe() {
@@ -333,12 +494,18 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
 
 class TargetMismatch extends Error {}
 
-async function runCli(args, { readSecret = readDpapiSecret, run = supervise, output = console.log } = {}) {
+async function runCli(args, { readSecret = readDpapiSecret, run = supervise, output = console.log, logAttestation } = {}) {
   try {
-    const [action, group, groupId, leaseId, minutes, privateFile, publicFile, outDir, flag, record] = args
+    const [action, group, groupId, leaseId, minutes, privateFile, publicFile, outDir, flag, record, modeFlag] = args
     const input = { action, group, groupId, leaseId, maxMinutes: Number(minutes) }
-    if (args.length !== 10 || !/^\d+$/.test(minutes) || flag !== '--watchdog-dpapi' || !record || !outDir) throw Error('usage')
+    if ((args.length !== 10 && !(args.length === 11 && modeFlag === '--log-attested-synthetic')) ||
+        !/^\d+$/.test(minutes) || flag !== '--watchdog-dpapi' || !record || !outDir) throw Error('usage')
     validate(input)
+    if (modeFlag) {
+      assertSyntheticMode({ enrollmentMode: mode, syntheticOnly: logAttestation?.syntheticOnly,
+        syntheticPolicy: logAttestation?.syntheticPolicy, target: logAttestation?.target })
+      Object.assign(input, { enrollmentMode: mode, logAttestation })
+    }
     const [privateKey, publicKey] = await Promise.all([readFile(privateFile), readFile(publicFile)])
     const key = readSecret(record, 'salad-pilot-watchdog-member.dpapi')
     return await run({ ...input, privateKey, publicKey, key, outDir, output })
@@ -350,4 +517,4 @@ async function runCli(args, { readSecret = readDpapiSecret, run = supervise, out
 
 if (require.main === module) runCli(process.argv.slice(2)).then(code => { process.exitCode = code })
 
-module.exports = { supervise, runCli }
+module.exports = { supervise, runCli, createSaladEnrollmentInventory }

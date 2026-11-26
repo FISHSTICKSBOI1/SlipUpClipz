@@ -15,3 +15,4 @@ File locks live in `.agents/locks.json` (`owner`: claude | codex). Release locks
 | T-008 | claude | done | write | gpu-smoke salad_host_preflight.py, derive_salad_probe_oci.py | Rebuilt probe OCI locally: manifest sha256:8f40c20f..., reproducible, not pushed |
 | T-009 | codex | done | write | push_oci_layout.py, salad-pilot-group.cjs, salad-watchdog-rehearsal.cjs (+tests) | Step 2 tooling; offline fakes only; see HANDOFF step 2 runbook |
 | T-010 | codex | done | write | salad-pilot-group.cjs profiles, salad-step3-supervisor.cjs, tests | Step 3 supervisor; Claude review + Codex plugin adversarial review fixes; 15/15 |
+| T-011 | codex | done | write | log-attestation, attestations pg, migration 010, enrollment core, step3 supervisor, tests | Control-host log-attested enrollment + operator gate; Claude fixed PG harness (stdio, cleanup masking) and Salad time format; 34/34 with PG |

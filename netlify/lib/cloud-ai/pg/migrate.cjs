@@ -5,14 +5,32 @@ const { createHash } = require('node:crypto')
 const { Client } = require('../node_modules/pg')
 const { loadMigrationDatabaseConfig } = require('../database-config.cjs')
 const directory = path.resolve(__dirname, '../../../../db/cloud-ai/migrations')
+function readMigration(version, file) {
+  const sql = readFileSync(file, 'utf8')
+  if (/\b(?:DROP|TRUNCATE)\b/i.test(sql)) throw new Error('unsafe_migration')
+  return { version, sql, checksum: createHash('sha256').update(sql).digest('hex') }
+}
+
 function migrationFiles() {
   const entries=readdirSync(directory).filter(n => /^\d{3}_[a-z_]+\.sql$/.test(n)).map(version=>({version,file:path.join(directory,version)}))
   entries.push({version:'002_controller.sql',file:path.resolve(directory,'../controller-migrations/002_controller.sql')})
-  return entries.sort((a,b)=>a.version.localeCompare(b.version)).map(({version,file}) => {
-    const sql = readFileSync(file, 'utf8')
-    if (/\b(?:DROP|TRUNCATE)\b/i.test(sql)) throw new Error('unsafe_migration')
-    return { version, sql, checksum: createHash('sha256').update(sql).digest('hex') }
-  })
+  return entries.sort((a,b)=>a.version.localeCompare(b.version)).map(({version,file}) => readMigration(version, file))
+}
+
+// Explicit isolated-pilot manifest. The default migrator never applies it.
+function pilotMigrationFiles() {
+  return [
+    'migrations/001_cloud_ai.sql',
+    'controller-migrations/002_controller.sql',
+    'reference-migrations/003_private_references.sql',
+    'host-migrations/004_worker_generations.sql',
+    'shared-gpu-migrations/005_shared_gpu.sql',
+    'shared-gpu-migrations/006_shared_gpu_controller_grants.sql',
+    'shared-gpu-migrations/007_pilot_service_grants.sql',
+    'shared-gpu-migrations/008_pilot_enrollment_permits.sql',
+    'shared-gpu-migrations/009_synthetic_pilot_receipts.sql',
+    'shared-gpu-migrations/010_pilot_enrollment_attestations.sql',
+  ].map(file => readMigration(file, path.resolve(directory, '..', file)))
 }
 async function assertLocal(client, config, role) {
   if (!['127.0.0.1', 'localhost', '::1'].includes(config.host) || config.database !== 'slipupclipz_cloud_ai' || config.user !== role) throw new Error('wrong_local_target')
@@ -58,4 +76,4 @@ async function migrate() {
     throw new Error(allowed.includes(error.message) ? error.message : 'migration_failed')
   } finally { await client.end().catch(() => {}) }
 }
-module.exports = { migrate, migrationFiles, assertLocal }
+module.exports = { migrate, migrationFiles, pilotMigrationFiles, assertLocal }

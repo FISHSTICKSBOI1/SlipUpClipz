@@ -1,0 +1,146 @@
+'use strict'
+
+const { createHash } = require('node:crypto')
+const { createInterface } = require('node:readline/promises')
+const { isDeepStrictEqual } = require('node:util')
+const { isSyntheticPilotPolicy } = require('../synthetic-pilot-policy.cjs')
+const { matchesSaladGroup, uuid, gpu3090 } = require('./salad-shared.cjs')
+
+const mode = 'log-attested-synthetic'
+const field = 'slipup_enrollment_key'
+const sha = /^[0-9a-f]{64}$/
+const machine = /^[A-Za-z0-9_-]{1,80}$/
+const completenessMs = 30_000
+const invalid = () => Error('log_attestation_denied')
+
+function assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target }) {
+  if (enrollmentMode !== mode || syntheticOnly !== true || !isSyntheticPilotPolicy(syntheticPolicy)) throw invalid()
+  syntheticPolicy.assertTarget(target)
+}
+
+function singleRunning({ record, instances }) {
+  if (!Array.isArray(instances) || instances.length > 1) throw invalid()
+  if (instances.length === 0) return null
+  const [instance] = instances
+  const instanceId = instance?.instance_id ?? instance?.id
+  if (!uuid.test(instanceId ?? '') || (instance.id !== undefined && instance.id !== instanceId)) throw invalid()
+  if (instance.state !== 'running') return null
+  if (record?.current_state?.status !== 'running' || !machine.test(instance.machine_id ?? '')) throw invalid()
+  return { instanceId, machineId: instance.machine_id }
+}
+
+function matchesLogPilot(record, target, leaseId) {
+  const env = record?.container?.environment_variables
+  return record?.id === target.id && record.name === target.group &&
+    record.organization_name === target.organization && record.project_name === target.project &&
+    target.gpuClass === gpu3090 && Array.isArray(target.command) && target.command.length > 0 &&
+    ['startup_probe', 'readiness_probe', 'liveness_probe'].every(name => target[name]?.exec?.command?.length) &&
+    isDeepStrictEqual(env, { SLIPUP_PILOT_LEASE: leaseId }) &&
+    matchesSaladGroup({ ...record, container: { ...record.container, environment_variables: {} } }, target)
+}
+
+function timestamp(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(value)) throw invalid()
+  const ms = Date.parse(value)
+  if (!Number.isFinite(ms)) throw invalid()
+  // Keep sub-millisecond precision for comparisons and repeated event identity.
+  const nanos = (value.match(/\.(\d+)/)?.[1] ?? '').padEnd(9, '0')
+  return BigInt(ms) * 1_000_000n + BigInt(nanos.slice(3))
+}
+
+function textAttestation(value) {
+  if (typeof value !== 'string') return false
+  if (value.includes(field)) return true
+  try {
+    const parsed = JSON.parse(value)
+    return !!parsed && typeof parsed === 'object' && Object.hasOwn(parsed, field)
+  } catch { return false }
+}
+
+function createLogObservation({ group, leaseId, start, startupDeadline, monotonic }) {
+  let first
+  return (items, running) => {
+    const events = new Map()
+    for (const item of items) {
+      const labels = item?.resource?.labels
+      if (item?.resource?.type !== 'container' || labels?.project_name !== 'default' ||
+          labels.container_group_name !== group) continue
+      const payload = item.json_log
+      if ([item.text_log, payload].some(textAttestation)) throw invalid()
+      if (!payload || typeof payload !== 'object' || !Object.hasOwn(payload, field)) continue
+      const keySha256 = payload[field]
+      if (Object.hasOwn(item, 'text_log') || (labels.stream !== undefined && labels.stream !== 'stdout') ||
+          Object.keys(payload).length !== 3 || !Object.hasOwn(payload, 'v') || !Object.hasOwn(payload, 'lease') ||
+          payload.v !== 1 || payload.lease !== leaseId ||
+          typeof keySha256 !== 'string' || !sha.test(keySha256) ||
+          labels.instance_id !== running.instanceId || labels.machine_id !== running.machineId) throw invalid()
+      const time = timestamp(item.time)
+      const received = timestamp(item.receive_time)
+      if (time < BigInt(start) * 1_000_000n || time > BigInt(startupDeadline) * 1_000_000n || received < time) throw invalid()
+      const hash = createHash('sha256').update(JSON.stringify([keySha256, payload.lease, payload.v])).digest('hex')
+      const id = JSON.stringify([String(time), String(received), Object.entries(labels).sort(), hash])
+      events.set(id, keySha256)
+    }
+    if (events.size > 1 || (first && !events.has(first.id))) throw invalid()
+    if (events.size === 0) return null
+    const [[id, keySha256]] = events
+    first ??= { id, at: monotonic() }
+    return monotonic() - first.at >= completenessMs ? keySha256 : null
+  }
+}
+
+const saladTime = ms => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
+
+// Bisect saturated pages with overlap at the boundary. An indivisible or too
+// busy range cannot establish completeness, so it aborts the pilot.
+async function readLogItems(request, { group, from: beginning, end, signal }) {
+  const items = []
+  const windows = [[beginning, end]]
+  const pageSize = 100
+  for (let queries = 0; windows.length; queries++) {
+    if (queries === 16) throw invalid()
+    const [from, to] = windows.pop()
+    const { items: page, organization_name } = await request('POST', 'log-entries', 200, {
+      query: `resource.type = "container" and resource.labels.project_name = "default" and resource.labels.container_group_name = "${group}"`,
+      // Salad requires YYYY-MM-DDTHH:MM:SSZ (no fraction; live-verified in step 3). Widen to whole
+      // seconds; the payload filters (labels, time vs Start/deadline) still apply to every item.
+      start_time: saladTime(Math.floor(from / 1000) * 1000), end_time: saladTime(Math.ceil(to / 1000) * 1000),
+      page_size: pageSize, sort_order: 'desc',
+    }, signal)
+    if (!Array.isArray(page) || page.length > pageSize ||
+        (organization_name !== undefined && organization_name !== 'slipupclipz')) throw invalid()
+    items.push(...page)
+    if (page.length < pageSize) continue
+    const middle = Math.floor((from + to) / 2)
+    if (middle <= from || middle + 1 >= to) throw invalid()
+    windows.push([from, middle + 1], [middle, to])
+  }
+  return items
+}
+
+async function terminalPrompt(message, { signal }) {
+  if (!process.stdin.isTTY || !process.stderr.isTTY) throw invalid()
+  const input = createInterface({ input: process.stdin, output: process.stderr })
+  try { return await input.question(message, { signal }) }
+  finally { input.close() }
+}
+
+async function requireOperator({ binding, group, keySha256, output, prompt = terminalPrompt, signal }) {
+  signal.throwIfAborted()
+  output(`ENROLLMENT_APPROVAL group=${group} instance_id=${binding.instanceId} machine_id=${binding.machineId} lease=${binding.leaseId} fingerprint=${keySha256}`)
+  let cancel
+  const aborted = new Promise((_, reject) => {
+    cancel = () => reject(invalid())
+    signal.addEventListener('abort', cancel, { once: true })
+  })
+  try {
+    const answer = await Promise.race([
+      aborted, prompt('Type the first 16 hex characters of the fingerprint: ', { signal }),
+    ])
+    if (signal.aborted || answer !== keySha256.slice(0, 16)) throw invalid()
+  } finally {
+    signal.removeEventListener('abort', cancel)
+  }
+}
+
+module.exports = { mode, assertSyntheticMode, singleRunning, matchesLogPilot, createLogObservation, readLogItems, requireOperator }
