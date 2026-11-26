@@ -8,3 +8,4 @@ File locks live in `.agents/locks.json` (`owner`: claude | codex). Release locks
 | T-001 | codex | done | read | — | Bridge test: read-only review of tools/agent-bridge/codex-bridge.cjs |
 | T-002 | codex | done | write | Auth0 rehearsal (.ps1/.cjs), pilot-auth test | Pin exact connection `SlipUpClipz-Cloud-AI-Pilot`; test scope-without-permission rejection. Claude verified 2/2 pass |
 | T-003 | operator | open | — | — | Auth0: revoke auto-created M2M test app grant on pilot API; confirm subjects; run Auth0 sign-in rehearsal |
+| T-004 | claude | done | write | Invoke-CloudAiPilotAuth0Rehearsal.ps1 | Keep window open, trim inputs, .NET paths; dummy prompts + callback listener verified |
