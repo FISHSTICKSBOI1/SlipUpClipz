@@ -1,4 +1,9 @@
-"""Usage: python push_oci_layout.py OCI_LAYOUT_DIR (interactive publisher prompts)."""
+"""Usage: python push_oci_layout.py OCI_LAYOUT_DIR [--publisher-dpapi RECORD]
+
+Default: interactive masked publisher prompts. With --publisher-dpapi, the existing Windows
+CurrentUser DPAPI record (UTF-16LE token, written by Connect-GhcrSaladPilot.ps1) is decrypted
+in this process only; the token never reaches argv, environment, stdout or logs.
+"""
 import base64
 import getpass
 import hashlib
@@ -17,6 +22,40 @@ REGISTRY = "https://ghcr.io"
 REPOSITORY = "fishsticksboi1/slipupclipz-salad-pilot"
 MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json"
 BLOCK_SIZE = 1024 * 1024
+
+
+OWNER = "fishsticksboi1"
+
+
+def read_dpapi_token(record):
+    """Decrypt a CurrentUser DPAPI record (no entropy) holding a UTF-16LE token. Windows only."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    if record.is_symlink() or record.name != "ghcr-salad-pilot-publisher.dpapi":
+        raise ValueError("publisher record")
+    data = record.read_bytes()
+    if not 0 < len(data) <= 4096:
+        raise ValueError("publisher record")
+    source = ctypes.create_string_buffer(data, len(data))
+    blob_in, blob_out = Blob(len(data), ctypes.cast(source, ctypes.POINTER(ctypes.c_char))), Blob()
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    CRYPTPROTECT_UI_FORBIDDEN = 0x1
+    if not crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None,
+                                      CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(blob_out)):
+        raise ValueError("publisher record")
+    try:
+        plain = ctypes.string_at(blob_out.pbData, blob_out.cbData)
+    finally:
+        ctypes.memset(blob_out.pbData, 0, blob_out.cbData)
+        kernel32.LocalFree(blob_out.pbData)
+    token = plain.decode("utf-16-le")
+    if not re.fullmatch(r"[!-~]{20,255}", token):
+        raise ValueError("publisher record")
+    return token
 
 
 class Registry:
@@ -142,12 +181,15 @@ def push(layout, username, password, *, origin=REGISTRY, allow_test_loopback=Fal
 
 def main(args):
     try:
-        if len(args) != 1 or not sys.stdin.isatty() or not sys.stderr.isatty():
+        if len(args) == 3 and args[1] == "--publisher-dpapi":
+            username, password = OWNER, read_dpapi_token(Path(args[2]))
+        elif len(args) == 1 and sys.stdin.isatty() and sys.stderr.isatty():
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                username = getpass.getpass("GHCR publisher username: ")
+                password = getpass.getpass("GHCR publisher token: ")
+        else:
             raise ValueError("usage")
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            username = getpass.getpass("GHCR publisher username: ")
-            password = getpass.getpass("GHCR publisher token: ")
         if not username or ":" in username or not password:
             raise ValueError("missing publisher credential")
         push(Path(args[0]), username, password)

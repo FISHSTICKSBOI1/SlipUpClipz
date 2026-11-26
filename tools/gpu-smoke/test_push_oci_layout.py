@@ -150,3 +150,46 @@ class PushTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(__import__("sys").platform == "win32", "Windows DPAPI")
+class DpapiRecordTest(unittest.TestCase):
+    def protect(self, text):
+        import ctypes
+        from ctypes import wintypes
+
+        class Blob(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+        data = text.encode("utf-16-le")
+        buf = ctypes.create_string_buffer(data, len(data))
+        src, out = Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), Blob()
+        self.assertTrue(ctypes.windll.crypt32.CryptProtectData(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(out)))
+        try:
+            return ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(out.pbData)
+
+    def test_round_trip_and_name_and_format_checks(self):
+        import push_oci_layout as push
+        fake = "ghp_" + "x" * 36
+        with tempfile.TemporaryDirectory() as directory:
+            record = Path(directory) / "ghcr-salad-pilot-publisher.dpapi"
+            record.write_bytes(self.protect(fake))
+            self.assertEqual(push.read_dpapi_token(record), fake)
+            wrong = Path(directory) / "other.dpapi"
+            wrong.write_bytes(record.read_bytes())
+            with self.assertRaises(ValueError):
+                push.read_dpapi_token(wrong)
+            record.write_bytes(self.protect("short"))
+            with self.assertRaises(ValueError):
+                push.read_dpapi_token(record)
+            record.write_bytes(b"not dpapi")
+            with self.assertRaises(ValueError):
+                push.read_dpapi_token(record)
+
+    def test_main_rejects_bad_dpapi_usage_without_output_of_secret(self):
+        import push_oci_layout as push
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(push.main(["layout", "--publisher-dpapi", "missing/ghcr-salad-pilot-publisher.dpapi"]), 1)
+        self.assertEqual(out.getvalue().strip(), "FAIL OCI_PUSH")
