@@ -77,3 +77,25 @@ Branch `codex/cloud-ai-shared-lifecycle` preserves checkpoint `47cd99d007a515601
 4. Check AUTH0 audience, PKCE, loopback and dual-token subject binding against actual development tenant behavior after the pilot client and connection are provisioned. Confirm the rewarded Local AI connection is unaffected.
 
 The synthetic-only exception remains inactive and requires explicit approval. No GPU, paid infrastructure, production changes or real customer audio were used.
+
+## Approved synthetic pilot addendum
+
+Baseline `d1ee669531345a08e1ceda77e345aa2cf68f53e5` is preserved. Implementation commit `fdb15926add54d85e27925801cf224d36d1a427e` is available for review with `git diff d1ee6695 fdb15926`. The exception remains disabled by default. The operator approved implementing the three listed deferrals for the synthetic-only pilot. A hosted launch requires separate authorization.
+
+### Network and identity evidence
+
+- Exact pilot hostname `cloud-ai-pilot.slipupclipz.com`. Both authoritative nameservers, `annalise.ns.cloudflare.com` and `ezra.ns.cloudflare.com`, returned NXDOMAIN. A second Google Public DNS check returned NXDOMAIN for A, AAAA, CNAME, TXT, MX and NS. These were read-only public DNS checks. The live mTLS launcher now pins that exact hostname and rejects other hosts before taking credentials.
+- Next dashboard action is creating the shortest available Cloudflare Access service token named `slipupclipz-cloud-ai-pilot-rehearsal`. Apply the exact-host **Service Auth** policy before publishing the TCP route. The separate Auth0 API, client grant and synthetic roster still require a verified dashboard configuration and a genuine browser sign-in. No dashboard or DNS changes were made.
+
+### Implementation and evidence
+
+- The hosted composition requires a literal `syntheticOnly: true`, a branded deployment policy, the dedicated group UUID and pinned image, a trusted pilot Auth0 verifier and an encrypted broker scoped to this policy. It rejects production and hosted-function environments. Each input is a matching tuple of approved subject, reference SHA-256 and prompt/transcript digest. The worker broker rechecks the tuple and exact lease target before dispatch. Consent, authorization, private output and test credit behavior are preserved.
+- The three deferrals are per-job cgroup delegation and `cgroup.kill`, independent CUDA release and GPU memory sanitization. The isolated path still demands direct-process exit evidence and a durable future-launch fence. Migration 009 keeps that receipt scope distinct in PostgreSQL and removes the controller's ability to update it. Cross-scope reconciliation fails, and the broker checks the receipt kind for output write and retrieval. Only disposable PostgreSQL was migrated.
+- `npm run test:cloud` passed 183 tests with zero skips using Node 24, disposable PostgreSQL 17, Git OpenSSL and pinned `jose`. Integration exercised both the existing strict receipt path and two synthetic accounts through a local TCP relay with real mTLS and test credit capture. The changed launcher passed its local mTLS self-check and rejected an alternate hostname before prompting. No live Cloudflare data-plane test, real Auth0 sign-in, or real GPU inference ran.
+
+### Questions for Claude
+
+1. Can a strict controller, or a restarted controller attached to the wrong group, reinterpret a persisted synthetic receipt? Trace migration 009, the scope mismatch and column-update denials, and broker read authorization.
+2. Review both fixture-based admission and the repeated dispatch check. Does any requested prompt, transcript, audio byte sequence or wrong-account input make it to storage or the worker without the exact reviewed tuple and consent?
+3. Review the minimum trusted direct-process receipt verifier. It must verify the exact enrolled generation, execution, epoch, result hash and durable future-launch fence. How will the real Salad supervisor prove it without claiming cgroup or CUDA isolation?
+4. Review the remaining launch gate sequence and the exact-host credential prompt. Live instance enrollment, Cloudflare denial and mTLS, genuine Auth0 login, private hosted audio delivery and independently verified Stop/retirement must all still pass.
