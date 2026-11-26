@@ -5,6 +5,7 @@
 
 const { createPrivateKey, createPublicKey } = require('node:crypto')
 const { lstat, readFile, stat, writeFile } = require('node:fs/promises')
+const { writeFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { setTimeout: sleep } = require('node:timers/promises')
 const { createRetirementSigner, createRetirementVerifier } = require('../../netlify/lib/cloud-ai/provider/salad-retirement.cjs')
@@ -183,6 +184,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       },
     ])
     for (const [event, handler] of handlers) events.on(event, handler)
+    // Liveness for the launcher's independent guard (review finding: a killed supervisor delayed
+    // emergency Stop until deadline+15 min). A timer, not the poll loop, so operator prompts keep it fresh.
+    const beat = () => { try { writeFileSync(join(outDir, 'heartbeat'), String(Date.now())) } catch { /* guard treats a stale beat as dead */ } }
+    beat()
+    const heartbeat = setInterval(beat, 10_000)
+    heartbeat.unref?.()
     try {
       let reason = 'emergency-stop'
       let runStatus = 0
@@ -309,6 +316,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       output(logMode ? 'PASS SALAD_STEP3_LOG_ATTESTED_SYNTHETIC' : 'PASS SALAD_STEP3_PROBE')
       return 0
     } finally {
+      clearInterval(heartbeat)
       for (const [event, handler] of handlers) events.removeListener(event, handler)
     }
 

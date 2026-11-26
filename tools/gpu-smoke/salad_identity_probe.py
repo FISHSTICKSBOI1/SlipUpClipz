@@ -147,11 +147,16 @@ def select_key(body, kid):
         keys = decode_object(body).get('keys')
         if not isinstance(keys, list):
             raise ValueError
-        matches = [key for key in keys if isinstance(key, dict) and key.get('kid') == kid]
+        # ES256 compatibility first (RFC 7517 allows the same kid on keys of different types),
+        # then require exactly one compatible key for this kid.
+        compatible = [key for key in keys if isinstance(key, dict) and key.get('kty') == 'EC'
+                      and key.get('crv') == 'P-256' and key.get('alg') in (None, 'ES256')
+                      and key.get('use') in (None, 'sig')]
+        matches = [key for key in compatible if key.get('kid') == kid]
         if not matches:
             raise ProbeError('unknown_kid')
         key, = matches
-        if key.get('kty') != 'EC' or key.get('crv') != 'P-256' or 'd' in key:
+        if 'd' in key:
             raise ValueError
         x, y = (decode_segment(key.get(name)) for name in ('x', 'y'))
         if len(x) != 32 or len(y) != 32:
@@ -159,6 +164,11 @@ def select_key(body, kid):
         return int.from_bytes(x, 'big'), int.from_bytes(y, 'big')
     except (ValueError, RecursionError):
         raise ProbeError('invalid_jwks') from None
+
+
+SHORT_NAME = re.compile(r'[A-Za-z0-9]{1,16}')
+KID = re.compile(r'[A-Za-z0-9_-]{1,64}')
+CLAIM_NAME = re.compile(r'[a-z0-9_]{1,40}')
 
 
 def safe_string(value):
@@ -178,10 +188,14 @@ def redacted_report(header, claims):
     lifetime = None
     if 'exp' in values and 'iat' in values:
         lifetime = values['exp'] - values['iat']
+    # Diagnostic fields are token-controlled: keep them to tight fixed shapes (review finding).
+    header_out = {name: header[name] for name in ('alg', 'typ')
+                  if isinstance(header.get(name), str) and SHORT_NAME.fullmatch(header[name])}
+    if isinstance(header.get('kid'), str) and KID.fullmatch(header['kid']):
+        header_out['kid'] = header['kid']
     return {
-        'header': {name: header[name] for name in ('alg', 'kid', 'typ')
-                   if safe_string(header.get(name))},
-        'claim_names': sorted(claims),
+        'header': header_out,
+        'claim_names': sorted(name for name in claims if CLAIM_NAME.fullmatch(name))[:32],
         'claims': values,
         'signature_valid': True,
         'lifetime_seconds': lifetime,

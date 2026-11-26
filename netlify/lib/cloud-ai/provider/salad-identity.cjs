@@ -39,10 +39,12 @@ function createSaladIdentityVerifier({ jwks, jose, expected, now = Date.now }) {
       if (header.alg !== 'ES256' || typeof header.kid !== 'string' || header.kid.length === 0 ||
           forbiddenHeaders.some(name => Object.hasOwn(header, name))) throw denied()
 
-      const matchingKeys = jwks.keys.filter(key => key?.kid === header.kid)
+      // ES256-compatible keys first (the same kid may label keys of other types), then require one.
+      const matchingKeys = jwks.keys.filter(key => key?.kty === 'EC' && key.crv === 'P-256' &&
+        (key.alg === undefined || key.alg === 'ES256') && (key.use === undefined || key.use === 'sig') &&
+        key.kid === header.kid)
       const [key] = matchingKeys
-      if (matchingKeys.length !== 1 || key.kty !== 'EC' || key.crv !== 'P-256' ||
-          Object.hasOwn(key, 'd')) throw denied()
+      if (matchingKeys.length !== 1 || Object.hasOwn(key, 'd')) throw denied()
 
       const { payload } = await jose.jwtVerify(token, jose.createLocalJWKSet({ keys: [key] }), {
         algorithms: ['ES256'],

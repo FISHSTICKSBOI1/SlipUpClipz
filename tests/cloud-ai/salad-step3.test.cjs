@@ -320,3 +320,10 @@ test('emergency-stop still stops and deletes when the receipt keys are unusable'
   assert.ok(f.state.output.some(line => line.startsWith('RETIRED_WITHOUT_RECEIPT')))
   assert.ok(f.state.output.includes('FAIL SALAD_STEP3 stage=receipt-keys http=0'))
 })
+
+test('supervisor writes a liveness heartbeat for the independent guard', async t => {
+  const f = await fixture(t)
+  assert.equal(await f.run(), 0)
+  const beat = Number(await readFile(join(f.outDir, 'heartbeat'), 'utf8'))
+  assert.ok(Number.isSafeInteger(beat) && beat > 0)
+})

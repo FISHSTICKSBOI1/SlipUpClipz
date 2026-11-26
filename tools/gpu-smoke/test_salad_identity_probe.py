@@ -199,3 +199,23 @@ class HostIntegrationTests(unittest.TestCase):
         self.assertTrue(identity_call.args[0][-1].endswith('salad_identity_probe.py'))
         self.assertEqual(fixture_call.args[0][-2:], ['fixture.py', '-q'])
         self.assertEqual(worker_call.args[0], wrapper)
+
+
+class ReviewHardeningTests(unittest.TestCase):
+    def test_same_kid_on_rsa_and_ec_selects_the_es256_key(self):
+        rsa = {'kty': 'RSA', 'kid': JWK['kid'], 'n': 'AQAB', 'e': 'AQAB'}
+        body = json.dumps({'keys': [rsa, JWK]}).encode()
+        self.assertEqual(len(identity.select_key(body, JWK['kid'])), 2)
+
+    def test_two_es256_keys_with_same_kid_are_rejected(self):
+        body = json.dumps({'keys': [JWK, dict(JWK)]}).encode()
+        with self.assertRaises(identity.ProbeError):
+            identity.select_key(body, JWK['kid'])
+
+    def test_token_controlled_diagnostics_are_shape_limited(self):
+        header = {'alg': 'ES256', 'typ': 'JWT', 'kid': 'k' * 65}
+        claims = {'iss': 'x', 'Bad-Name': 1, 'ok_name': 2, **{f'c{i}': i for i in range(40)}}
+        report = identity.redacted_report(header, claims)
+        self.assertNotIn('kid', report['header'])
+        self.assertNotIn('Bad-Name', report['claim_names'])
+        self.assertLessEqual(len(report['claim_names']), 32)

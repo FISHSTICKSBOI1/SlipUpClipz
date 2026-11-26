@@ -86,9 +86,22 @@ console.log('PREPARED '+dir)
         }
         'Emergency' { $code = Invoke-Supervisor 'emergency-stop' ([IO.Path]::Combine($run, 'emergency')) }
         'Guard' {
-            while ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -lt $GuardAtMs) { Start-Sleep -Seconds 10 }
+            # Fires at the absolute backstop OR as soon as the supervisor's heartbeat goes stale
+            # (killed/crashed supervisor), instead of waiting until deadline+15 min (review finding).
+            $beatFile = [IO.Path]::Combine($run, 'run', 'heartbeat')
+            $armedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $why = 'deadline'
+            while ($true) {
+                $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                if ($nowMs -ge $GuardAtMs) { break }
+                if ([IO.File]::Exists($beatFile)) {
+                    $beat = 0L
+                    if ([long]::TryParse([IO.File]::ReadAllText($beatFile).Trim(), [ref]$beat) -and ($nowMs - $beat) -gt 90000) { $why = 'stale-heartbeat'; break }
+                } elseif (($nowMs - $armedAt) -gt 180000) { $why = 'no-heartbeat'; break }
+                Start-Sleep -Seconds 10
+            }
             $code = Invoke-Supervisor 'emergency-stop' ([IO.Path]::Combine($run, 'guard'))
-            [IO.File]::WriteAllText([IO.Path]::Combine($run, 'guard-result.txt'), "guard exit $code")
+            [IO.File]::WriteAllText([IO.Path]::Combine($run, 'guard-result.txt'), "guard reason $why exit $code")
         }
     }
 } catch {
