@@ -314,3 +314,31 @@ Order matters: each step answers the next step's open question for the least mon
   - Run locally, the entry point printed the capability line and `{"salad_identity": {"error": "imds_fetch_failed"}}` (expected off Salad) and exited with 78.
 - **Not verified:** the in-image Python version wasn't read directly. The code needs 3.8 or later, and the image's PyTorch/Qwen stack implies at least 3.9. The image hasn't run on Linux or Salad.
 - **Next (step 2, needs operator approval):** push this exact manifest to the private `ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f…` and pin it as `target.image` in the pilot configuration. Then create the stopped group and run the watchdog Stop/retirement rehearsal.
+
+## Step 2 runbook — private image push and $0 stopped-group Stop/retirement rehearsal (prepared 2026-11-26, NOT authorized)
+
+### Billing evidence (Salad docs, read 2026-11-26)
+- "billed based on the time container group instances are running" and "No charges are incurred while your container group is allocating or downloading" ([billing](https://docs.salad.com/container-engine/explanation/billing-pricing/billing)). "You are only charged for an instance once it reaches Running state" ([deployment lifecycle](https://docs.salad.com/container-engine/explanation/container-groups/deployment-lifecycle)).
+- **Not stated by Salad:** whether a stopped group with zero instances is free (implied, not explicit); whether `Stopping` instances are billed; whether DELETE has prerequisites or charges ([delete](https://docs.salad.com/reference/saladcloud-api/container-groups/delete-container-group) returns 202 with no listed precondition); and whether a group created with `autostart_policy: false` pulls the image in `pending`. Step 2 never starts the group, so no instance should reach Running. Confirm the credit balance is unchanged afterwards.
+
+### Tooling gaps (must exist before step 2 can run)
+Delegate these to Codex as **one** task, T-009, offline, with tests against local fakes only:
+1. **Digest-preserving push** `tools/gpu-smoke/push_oci_layout.py`. No push tool is installed (no skopeo, crane, oras or regctl), and `docker push` may recompress layers. Use the stdlib OCI distribution API: HEAD each blob, POST then PUT monolithic or chunked uploads, PUT the manifest by digest. Push only the manifest `sha256:8f40c20f…` from `salad-identity-probe-oci`, to `ghcr.io/fishsticksboi1/slipupclipz-salad-pilot`. Take the **write:packages** publisher credential from its existing DPAPI record through a masked prompt or DPAPI decryption in-process; never as an argument, environment variable or log line. Afterwards GET the manifest and require the identical digest.
+2. **Exact group create** `tools/desktop-cloud-preview/salad-pilot-group.cjs create|read`. Build exactly the shape `salad-shared.cjs` `matches()` accepts: one replica, RTX 3090 class `a5db5c50-…`, `priority: high`, `autostart_policy: false`, `restart_policy: never`, no networking, queue or autoscaling, `image_caching: true`, 4 vCPU / 16 GiB / 50 GiB, no environment variables, the full argv command `["/opt/qwen/venv/bin/python","-B","/opt/qwen/salad_host_preflight.py"]` (Salad's command replaces ENTRYPOINT), and `registry_authentication` with the **read:packages** reader credential only. Name `slipupclipz-cloud-desktop-<suffix>`. After create, require `read` to return `stopped` with zero instances, then run the full `matches()` check.
+3. **Watchdog rehearsal runner** `tools/desktop-cloud-preview/salad-watchdog-rehearsal.cjs`. A separate process holding the **dedicated watchdog Salad key** (DPAPI, its own record, never the controller key). Sequence: Stop (accept 202 only as an acknowledgement); require **two fresh reads**, at least 15 s apart, showing `stopped` and empty `/instances` with all four counts zero; DELETE; require GET to return 404 twice; then sign the `salad-retirement.cjs` Ed25519 receipt for the exact group UUID, name, image, lease and deadline, and verify it with the public key. A 202, empty inventory or HTTP error alone never counts as retirement.
+
+### Operator sequence (after T-009 is reviewed and you approve step 2)
+1. **Preflight ($0):** read-only Salad check of credits, replicas in use and an RTX 3090 High quote. Record them.
+2. **Push:** `python tools/gpu-smoke/push_oci_layout.py …` (exact command fixed by T-009). Expect `PASS pushed manifest sha256:8f40c20f…` and `PASS registry returned identical digest`.
+3. **Private check:** an anonymous manifest GET must return 401 or 403, and a GET with the reader credential must return the exact digest. In GitHub → Packages, confirm the package visibility is **Private**.
+4. **Create stopped group:** `node tools/desktop-cloud-preview/salad-pilot-group.cjs create`. Expect `stopped`, 0 instances and `PASS exact pilot configuration`. **Abort and go to step 6** if any instance appears or the state isn't stopped.
+5. **Wait about 5 minutes** and read again. The state must still be stopped with 0 instances. The image pull may show as `pending` first; that's free per the docs.
+6. **Watchdog Stop/retire:** `node tools/desktop-cloud-preview/salad-watchdog-rehearsal.cjs` in its own console. Expect two `PASS stopped and empty` reads, `PASS group absent (404) twice` and `PASS retirement receipt verified`.
+7. **Post-check:** the Salad dashboard shows no group and the credit balance is unchanged. Record both. The pushed image stays private for steps 3 and 4.
+
+### Manual fallback
+If any tool fails while a group exists: Salad portal → Container Groups → exact name → **Stop**, wait for stopped and zero instances, then **Delete**, and record it. Don't retry creation automatically.
+
+### What step 2 proves and doesn't
+- **Proves:** private, digest-preserving image delivery; that Salad accepts the exact restricted configuration; and that the independent watchdog credential can Stop, confirm empty, delete and sign retirement for the exact group.
+- **Doesn't prove:** Stop/retirement on a **running** instance, IMDS, cgroup or CUDA. Those are step 3 ($0.05–$0.10, separate approval).
