@@ -10,3 +10,4 @@ File locks live in `.agents/locks.json` (`owner`: claude | codex). Release locks
 | T-003 | operator | open | — | — | Auth0: revoke auto-created M2M test app grant on pilot API; confirm subjects; run Auth0 sign-in rehearsal |
 | T-004 | claude | done | write | Invoke-CloudAiPilotAuth0Rehearsal.ps1 | Keep window open, trim inputs, .NET paths; dummy prompts + callback listener verified |
 | T-005 | codex | done | write | mTLS + tunnel launchers | Prep second-user Auth0 + Access/mTLS rehearsal; Claude reviewed diff, reran offline checks (both exit 0) |
+| T-006 | codex | done | write | salad-identity.cjs + test | Offline Salad IMDS JWT verifier, contract marked ASSUMED; Claude reviewed, 26/26 pass |

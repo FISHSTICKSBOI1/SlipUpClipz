@@ -252,3 +252,40 @@ Run from `tools/desktop-cloud-preview` in private Windows PowerShell consoles, b
 5. Press Enter in the connector window and confirm `PASS temporary connector stopped`.
 
 **Abort** on any missing PASS, any nonzero exit, an expired token, or a connector that won't stop. Don't retry in a loop. This proves only the Access service-auth and inner mTLS path from this machine. It doesn't prove worker enrollment or a second-machine client.
+
+## Live Cloudflare Access/mTLS checkpoint (2026-11-26)
+
+The operator ran the runbook above with the real connector, the Access service token and the pilot worker certificates (operator-reported output):
+```
+PASS Cloudflare rejected an anonymous upgrade before it reached the origin
+PASS trusted worker mTLS reached the exact origin pin through raw TCP
+PASS origin rejected a client without a certificate
+PASS origin rejected the revoked worker certificate
+Rehearsal finished with exit code 0.
+```
+- **Connector shutdown, checked independently by Claude afterwards:** no `cloudflared` process running, no listeners on 127.0.0.1 ports 45485–45487, and no leftover `connector-*.yml` in the pilot directory.
+- **Proves:** a client without the Access service token was denied at the Cloudflare edge; inner TLS reached the Windows origin end-to-end, not terminated by Cloudflare; the origin pins the worker certificate and rejects a missing or revoked one.
+- **Doesn't prove:** worker enrollment from a Salad instance, a client on a second machine, or behavior after the service token expires (7:46 PM today). The rehearsal certificates are rehearsal-only. Revoke or delete the service token once it's no longer needed.
+
+## T-006 — offline Salad identity verifier (Codex, reviewed by Claude)
+- New `netlify/lib/cloud-ai/provider/salad-identity.cjs` implements `createSaladIdentityVerifier({ jwks, jose, expected, now })`, the `verifyIdentity` port for `pilot-enrollment.cjs`. It accepts only ES256 with P-256 keys from caller-supplied JWKS, requires a single matching `kid`, rejects `jku`/`jwk`/`x5u`/`crit` headers, allows zero clock tolerance and a lifetime of at most 15 minutes, and requires exact organization, project, group and instance. It never returns the token. It isn't wired into any server and makes no network calls.
+- Every claim name, the issuer and the audience sit in one `ASSUMED_CONTRACT` object. **These are unconfirmed.** Correct them from the probe below or from Salad's answer.
+- Tests (`tests/cloud-ai/salad-identity.test.cjs`) skipped in Codex's sandbox. Claude ran them with `CLOUD_AI_PILOT_DEPENDENCIES` set to the pilot dependencies folder: **26 passed, 0 failed.**
+- Still open, unchanged: a bearer IMDS JWT alone doesn't bind the worker's locally generated key to the instance. `pilot-enrollment.cjs` signs the challenge with the proof key, but anything inside the container that can fetch IMDS could complete enrollment. That's acceptable for the synthetic pilot, which runs only our own image and code. It stays a customer-launch question for Salad.
+
+## Next minimum-cost plan for the remaining gates (Claude, 2026-11-26)
+
+Order matters: each step answers the next step's open question for the least money. Nothing below is authorized yet.
+
+| Step | Cost | Approval needed | Purpose |
+|---|---|---|---|
+| **0. Private hosted audio: no new infrastructure** | $0 | none | For the pilot, generated WAVs travel worker → existing mTLS channel through the tunnel → Windows supervisor → the **local encrypted broker** (already built and tested) → desktop on loopback. R2 isn't needed for the pilot, so drop it from the pilot path and keep it for later hosted production. |
+| **1. Probe image ready for one run** (Codex, offline) | $0 | none | Extend the existing probe derivative (`salad-host-preflight-oci`) so that, before exiting: (a) it fetches the IMDS JWT and prints only the header `alg`/`kid` and the claim names, plus the non-secret organization/project/group/machine IDs, never the token; (b) it verifies the JWT against Salad's published JWKS using `salad-identity.cjs`; (c) it reports cgroup v2 delegation and `nvidia-smi` compute-process visibility; (d) **optional:** it runs `cloudflared access tcp` with the rehearsal service token and completes the mTLS handshake to the Windows origin. Option (d) puts the Access token and a rehearsal certificate in the container, which is why it's optional and needs a separate decision. |
+| **2. Stop/retirement on a never-started group** | $0 (compute isn't billed while stopped; verify on the Salad pricing page first) | Yes: a Salad provider mutation, and pushing the probe image to private GHCR | Create the exact pilot group stopped with `autostart_policy=false`, then have the **Windows watchdog** issue Stop, confirm zero instances, revoke the generation, delete or retire the group and confirm absence. This proves the independent Stop/retirement path without paying for a GPU. |
+| **3. One supervised probe allocation** | about $0.05–$0.10 (RTX 3090 High at $0.20/hour, 15–30 minute hard cap; refresh the quote first) | Yes: GPU spend | Same group, started once with the absolute deadline armed. It answers Josh's three questions empirically (IMDS claims, cgroup delegation, CUDA visibility) and repeats the Stop/retirement proof on a **running** instance. No model, no inference, no audio. |
+| **4. First synthetic generation** | about $0.10 at the 30-minute cap | Yes: separate approval after step 3 passes | The verified worker image runs Qwen3-TTS 0.6B with unchanged settings. One synthetic job with test credit goes through the tunnel and mTLS, and the WAV is delivered through the local broker and played. Then cross-account denial and observed Stop/retirement. |
+
+### Delegation and usage
+- With Codex at about 94% of its weekly limit, only **step 1** goes to Codex now: one bounded, offline task. Claude reviews it and reruns the tests outside the sandbox. Steps 2–4 are supervised operator runs; Claude prepares the runbooks and reviews the evidence.
+- Send the Josh questions in parallel. Step 3's results will reduce them to confirmations rather than open questions.
+- Security requirements are unchanged: exact-group binding, the watchdog's independent credentials and signed receipt, a 30-minute absolute deadline, no automatic retries, no real customer audio, and per-job cgroup/CUDA proofs deferred **only** for the synthetic pilot.
