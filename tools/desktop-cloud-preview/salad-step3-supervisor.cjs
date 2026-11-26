@@ -68,8 +68,10 @@ function sanitizedLog(line, key) {
 
 function validate({ action, group, groupId, leaseId, maxMinutes }) {
   if (!['run', 'emergency-stop'].includes(action) || !groupName.test(group ?? '') || !uuid.test(groupId ?? '') ||
-      // Max 12 min: the step3 container sleeps 900 s, so Stop always precedes its (undocumented) exit path.
-      !uuid.test(leaseId ?? '') || !Number.isInteger(maxMinutes) || maxMinutes < 5 || maxMinutes > 12) {
+      // Max 22 min from Start. The container's 900 s sleep begins only after the image download
+      // (7-10 min live) and probe/enrollment, so Stop still precedes its (undocumented) exit path.
+      // Download time is unbilled; the step 3 launcher keeps its own tighter 12 min limit.
+      !uuid.test(leaseId ?? '') || !Number.isInteger(maxMinutes) || maxMinutes < 5 || maxMinutes > 22) {
     throw Error('setup')
   }
 }

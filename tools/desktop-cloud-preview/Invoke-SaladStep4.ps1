@@ -3,8 +3,8 @@
 # ControlHost is a local readiness session. Close it before Run, which owns its own listeners.
 param(
     [Parameter(Mandatory)][ValidateSet('Prepare','Push','Create','ControlHost','Run','Emergency','Guard')][string]$Phase,
-    [ValidateRange(5,12)][int]$MaxMinutes = 12,
-    [ValidateRange(3,8)][int]$StartupMinutes = 8,
+    [ValidateRange(5,22)][int]$MaxMinutes = 20,
+    [ValidateRange(3,18)][int]$StartupMinutes = 16,
     [string]$TlsDirectory,
     [string]$EnrollHost = 'cloud-ai-pilot-enroll.slipupclipz.com',
     [string]$WorkerHost = 'cloud-ai-pilot.slipupclipz.com',
@@ -25,8 +25,9 @@ $groupTool = [IO.Path]::Combine($PSScriptRoot, 'salad-pilot-group.cjs')
 $code = 1
 
 function Assert-PrivateDirectory([string]$Path) {
+    # .NET instead of Get-Acl: the Security module failed to autoload in the operator console (HANDOFF).
     $directory = Get-Item -LiteralPath $Path
-    $acl = Get-Acl -LiteralPath $Path
+    $acl = ([IO.DirectoryInfo]::new($directory.FullName)).GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     if (!$directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |

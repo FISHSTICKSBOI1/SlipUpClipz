@@ -265,7 +265,9 @@ function listen(start) {
 }
 
 function prepare(root, tlsDirectory, enrollHost, workerHost, minutes) {
-  if (!Number.isInteger(minutes) || minutes < 3 || minutes > 8) throw Error('startup minutes')
+  // Live step 3 runs spent 7-10 min downloading the image (unbilled) before the container started,
+  // so the enrollment window must cover the download. Up to 18 min; deadline = startup + 2 min.
+  if (!Number.isInteger(minutes) || minutes < 3 || minutes > 18) throw Error('startup minutes')
   const tlsDir = realpathSync(tlsDirectory)
   const now = Date.now()
   const params = { group: 'slipupclipz-cloud-desktop-synthetic-step4-' + randomBytes(3).toString('hex'), leaseId: randomUUID(),
