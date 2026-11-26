@@ -560,3 +560,21 @@ Run 2 = push v3, create the stopped group, one `-Phase Run -MaxMinutes 12`. That
 - **After the run:** group 404; the project lists only the three older stopped groups; the run 2 guard was stopped after checking its command line and confirmed gone. The instance **never reached Running**, so the **cost is about $0** (download isn't billed).
 - **Lesson:** don't present emergency or other mutating commands as runnable code blocks while a run is in progress; point to the runbook instead.
 - **No probe evidence from run 2.** The v3 diagnosis of the IMDS failure is still pending. **Next:** run 3 with the same v3 image needs fresh `step3` params (move `step3` to `step3-run2` first) and **operator approval**.
+
+## Step 3 run 3 — PASS; IMDS token endpoint returns HTTP 500 (2026-11-26)
+- **Group** `slipupclipz-cloud-desktop-step3-de4905`, ID `75ae6bcb-7764-4012-86a1-4b7533a28937`, created from the saved DPAPI records: `PASS SALAD_PILOT_GROUP` after the usual brief pending state. Image v3 `ca770035...`.
+- **Run** `-MaxMinutes 12`: guard armed (pid 16040), then `CAPTURED identity`, `CAPTURED capability`, `PASS SALAD_STEP3_PROBE`, then **`GUARD disarmed (supervisor passed)`**. That confirms the launcher fix from run 1. Exit 0.
+- **Evidence** (`step3\run\evidence.json`): reason `captured`; first Running 19:32:26Z, ended 19:32:56Z (about **30 s Running**, ≈ $0.002); 1 Stop attempt; elapsed 625 s, mostly the image download, which isn't billed.
+  - **Identity:** `imds_fetch_failed_http_500`. The IMDS endpoint is **reachable**, and `GET /v1/token` with `Metadata: true` returns a **server error**. It isn't a network block (that would show as refused, timeout or an OS errno), and it isn't a missing or forbidden header (403/404).
+  - **Capability:** the same as run 1. Non-root, no cgroup v2 visible, `nvidia-smi` inventory available, cgroup root not writable.
+- **Independent verification:** group 404; the project lists only the three older stopped groups; `receipt.json` verifies and an altered deadline is rejected; the rehearsal private key was deleted; no step 3 processes remain except the operator's idle run 2 emergency window (pid 32836, waiting for Enter).
+
+### Step 3 conclusions
+1. **Supervised lifecycle proven on real hardware.** Start once → capture → Stop → drain → delete → absence twice → signed receipt. Run 1 and run 3 each took about 30 s of billed time. The emergency path was proven in run 2. The guard arms before Start and disarms automatically on PASS.
+2. **Isolation:** inside a Salad container there's **no cgroup v2**, so per-job `cgroup.kill` delegation is impossible there. GPU process inventory is visible, but only as the worker's own report. That fits the synthetic-pilot deferral; for real customer audio it's a gate Salad can't currently meet in-container.
+3. **Identity:** Salad's workload-identity token endpoint currently answers **500** in our containers, so IMDS-based worker enrollment **cannot work today**. The claim contract (`ASSUMED_CONTRACT`) is still unverified.
+
+### Next exact action (needs operator decision; no further GPU runs planned)
+- Ask Josh: *"Inside our container, `GET http://169.254.169.254/v1/token` with `Metadata: true` returns HTTP 500 (two clean runs, RTX 3090 High, org `slipupclipz`). Is workload identity enabled for our organization, or does it need a setting or feature flag? What claims, `alg`, audience and lifetime does it issue? Is cgroup v2 delegation available in any configuration?"*
+- Fallback if Salad can't provide identity: an operator-approved, one-time, short-lived enrollment secret delivered at Start through Salad's environment variables. That's weaker, because the secret is visible to the provider and to anyone with project access. It's an architecture decision for the owner.
+- Billed this session: about $0.004 in total across runs 1 and 3 (run 2 never reached Running). Confirm against the portal balance (start $49.87).
