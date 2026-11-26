@@ -6,6 +6,7 @@ import hmac
 import json
 import os
 import re
+import sys
 
 from salad_identity_probe import G, N, multiply_point
 
@@ -54,7 +55,7 @@ def _sign(private_scalar, message):
 
 
 class SaladEnrollmentKey:
-    """Generate a worker-held key and expose only its public key and proofs."""
+    """Keep the signing key in memory and load it into TLS through Linux memfd."""
 
     __slots__ = ('__scalar', '__public_key', '__fingerprint')
 
@@ -86,6 +87,27 @@ class SaladEnrollmentKey:
             raise ValueError('lease must be a lowercase UUID')
         return json.dumps({'slipup_enrollment_key': self.fingerprint, 'lease': lease, 'v': 1},
                           separators=(',', ':'))
+
+    def load_tls_certificate(self, context, certificate_chain):
+        if sys.platform != 'linux' or not hasattr(os, 'memfd_create'):
+            raise OSError('enrollment_memfd_unavailable')
+        key_fd = os.memfd_create('slipup-worker-key', os.MFD_CLOEXEC)
+        try:
+            cert_fd = os.memfd_create('slipup-worker-cert', os.MFD_CLOEXEC)
+            try:
+                # SEC1 ECPrivateKey with named-curve parameters for prime256v1.
+                der = (bytes.fromhex('30310201010420') + self.__scalar.to_bytes(32, 'big')
+                       + bytes.fromhex('a00a06082a8648ce3d030107'))
+                pem = (b'-----BEGIN EC PRIVATE KEY-----\n' + base64.encodebytes(der)
+                       + b'-----END EC PRIVATE KEY-----\n')
+                chain = certificate_chain.encode('ascii')
+                if os.write(key_fd, pem) != len(pem) or os.write(cert_fd, chain) != len(chain):
+                    raise OSError('enrollment_memfd_write_failed')
+                context.load_cert_chain(f'/proc/self/fd/{cert_fd}', f'/proc/self/fd/{key_fd}')
+            finally:
+                os.close(cert_fd)
+        finally:
+            os.close(key_fd)
 
     def prove(self, binding, nonce, evidence):
         """Return the base64url signature for the binding, challenge, and evidence."""

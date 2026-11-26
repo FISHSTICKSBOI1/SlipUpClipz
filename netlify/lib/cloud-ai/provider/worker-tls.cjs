@@ -5,6 +5,7 @@ const { TLSSocket, createSecureContext } = require('node:tls')
 const { createHash } = require('node:crypto')
 const { error } = require('./protocol.cjs')
 const { createController } = require('./controller.cjs')
+const { createPilotEnrollmentRoute } = require('./pilot-enrollment-route.cjs')
 
 const ROUTE = '/internal/cloud-ai/worker'
 const PILOT_ROUTE = /^\/internal\/cloud-ai\/pilot\/(assignment|(?:reference|result)\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/
@@ -14,6 +15,17 @@ const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4})
 function credentials(tls) {
   if (!tls?.key || !tls.cert || !tls.ca) throw error('controller_configuration')
   return {key:tls.key,cert:tls.cert,ca:tls.ca,minVersion:'TLSv1.3',rejectUnauthorized:true}
+}
+
+function createWorkerEnrollmentListener({tls, ...options}) {
+  const handle = createPilotEnrollmentRoute(options)
+  const server = https.createServer({...credentials(tls), requestCert:false,
+    headersTimeout:5000, requestTimeout:5000, handshakeTimeout:5000,
+    connectionsCheckingInterval:1000, keepAliveTimeout:1000}, handle)
+  return Object.freeze({
+    listen: (port, callback) => server.listen(port, '127.0.0.1', callback),
+    close: callback => server.close(callback),
+  })
 }
 
 // Resolve only active pins from a trusted inventory, on every request including
@@ -167,4 +179,4 @@ function createWorkerTlsTransport({tls, origin}) {
   })
 }
 
-module.exports = {createWorkerTlsServer,createWorkerTlsTransport}
+module.exports = {createWorkerTlsServer,createWorkerTlsTransport,createWorkerEnrollmentListener}
