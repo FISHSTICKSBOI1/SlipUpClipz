@@ -171,11 +171,15 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
     const readerIndex = options.indexOf('--reader-dpapi')
     const dpapi = readerIndex >= 0
     const [, readerRecord] = dpapi ? options.splice(readerIndex, 2) : []
-    if ((dpapi && !readerRecord) || !['step2', 'step3'].includes(profile) ||
+    // Optional: the saved Salad management record instead of the masked prompt (exact file name enforced).
+    const managementIndex = options.indexOf('--management-dpapi')
+    const [, managementRecord] = managementIndex >= 0 ? options.splice(managementIndex, 2) : []
+    if ((managementIndex >= 0 && !managementRecord) || (dpapi && !readerRecord) || !['step2', 'step3'].includes(profile) ||
         options.length !== (profile === 'step2' ? 1 : 0)) throw Error('usage')
     const probes = profile === 'step2' ? JSON.parse(await readFile(options[0], 'utf8')) : undefined
     approvedGroup(profile, probes)
-    const key = await prompt('Salad management key: ')
+    const key = managementRecord ? readDpapiSecret(managementRecord, 'salad-pilot-api-key.dpapi')
+      : await prompt('Salad management key: ')
     const reader = action !== 'create' ? undefined : dpapi ? readReader(readerRecord) : {
       username: await prompt('GHCR reader username: '), password: await prompt('GHCR read-only token: '),
     }
