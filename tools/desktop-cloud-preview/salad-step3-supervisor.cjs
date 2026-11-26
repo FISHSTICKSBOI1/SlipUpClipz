@@ -38,7 +38,8 @@ function sanitizedLog(line, key) {
   const safe = value => typeof value === 'string' && safeString.test(value) && !value.includes(key)
   if (Object.hasOwn(raw, 'error')) {
     return Object.keys(raw).length === 1 && typeof raw.error === 'string' &&
-      /^[a-z_]{1,40}$/.test(raw.error) && !raw.error.includes(key)
+      // Digits allowed for the probe's sanitized causes (e.g. imds_fetch_failed_http_403, _os_101).
+      /^[a-z0-9_]{1,48}$/.test(raw.error) && !raw.error.includes(key)
       ? { identity: { salad_identity: { error: raw.error } } } : {}
   }
   if (!object(raw.header) || !object(raw.claims) || !Array.isArray(raw.claim_names) ||

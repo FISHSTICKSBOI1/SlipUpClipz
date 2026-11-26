@@ -521,3 +521,34 @@ One RTX 3090 High replica, `MAX_MINUTES=10`. Billed time is Running only; downlo
 
 ### Approval needed next
 One combined go-ahead for: (a) **pushing v2** to the private GHCR package; (b) **creating** the stopped step 3 group; (c) **one Run** (Start) of one RTX 3090 High replica with `MAX_MINUTES=10`, estimated $0.01-$0.09.
+
+## Step 3 run 1 — supervised RTX 3090 identity probe (2026-11-26, approved and executed)
+
+### What ran
+- **Quote** (read-only, watchdog key): RTX 3090 (24 GB) High **$0.200/h**. Groups before the run: only the three older stopped benchmark groups.
+- **Push v2** (`sha256:e3d2fc21...`) with the saved publisher record: `PASS OCI_PUSH`. Only the new layer, config and manifest were sent.
+- **Create** with the saved **management** record (new `--management-dpapi`, commit `68561f27`): group `slipupclipz-cloud-desktop-step3-d1380d`, ID `a6cf2d98-2683-49ac-a498-0c1ec6d5b99f`. The immediate verify failed only because the group was still `pending` (`pending_change=true`); a field-name-only diff showed every configuration field matched. After about 1 min it settled at stopped with `pending_change=false`, and `read --profile step3` printed `PASS SALAD_PILOT_GROUP`.
+- **Run:** `Invoke-SaladStep3.ps1 -Phase Run -MaxMinutes 10`. The guard was armed first (pid 28184), then the supervisor started the group once.
+
+### Evidence (`step3-run1\run\evidence.json`, sanitized)
+- Timeline: Start → `deploying` with 1 instance (Creating: image download, **not billed**) for about **7 min** → `running` for about **30 s** → Stop (first attempt) → stopped and empty twice, 15 s apart → DELETE → 404, then 404 again 5 s later → receipt. Elapsed **491.6 s**. End reason **`captured`**. Instance `e5262c7c-...`, machine `add64e4b-...`, both recorded; no reallocation.
+- **Capability line:** `non_root: true`, `cgroup_v2_visible: false`, `cgroup_root_writable_by_probe: false`, `instance_compute_inventory_available: true`, `independent_execution_fencing_verified: false`.
+  - **Answers part of the Josh questions:** the container sees **no cgroup v2 hierarchy**, so per-job cgroup delegation/`cgroup.kill` isn't available inside a Salad container. `nvidia-smi` compute-process inventory **is** available in-container. That's worker-reported only, not independent CUDA-release proof.
+- **Identity line:** `{"error": "imds_fetch_failed"}`. The probe couldn't get the IMDS token, and v2 didn't record why.
+- **Cost:** about 30 s at Running ≈ **$0.002** (download time isn't billed). Confirm the balance against $49.87 in the portal.
+
+### Independent verification (Claude)
+- Fresh GET of the step 3 group: **404**. Project inventory shows only the three older stopped groups.
+- `receipt.json` verifies with the rehearsal public key; the same receipt with an altered lease is rejected.
+- The guard (pid 28184, command line confirmed as `Invoke-SaladStep3.ps1 -Phase Guard`) was stopped after verification. The rehearsal private key was deleted.
+
+### Defects found and fixed
+1. **The launcher didn't disarm the guard.** `Invoke-Supervisor` let node's stdout become part of the function's return value, so `$code` was `Object[]`: "GUARD left armed", and no PHASE lines printed. Fix: pipe node to `Out-Host` and return `[int]$LASTEXITCODE`. Checked with a stand-in node command (returns Int32 0, lines visible); parse errors 0.
+2. **The IMDS failure cause was invisible.** `fetch()` now raises sanitized codes: `imds_fetch_failed_http_<status>`, `_timeout`, `_refused`, `_os_<errno>`, `_too_large`. It never includes the response text, address or message. The supervisor's error filter now allows digits (`^[a-z0-9_]{1,48}$`). Probe tests: 15 OK, including 403/404 status-only reporting and refused-connection classification. Step 3 tests 15/15; step 2 tests 9/9; push tests OK.
+- **Probe v3** was rebuilt locally and reproducibly: **`sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9`** (new layer 4,356 bytes). It's pinned in the `step3` profile and the push allowlist. **Not pushed.**
+
+### Prepared for run 2 (local only)
+Run 1's artifacts were moved, not deleted, to `cloud-ai-pilot-control\step3-run1\`. Fresh `step3\params.json`: group **`slipupclipz-cloud-desktop-step3-3e0c57`**, lease `e3a13b43-b1a1-4e2d-9240-6e19329f1141`, new Ed25519 rehearsal key pair.
+
+### Next exact action (needs operator approval)
+Run 2 = push v3, create the stopped group, one `-Phase Run -MaxMinutes 12`. That's 12 rather than 10, because the image download took about 7 min and ate into the 10-minute window; download time isn't billed. Expected cost ≈ $0.002-0.02; worst case about $0.10. It answers *why* IMDS failed (HTTP status or network-error class) and, if the token is obtainable, its claims, so `ASSUMED_CONTRACT` can be corrected.

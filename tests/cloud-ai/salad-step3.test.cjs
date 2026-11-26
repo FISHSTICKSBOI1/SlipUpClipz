@@ -298,7 +298,7 @@ test('Step 3 group creation uses only the pinned profile and the reader record',
   assert.equal(await pilotCli(['create', group, '--profile', 'step3', '--reader-dpapi', 'fixture-record'], deps), 0)
   const { body } = f.state.calls[0]
   assert.deepEqual(body.container.command, ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_host_preflight.py; exec sleep 900'])
-  assert.equal(body.container.image, 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:e3d2fc21f227ab0d0deb099e46e08daa723313c21a0fe12f28906af076d82cb0')
+  assert.equal(body.container.image, 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9')
   for (const [type, exit] of [['startup', 0], ['readiness', 1], ['liveness', 0]]) {
     assert.deepEqual(body[type + '_probe'], {
       exec: { command: ['/bin/sh', '-c', 'exit ' + exit] }, initial_delay_seconds: 0, period_seconds: 10,

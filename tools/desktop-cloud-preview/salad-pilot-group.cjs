@@ -17,7 +17,7 @@ const credential = /^[\x21-\x7e]{1,512}$/
 const profiles = {
   step2: { image, command: ['/opt/qwen/venv/bin/python', '-B', '/opt/qwen/salad_host_preflight.py'] },
   step3: {
-    image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:e3d2fc21f227ab0d0deb099e46e08daa723313c21a0fe12f28906af076d82cb0',
+    image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9',
     command: ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_host_preflight.py; exec sleep 900'],
     startup_probe: step3Probe(0),
     readiness_probe: step3Probe(1),

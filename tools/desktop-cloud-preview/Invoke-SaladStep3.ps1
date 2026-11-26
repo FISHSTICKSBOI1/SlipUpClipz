@@ -32,8 +32,10 @@ function Invoke-Supervisor([string]$Action, [string]$OutDir) {
     [void][IO.Directory]::CreateDirectory($OutDir)
     & node $supervisor $Action $p.group (Get-GroupId) $p.leaseId ([string]$MaxMinutes) `
         ([IO.Path]::Combine($run, 'retirement-private.pem')) ([IO.Path]::Combine($run, 'retirement-public.pem')) `
-        $OutDir '--watchdog-dpapi' $watchdogRecord
-    return $LASTEXITCODE
+        $OutDir '--watchdog-dpapi' $watchdogRecord | Out-Host
+    # Out-Host keeps node's lines visible and out of the function's return value
+    # (bug in the first run: the return became Object[], so the guard was never disarmed).
+    return [int]$LASTEXITCODE
 }
 
 try {

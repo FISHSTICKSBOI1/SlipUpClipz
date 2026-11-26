@@ -53,14 +53,24 @@ def fetch(url, headers, error_code):
             connection.request('GET', path, headers=headers)
             with connection.getresponse() as response:
                 if response.status != 200:
-                    raise ProbeError(error_code)
+                    # Sanitized cause: the numeric status only (first step 3 run saw a bare imds_fetch_failed).
+                    raise ProbeError(f'{error_code}_http_{int(response.status)}')
                 body = response.read(MAX_RESPONSE_BYTES + 1)
                 if len(body) > MAX_RESPONSE_BYTES:
-                    raise ProbeError(error_code)
+                    raise ProbeError(f'{error_code}_too_large')
                 return body
         finally:
             connection.close()
-    except (OSError, ValueError, KeyError, http.client.HTTPException):
+    except ProbeError:
+        raise
+    except TimeoutError:
+        raise ProbeError(f'{error_code}_timeout') from None
+    except ConnectionRefusedError:
+        raise ProbeError(f'{error_code}_refused') from None
+    except OSError as error:
+        # errno number only, e.g. 101 network unreachable, 113 no route; never messages or addresses.
+        raise ProbeError(f'{error_code}_os_{int(error.errno or 0)}') from None
+    except (ValueError, KeyError, http.client.HTTPException):
         raise ProbeError(error_code) from None
 
 

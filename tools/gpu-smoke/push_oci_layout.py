@@ -18,10 +18,11 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import parse_http_list, parse_keqv_list
 
 DIGEST = "sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f"
-# Reviewed pins: v1 (step 2, pushed) and v2 (step 3; IMDS {"jwt"} envelope fix, not yet pushed).
+# Reviewed pins: v1 (step 2), v2 (step 3 run 1; IMDS {"jwt"} envelope), v3 (sanitized IMDS failure cause; not yet pushed).
 ALLOWED_DIGESTS = frozenset({
     DIGEST,
     "sha256:e3d2fc21f227ab0d0deb099e46e08daa723313c21a0fe12f28906af076d82cb0",
+    "sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9",  # v3: sanitized IMDS failure cause (status/errno)
 })
 REGISTRY = "https://ghcr.io"
 REPOSITORY = "fishsticksboi1/slipupclipz-salad-pilot"

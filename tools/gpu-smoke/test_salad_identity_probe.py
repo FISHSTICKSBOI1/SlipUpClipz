@@ -160,12 +160,24 @@ class ProbeTests(unittest.TestCase):
     def test_imds_redirect_is_not_followed(self):
         self.server.status = 302
         self.server.body = b''
-        self.assert_error('imds_fetch_failed')
+        self.assert_error('imds_fetch_failed_http_302')
         self.assertEqual(self.server.requests, [('/v1/token', 'true')])
+
+    def test_imds_http_status_is_reported_as_number_only(self):
+        for status in (403, 404):
+            with self.subTest(status=status):
+                self.server.status = status
+                self.server.body = b'{"detail":"secret-ish provider text"}'
+                self.assert_error(f'imds_fetch_failed_http_{status}')
+
+    def test_imds_connection_refused_is_classified(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.assert_error('imds_fetch_failed_refused')
 
     def test_imds_response_size_is_capped(self):
         self.server.body = b'x' * (identity.MAX_RESPONSE_BYTES + 1)
-        self.assert_error('imds_fetch_failed')
+        self.assert_error('imds_fetch_failed_too_large')
 
 
 class HostIntegrationTests(unittest.TestCase):
