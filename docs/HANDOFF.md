@@ -212,3 +212,43 @@ The operator configured both dashboards by hand. The management-API launchers ar
 6. **Access/mTLS test.** Only with separate approval, because it activates the tunnel connector. Before the service token expires, run `Start-CloudAiPilotTunnel.ps1` and then `Invoke-CloudAiPilotMtlsRehearsal.ps1 -Hostname cloud-ai-pilot.slipupclipz.com`.
 
 Still NO-GO: worker enrollment from Salad, the live Access/mTLS denial and pass test, real Auth0 sign-in, private hosted audio delivery, and independently verified Stop/retirement.
+
+## Auth0 genuine sign-in checkpoint and bridge verification (2026-11-26)
+
+### Auth0
+- The operator ran `Invoke-CloudAiPilotAuth0Rehearsal.ps1` for the first synthetic test user. The genuine Auth0 sign-in succeeded with **exit code 0** (operator report). This proves a real authorization-code + PKCE login on the dev tenant, the exact connection `SlipUpClipz-Cloud-AI-Pilot`, the pinned Native client, a matching subject in the ID token and access token, and the API scope and permission.
+- The second user is still pending. Rerun the same launcher unchanged and enter the second `user_id` (Codex confirmed in T-005).
+
+### Bridge verification (sanitized)
+- **Executable:** `%LOCALAPPDATA%\OpenAI\Codex\bin\5449c1f0f26f1f98\codex.exe`, `codex-cli 0.167.0-alpha.3.2`. This is the CLI bundled with the Codex desktop app.
+- **Authentication:** `codex login status` reports `Logged in using ChatGPT`. In `~/.codex/auth.json`, `auth_mode` is `chatgpt`, the stored `OPENAI_API_KEY` is empty, and the plan claim is `plus`. No `OPENAI_API_KEY` environment variable is set. The session rate-limit record shows `credits.balance` 0 and `has_credits` false. **Bridge calls use the ChatGPT Plus subscription limits, not billed API credits.**
+- **Model:** `gpt-6.2-sol`, from `~/.codex/config.toml` and confirmed in each session file. The bridge sets reasoning effort per call: medium or low, never the global default `xhigh`.
+- **Sessions:** each bridge thread is written to `~/.codex/sessions/YYYY/MM/DD/rollout-…-<thread>.jsonl`, with `source: "exec"` and `originator: codex_exec`. That's the same session store the desktop app uses. Whether the app *lists* exec-originated sessions wasn't verified; check the app's history for threads `01a216cf…` (T-001), `01a21702…` (T-002) and the T-005 thread.
+- **Invocations** (`.agents/runtime/log.jsonl`):
+
+| Task | Mode / effort | Seconds | Input (cached) | Output |
+|---|---|---|---|---|
+| T-001 send | read / medium | 23 | 49,606 (30,976) | 520 |
+| T-001 reply | read / low | 34 | 189,749 (142,464) | 924 |
+| T-002 send | write / medium | 113 | 253,550 (237,184) | 1,748 |
+| T-005 send | write / medium | 250 | 418,048 (391,424) | 9,075 |
+
+- **Codex usage limits:** Codex's own rate-limit record during T-002 showed the 5-hour window at 10–11% and the **weekly window at 94%**. Small changes in the app's meter are expected: about 90% of bridge input tokens are cached. But the weekly limit is nearly used up. Keep delegations lean until it resets.
+- **Codex → Claude:** findings, pushback and correction requests come back directly in each bridge reply. T-001 and T-005 included challenges, and Claude acted on them. Codex can't start a conversation with Claude. **Correction:** Codex's sandbox can't write `.agents/`: the T-005 runbook write was refused. The asynchronous mailbox therefore moved to `agent-inbox/claude/`, which the bridge allows in write mode.
+
+### T-005 (Codex prepared, Claude reviewed)
+- Codex changed `Invoke-CloudAiPilotMtlsRehearsal.ps1` and `Start-CloudAiPilotTunnel.ps1`. Path, ACL, hash and port checks now use .NET instead of module-autoloaded commands; prompts use `$Host.UI.ReadLineAsSecureString()`, still masked. The connector's ownership on port 45486 is now checked through `netstat -ano` and the process image path, and fails closed. Both windows now show the exit code and wait for Enter. Hostname pinning, the cloudflared SHA-256, the private-directory ACL and all denial checks are unchanged.
+- **Claude's review:** the diff preserves every protection, and the listener check fails closed: a wrong or unreadable process means no prompt. Inside Codex's sandbox, `-Check` failed because the sandbox can't read the ACL. Claude reran outside the sandbox:
+  - `Start-CloudAiPilotTunnel.ps1 -Check` printed `PASS pinned cloudflared, private directory, Windows process cleanup and exact tunnel token checks. No connection attempted.`, exit 0.
+  - `Invoke-CloudAiPilotMtlsRehearsal.ps1 -Check` (local relay only) printed the PASS lines for trusted mTLS, missing-certificate rejection and revoked-certificate rejection, exit 0.
+  - The live netstat ownership check can only run once the real connector is up.
+
+### Operator runbook: Access/mTLS rehearsal (needs separate go-ahead; activates the connector)
+Run from `tools/desktop-cloud-preview` in private Windows PowerShell consoles, before the service token expires (**Nov 26, 2026, 7:46 PM**):
+1. Optional, any time: `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Invoke-CloudAiPilotAuth0Rehearsal.ps1` for the second user. Expect PASS and exit 0.
+2. `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Start-CloudAiPilotTunnel.ps1 -Check`. Expect PASS and exit 0.
+3. `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Start-CloudAiPilotTunnel.ps1`. Paste the **connector** token only, then wait for `PASS Cloudflare edge connected`. Leave this window open.
+4. In a second console: `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Invoke-CloudAiPilotMtlsRehearsal.ps1`. Enter the Access **Client ID** and **Client Secret** at the masked prompts. Require all of these: anonymous denial, trusted mTLS through Access, rejection without a certificate, rejection of the revoked certificate, and exit 0.
+5. Press Enter in the connector window and confirm `PASS temporary connector stopped`.
+
+**Abort** on any missing PASS, any nonzero exit, an expired token, or a connector that won't stop. Don't retry in a loop. This proves only the Access service-auth and inner mTLS path from this machine. It doesn't prove worker enrollment or a second-machine client.

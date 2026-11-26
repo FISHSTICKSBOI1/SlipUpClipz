@@ -76,7 +76,7 @@ Rules: You are Codex, primary implementation engineer for SlipUpClipz; Claude is
 Reply concisely (<= 300 words unless code review needs more). End with a line "STATUS: done|blocked|needs-claude".
 ${mode === 'write' ? `You may modify ONLY these files: ${files.join(', ') || '(none)'}. Do not stage, commit or push unless explicitly told.` : 'READ-ONLY: do not modify any files.'}
 Never touch credentials, Cloudflare, Auth0, GPU provisioning, production, or git push. Preserve all uncommitted work.
-To raise something for Claude later, write a short file in .agents/inbox/claude/ (write mode only).
+To raise something for Claude later, write a short file in agent-inbox/claude/ (write mode only; Codex cannot write .agents/).
 ---
 `
 
@@ -115,7 +115,7 @@ function run(cmd, { task, mode, files = [], effort = 'medium', message }) {
   }
   const after = snapshot()
   const changed = [...new Set([...before.keys(), ...after.keys()])].filter(f => before.get(f) !== after.get(f))
-  const allowed = f => files.includes(f) || (mode === 'write' && f.startsWith('.agents/inbox/claude/'))
+  const allowed = f => files.includes(f) || (mode === 'write' && f.startsWith('agent-inbox/claude/'))
   const outside = changed.filter(f => !allowed(f))
   if (thread) { threads[task] = { thread, updated: new Date().toISOString() }; writeJson(threadsFile, threads) }
   const record = { at: new Date().toISOString(), cmd, task, mode, effort, exit: res.status ?? res.signal ?? String(res.error?.code ?? 'error'), seconds: Math.round((Date.now() - started) / 1000),
@@ -132,7 +132,7 @@ const a = args(process.argv.slice(2))
 const cmd = a._[0]
 if (cmd === 'status') {
   console.log(JSON.stringify({ threads: readJson(threadsFile, {}), locks: readJson(locksFile, { files: {} }),
-    inbox: fs.existsSync(path.join(agents, 'inbox', 'claude')) ? fs.readdirSync(path.join(agents, 'inbox', 'claude')) : [] }, null, 2))
+    inbox: fs.existsSync(path.join(root, 'agent-inbox', 'claude')) ? fs.readdirSync(path.join(root, 'agent-inbox', 'claude')) : [] }, null, 2))
 } else if (cmd === 'send' || cmd === 'reply') {
   const message = fs.readFileSync(a._[1], 'utf8')
   withLock(() => run(cmd, { task: a.task, mode: a.mode ?? 'read', files: a.files ? a.files.split(',') : [], effort: a.effort ?? 'medium', message }))
