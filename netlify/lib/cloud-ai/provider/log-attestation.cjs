@@ -1,6 +1,6 @@
 'use strict'
 
-const { createHash } = require('node:crypto')
+const { createHash, X509Certificate } = require('node:crypto')
 const { createInterface } = require('node:readline/promises')
 const { isDeepStrictEqual } = require('node:util')
 const { isSyntheticPilotPolicy } = require('../synthetic-pilot-policy.cjs')
@@ -12,6 +12,36 @@ const sha = /^[0-9a-f]{64}$/
 const machine = /^[A-Za-z0-9_-]{1,80}$/
 const completenessMs = 30_000
 const invalid = () => Error('log_attestation_denied')
+const step4Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:87da91feecbf7d7ccd011a4c6991d3629a28c7af52517a600f55e4fcab50c4a7'
+const step4TokenNames = Object.freeze(['TUNNEL_SERVICE_TOKEN_ID', 'TUNNEL_SERVICE_TOKEN_SECRET'])
+const tokenValue = /^[\x21-\x7e]{1,512}$/
+const hostname = /^(?=.{1,63}\.slipupclipz\.com$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.slipupclipz\.com$/
+const tokenHash = value => createHash('sha256').update(value).digest('hex')
+
+function step4Environment({ leaseId, caPem, startupDeadline, enrollHost, workerHost }) {
+  if (typeof leaseId !== 'string' || !uuid.test(leaseId) || !Number.isSafeInteger(startupDeadline) ||
+      startupDeadline <= 0 || typeof enrollHost !== 'string' || typeof workerHost !== 'string' ||
+      !hostname.test(enrollHost) || !hostname.test(workerHost) || enrollHost === workerHost ||
+      typeof caPem !== 'string' || !/^-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----(?:\r?\n)?$/.test(caPem) ||
+      !new X509Certificate(caPem).ca) throw invalid()
+  return { SLIPUP_PILOT_LEASE: leaseId, SLIPUP_PILOT_CA_PEM: caPem,
+    SLIPUP_PILOT_STARTUP_DEADLINE_MS: String(startupDeadline), SLIPUP_PILOT_ENROLL_HOST: enrollHost,
+    SLIPUP_PILOT_WORKER_HOST: workerHost }
+}
+
+function matchesStep4Environment(env, target, leaseId) {
+  try {
+    const { environment, tokenHashes } = target
+    const expected = step4Environment({ leaseId, caPem: environment.SLIPUP_PILOT_CA_PEM,
+      startupDeadline: Number(environment.SLIPUP_PILOT_STARTUP_DEADLINE_MS),
+      enrollHost: environment.SLIPUP_PILOT_ENROLL_HOST, workerHost: environment.SLIPUP_PILOT_WORKER_HOST })
+    if (!isDeepStrictEqual(environment, expected) || !env ||
+        Object.keys(env).length !== Object.keys(expected).length + step4TokenNames.length ||
+        !step4TokenNames.every(name => Object.hasOwn(env, name) && typeof env[name] === 'string' &&
+          tokenValue.test(env[name]) && tokenHash(env[name]) === tokenHashes?.[name])) return false
+    return Object.entries(expected).every(([name, value]) => Object.hasOwn(env, name) && env[name] === value)
+  } catch { return false }
+}
 
 function assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target }) {
   if (enrollmentMode !== mode || syntheticOnly !== true || !isSyntheticPilotPolicy(syntheticPolicy)) throw invalid()
@@ -35,7 +65,9 @@ function matchesLogPilot(record, target, leaseId) {
     record.organization_name === target.organization && record.project_name === target.project &&
     target.gpuClass === gpu3090 && Array.isArray(target.command) && target.command.length > 0 &&
     ['startup_probe', 'readiness_probe', 'liveness_probe'].every(name => target[name]?.exec?.command?.length) &&
-    isDeepStrictEqual(env, { SLIPUP_PILOT_LEASE: leaseId }) &&
+    (target.profile === 'step4' || target.image === step4Image
+      ? target.image === step4Image && matchesStep4Environment(env, target, leaseId) :
+      isDeepStrictEqual(env, { SLIPUP_PILOT_LEASE: leaseId })) &&
     matchesSaladGroup({ ...record, container: { ...record.container, environment_variables: {} } }, target)
 }
 
@@ -143,4 +175,5 @@ async function requireOperator({ binding, group, keySha256, output, prompt = ter
   }
 }
 
-module.exports = { mode, assertSyntheticMode, singleRunning, matchesLogPilot, createLogObservation, readLogItems, requireOperator }
+module.exports = { mode, assertSyntheticMode, singleRunning, matchesLogPilot, createLogObservation, readLogItems,
+  requireOperator, step4Image, step4Environment, step4TokenNames, tokenValue, tokenHash }

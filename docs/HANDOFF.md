@@ -656,3 +656,22 @@ The building blocks are done, but the **control-host composition** for a live ru
 **Production gates unchanged:** signed Salad workload identity (IMDS still returns 500), in-container process isolation (no cgroup v2), and GPU-memory cleanup proof. The log-attested mode stays **synthetic-only**, and its manual approval can't be removed without a separate architecture review and owner approval.
 
 **Usage:** Codex weekly limit **86%** (5-hour window 32%) after T-014; T-011 through T-014 used about 9.5M input tokens, ~96% cached. **Next exact action:** owner approves T-015 (step4 profile/env pinning + control-host launcher) as one bounded Codex task, then the rehearsal.
+
+## T-015 — step 4 control-host composition: verified offline (2026-11-26)
+- **Codex (bridge), reviewed by Claude.**
+- **Profile `step4`:** pinned in `log-attestation.cjs` and `salad-pilot-group.cjs`.
+  - Image: v4 `87da91fe...`.
+  - Command: `salad_enrollment_rehearsal.py; exec sleep 900`.
+  - Probes and resources: as in step 3.
+  - Environment: **exactly** the seven names. Non-secret values are compared exactly; the two `TUNNEL_SERVICE_TOKEN_*` values are compared **only by SHA-256 against in-memory hashes**. The supervisor obtains hashes only (`hashesOnly`), and token values are entered at masked prompts only for Create.
+  - Group names match `slipupclipz-cloud-desktop-synthetic-step4-<6 hex>`.
+  - An image or environment mismatch aborts before Start. Step 3 behavior is unchanged.
+- **Control host** (`pilot-step4-control-host.cjs` + `Invoke-SaladStep4.ps1`, run with `-File`, 0 parse errors): phases `Prepare | Push | Create | ControlHost | Run | Emergency | Guard`.
+  - `ControlHost` starts on loopback: pilot PostgreSQL (migrations through 011 and roles), the worker mTLS listener (45485), and the enrollment listener (45489) with the pilot CA.
+  - `Run` arms the heartbeat guard, then runs the supervisor in `log-attested-synthetic` / `step4` mode.
+  - Output is fixed lines only (`SALAD_STEP4_PHASE <phase> exit=<n>`, `GUARD armed/disarmed`, `ALERT …`, `FAIL SALAD_STEP4_LAUNCHER`).
+- **Verification (Claude):** full `npm run test:cloud` with PostgreSQL 17 and OpenSSL: **270/270, 0 skipped**. Codex reported 55/55 for the touched suites: step 4 env pinning (extra/missing key, wrong host, token-hash mismatch, tokens absent from output), step 3 unchanged, and loopback control-host composition with disposable PG + OpenSSL + the Python client.
+- **Status: ready for the live enrollment rehearsal, pending owner approval.** The runbook is in "Step 4 preparation" above; use `Invoke-SaladStep4.ps1` for the phases.
+  - Owner dashboard steps at rehearsal time: a second Access TCP route for port 45489 on a new hostname under the Service Auth policy, a fresh short-lived service token, and starting the connector.
+  - Expected cost about $0.002–0.02; worst case about $0.10.
+- **Codex usage:** T-015 used about 2.9M input tokens (97% cached). Weekly was 86% before T-015.

@@ -19,3 +19,4 @@ File locks live in `.agents/locks.json` (`owner`: claude | codex). Release locks
 | T-012 | codex | done | write | salad_enrollment_key.py + tests + interop | Worker in-memory P-256 key, fingerprint line, RFC 6979 proofs; Node interop verified |
 | T-013 | codex | done | write | migration 011, worker-generations, attestations pg, supervisor, tests | Adversarial-review fixes: cert key bound to attestation, irreversible revocation, bounded monitoring; full suite 254/254 with PG |
 | T-014 | codex | done | write | worker-tls enrollment listener, pilot-enrollment-route.cjs, salad_enrollment_client.py, memfd TLS, tests | Separate loopback enrollment listener (mTLS listener unchanged); Python client; full suite 260/260 with PG+OpenSSL |
+| T-015 | codex | done | write | step4 profile/env pinning, supervisor step4, pilot-step4-control-host.cjs, Invoke-SaladStep4.ps1, tests | Control-host composition for the live enrollment rehearsal; full suite 270/270 with PG+OpenSSL |

@@ -12,7 +12,7 @@ const { supervise, createSaladEnrollmentInventory } = require('../../tools/deskt
 const { approvedGroup } = require('../../tools/desktop-cloud-preview/salad-pilot-group.cjs')
 const { createSyntheticPilotPolicy } = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
 const { createPilotEnrollment, createPilotEnrollmentKey } = require('../../netlify/lib/cloud-ai/provider/pilot-enrollment.cjs')
-const { mode, createLogObservation, readLogItems } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
+const { mode, matchesLogPilot, createLogObservation, readLogItems } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 
 const id = n => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
 const groupId = id(1)
@@ -57,6 +57,18 @@ function record(running) {
       allocating_count: 0, creating_count: 0, running_count: Number(running), stopping_count: 0,
     } } }
 }
+
+test('the Step 4 image cannot use the Step 3 lease-only attestation environment', () => {
+  const snapshot = record(false)
+  assert.equal(matchesLogPilot(snapshot, target, leaseId), true)
+  snapshot.container.environment_variables.EXTRA = 'fixture'
+  assert.equal(matchesLogPilot(snapshot, target, leaseId), false)
+  delete snapshot.container.environment_variables.EXTRA
+  const step4 = { ...target, ...approvedGroup('step4') }
+  for (const name of ['startup_probe', 'readiness_probe', 'liveness_probe']) snapshot[name] = step4[name]
+  Object.assign(snapshot.container, { image: step4.image, command: step4.command })
+  assert.equal(matchesLogPilot(snapshot, step4, leaseId), false)
+})
 
 async function fixture(t, options = {}) {
   const events = new EventEmitter()

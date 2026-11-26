@@ -2,11 +2,13 @@
 
 // run|emergency-stop GROUP GROUP_ID LEASE_ID MAX_MINUTES PRIVATE_PEM PUBLIC_PEM OUT_DIR --watchdog-dpapi RECORD
 // The isolated control host can supply a branded composition and opt in with --log-attested-synthetic.
+// Use --profile step4 with that composition for worker enrollment.
 
 const { createPrivateKey, createPublicKey } = require('node:crypto')
 const { lstat, readFile, stat, writeFile } = require('node:fs/promises')
 const { writeFileSync } = require('node:fs')
 const { join } = require('node:path')
+const { isDeepStrictEqual } = require('node:util')
 const { setTimeout: sleep } = require('node:timers/promises')
 const { createRetirementSigner, createRetirementVerifier } = require('../../netlify/lib/cloud-ai/provider/salad-retirement.cjs')
 const { emptyStopped, groupName, matchesSaladGroup, uuid } = require('../../netlify/lib/cloud-ai/provider/salad-shared.cjs')
@@ -100,18 +102,20 @@ function createSaladEnrollmentInventory({ group, groupId, ...connection }) {
 
 async function supervise({ action, group, groupId, leaseId, maxMinutes, privateKey, publicKey, outDir,
   now = Date.now, monotonic = () => performance.now(), wait = sleep, events = process,
-  output = console.log, enrollmentMode, logAttestation, ...connection }) {
+  output = console.log, enrollmentMode, logAttestation, profile = 'step3', ...connection }) {
   let stage = 'setup'
   let retiring = false
   const capture = {}
   const evidence = { instance_id: null, machine_id: null, phases: [] }
   const run = action === 'run'
   const logMode = enrollmentMode === mode
+  const label = profile === 'step4' ? 'SALAD_STEP4' : 'SALAD_STEP3'
   let revocation
   try {
     validate({ action, group, groupId, leaseId, maxMinutes })
     if ((enrollmentMode !== undefined && enrollmentMode !== 'imds' && !logMode) ||
-        (!logMode && logAttestation !== undefined) || connection.fallback !== undefined) throw Error('mode')
+        (!logMode && logAttestation !== undefined) || connection.fallback !== undefined ||
+        !['step3', 'step4'].includes(profile) || (profile === 'step4' && run && !logMode)) throw Error('mode')
     const log = logMode ? logConfig() : null
     const receiptFile = join(outDir, 'receipt.json')
     const evidenceFile = join(outDir, 'evidence.json')
@@ -127,7 +131,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       if (!createPublicKey(signingKey).export(encoding).equals(verifyingKey.export(encoding))) throw Error('key binding')
       sign = createRetirementSigner({
         privateKey: signingKey, now, verifyRetirement: () => retired,
-        verifyRevocation: binding => logMode
+        verifyRevocation: binding => logMode || profile === 'step4'
           ? !!revocation && binding.workerGeneration === revocation.workerGeneration
           : binding.workerGeneration === null,
       })
@@ -169,7 +173,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
     const deadline = log?.deadline ?? beganAt + maxMinutes * 60_000
     const duration = deadline - beganAt
     if (logMode && run && (duration > maxMinutes * 60_000 || log.startupDeadline <= beganAt)) throw Error('deadline')
-    const target = { group, groupId, leaseId, image: log?.profile.image ?? approved.image, deadline }
+    const target = { group, groupId, leaseId, image: log?.profile.image ?? approvedGroup(profile).image, deadline }
     const logBinding = logMode ? Object.freeze({ organization: 'slipupclipz', project: 'default',
       groupId, leaseId, generationId: log.generationId, deadline }) : null
     const armBinding = logMode ? Object.freeze({ ...target, hourlyMicros: log.profile.hourlyMicros }) : null
@@ -291,10 +295,11 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       retired = true
       retiring = false
 
-      if (!sign) {
+      if (!sign || (profile === 'step4' && !logMode)) {
         // Emergency stop without usable receipt keys: the group is verified deleted, but unsigned.
-        output('RETIRED_WITHOUT_RECEIPT (group stopped, deleted and absent twice; receipt keys unavailable)')
-        output('FAIL SALAD_STEP3 stage=receipt-keys http=0')
+        output(sign ? 'RETIRED_WITHOUT_RECEIPT (group stopped, deleted and absent twice; revocation unconfirmed)'
+          : 'RETIRED_WITHOUT_RECEIPT (group stopped, deleted and absent twice; receipt keys unavailable)')
+        output(`FAIL ${label} stage=${sign ? 'revocation-unconfirmed' : 'receipt-keys'} http=0`)
         return 1
       }
       stage = 'receipt'
@@ -310,10 +315,10 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       await write(evidenceFile, { ...evidence, ...capture })
 
       if (interruption || (run && reason !== 'captured')) {
-        output(`FAIL SALAD_STEP3 stage=${interruption ? 'interrupted' : reason} http=${runStatus}`)
+        output(`FAIL ${label} stage=${interruption ? 'interrupted' : reason} http=${runStatus}`)
         return 1
       }
-      output(logMode ? 'PASS SALAD_STEP3_LOG_ATTESTED_SYNTHETIC' : 'PASS SALAD_STEP3_PROBE')
+      output(logMode ? `PASS ${label}_LOG_ATTESTED_SYNTHETIC` : 'PASS SALAD_STEP3_PROBE')
       return 0
     } finally {
       clearInterval(heartbeat)
@@ -447,17 +452,21 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
     function logConfig() {
       // Trusted composition supplies the existing watchdog authority and generation registrar,
       // plus the migration 010 controller store. Both run and emergency use the same binding.
-      const { syntheticOnly, syntheticPolicy, target: profile, generationId, startupDeadline, deadline,
+      const { syntheticOnly, syntheticPolicy, target, generationId, startupDeadline, deadline,
         controller, authority, prepareGeneration, prompt, approvalTimeoutMs = 30_000 } = logAttestation ?? {}
-      assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target: profile })
-      if (profile.group !== group || profile.id !== groupId || !uuid.test(generationId ?? '') ||
+      assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target })
+      if (target.group !== group || target.id !== groupId || !uuid.test(generationId ?? '') ||
+          (profile === 'step4' && (target.profile !== profile ||
+            target.environment?.SLIPUP_PILOT_STARTUP_DEADLINE_MS !== String(startupDeadline) ||
+            !Object.entries(approvedGroup(profile)).every(([key, value]) => isDeepStrictEqual(target[key], value)))) ||
+          (profile === 'step3' && target.profile === 'step4') ||
           !Number.isSafeInteger(deadline) || !Number.isSafeInteger(startupDeadline) || startupDeadline > deadline ||
-          !Number.isSafeInteger(profile.hourlyMicros) || profile.hourlyMicros < 1 || profile.hourlyMicros > 200_000 ||
+          !Number.isSafeInteger(target.hourlyMicros) || target.hourlyMicros < 1 || target.hourlyMicros > 200_000 ||
           !['reserve','approve','close','enrollmentState'].every(port => typeof controller?.[port] === 'function') ||
           !['claimOneShotStart','supervisionIsCurrent'].every(port => typeof authority?.[port] === 'function') ||
           typeof prepareGeneration !== 'function' || (prompt !== undefined && typeof prompt !== 'function') ||
           !Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs < 1 || approvalTimeoutMs > 30_000) throw Error('mode')
-      return { profile: structuredClone(profile), generationId, startupDeadline, deadline,
+      return { profile: structuredClone(target), generationId, startupDeadline, deadline,
         controller, authority, prepareGeneration, prompt, approvalTimeoutMs }
     }
 
@@ -520,7 +529,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       }
     }
   } catch (error) {
-    output(`FAIL SALAD_STEP3 stage=${stage} http=${httpStatus(error)}`)
+    output(`FAIL ${label} stage=${stage} http=${httpStatus(error)}`)
     // Print the fallback whenever the group may exist in a started state (any stage after preflight).
     if (retiring || !run || !['setup', 'preflight'].includes(stage)) output(fallback)
     return 1
@@ -529,23 +538,41 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
 
 class TargetMismatch extends Error {}
 
-async function runCli(args, { readSecret = readDpapiSecret, run = supervise, output = console.log, logAttestation } = {}) {
+async function runCli(args, { readSecret = readDpapiSecret, run = supervise, output = console.log,
+  logAttestation, compose } = {}) {
+  let profile = 'step3'
   try {
-    const [action, group, groupId, leaseId, minutes, privateFile, publicFile, outDir, flag, record, modeFlag] = args
+    const [action, group, groupId, leaseId, minutes, privateFile, publicFile, outDir, flag, record, ...options] = args
+    const profileIndex = options.indexOf('--profile')
+    if (profileIndex >= 0) {
+      const [, selected] = options.splice(profileIndex, 2)
+      if (selected !== 'step4') throw Error('usage')
+      profile = selected
+    }
+    const [modeFlag] = options
     const input = { action, group, groupId, leaseId, maxMinutes: Number(minutes) }
-    if ((args.length !== 10 && !(args.length === 11 && modeFlag === '--log-attested-synthetic')) ||
+    if (options.length > 1 || (options.length === 1 && modeFlag !== '--log-attested-synthetic') ||
         !/^\d+$/.test(minutes) || flag !== '--watchdog-dpapi' || !record || !outDir) throw Error('usage')
     validate(input)
-    if (modeFlag) {
-      assertSyntheticMode({ enrollmentMode: mode, syntheticOnly: logAttestation?.syntheticOnly,
-        syntheticPolicy: logAttestation?.syntheticPolicy, target: logAttestation?.target })
-      Object.assign(input, { enrollmentMode: mode, logAttestation })
-    }
-    const [privateKey, publicKey] = await Promise.all([readFile(privateFile), readFile(publicFile)])
+    if (profile === 'step4') input.profile = profile
+    if (profile === 'step4' && action === 'run' && !modeFlag) throw Error('usage')
+    const checkConfig = config => assertSyntheticMode({ enrollmentMode: mode, syntheticOnly: config?.syntheticOnly,
+      syntheticPolicy: config?.syntheticPolicy, target: config?.target })
+    if (modeFlag && !compose) checkConfig(logAttestation)
+    const readKey = file => profile === 'step4' && action === 'emergency-stop' ? readFile(file).catch(() => null) : readFile(file)
+    const [privateKey, publicKey] = await Promise.all([readKey(privateFile), readKey(publicFile)])
     const key = readSecret(record, 'salad-pilot-watchdog-member.dpapi')
-    return await run({ ...input, privateKey, publicKey, key, outDir, output })
+    const invocation = { ...input, privateKey, publicKey, key, outDir, output }
+    if (modeFlag) {
+      const execute = async config => {
+        if (compose) checkConfig(config)
+        return await run({ ...invocation, enrollmentMode: mode, logAttestation: config })
+      }
+      return compose ? await compose(invocation, execute) : await execute(logAttestation)
+    }
+    return await run(invocation)
   } catch {
-    output('FAIL SALAD_STEP3 stage=setup http=0')
+    output(`FAIL ${profile === 'step4' ? 'SALAD_STEP4' : 'SALAD_STEP3'} stage=setup http=0`)
     return 1
   }
 }

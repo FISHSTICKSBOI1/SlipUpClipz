@@ -1,0 +1,365 @@
+'use strict'
+
+const { execFileSync, spawn } = require('node:child_process')
+const { X509Certificate, createHash, createHmac, createPrivateKey, generateKeyPairSync,
+  pbkdf2Sync, randomBytes, randomUUID } = require('node:crypto')
+const { once } = require('node:events')
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { join, resolve } = require('node:path')
+const { setTimeout: delay } = require('node:timers/promises')
+const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+const { pilotMigrationFiles } = require('../../netlify/lib/cloud-ai/pg/migrate.cjs')
+const { createWorkerGenerations } = require('../../netlify/lib/cloud-ai/pg/worker-generations.cjs')
+const { createPilotPermitConsumer } = require('../../netlify/lib/cloud-ai/pg/pilot-enrollment-permits.cjs')
+const { createPilotLogAttestationController, createPilotLogAttestationReader } =
+  require('../../netlify/lib/cloud-ai/pg/pilot-enrollment-attestations.cjs')
+const { createWorkerEnrollmentListener, createWorkerTlsServer } = require('../../netlify/lib/cloud-ai/provider/worker-tls.cjs')
+const { createPilotEnrollmentRoute } = require('../../netlify/lib/cloud-ai/provider/pilot-enrollment-route.cjs')
+const { createSaladPilotAuthority } = require('../../netlify/lib/cloud-ai/provider/salad-authority.cjs')
+const { createSyntheticPilotPolicy } = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
+const { step4Environment } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
+const { step4Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
+const { runCli: supervisorCli, createSaladEnrollmentInventory } = require('./salad-step3-supervisor.cjs')
+
+const host = '127.0.0.1'
+const suffix = process.platform === 'win32' ? '.exe' : ''
+const groupName = /^slipupclipz-cloud-desktop-synthetic-step4-[0-9a-f]{6}$/
+const database = 'slipupclipz_cloud_ai'
+const bootstrap = 'cloud_ai_pilot_bootstrap'
+const roles = ['cloud_ai_app', 'cloud_ai_gpu_controller', 'cloud_ai_enroller', 'cloud_ai_broker']
+const controllerRole = 'cloud_ai_gpu_controller'
+const enrollerRole = 'cloud_ai_enroller'
+const runTool = (tool, args, options) => execFileSync(tool, args,
+  { windowsHide: true, stdio: 'ignore', timeout: 25_000, ...options })
+const close = server => new Promise((ok, fail) => server.close(error => error ? fail(error) : ok()))
+
+function scramVerifier(password) {
+  const salt = randomBytes(16)
+  const key = pbkdf2Sync(password, salt, 4096, 32, 'sha256')
+  const mac = label => createHmac('sha256', key).update(label).digest()
+  return 'SCRAM-SHA-256$4096:' + salt.toString('base64') + '$' +
+    createHash('sha256').update(mac('Client Key')).digest('base64') + ':' + mac('Server Key').toString('base64')
+}
+
+async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup }) {
+  // Use the existing isolated-pilot migration manifest against a new cluster.
+  // The legacy pilot-postgres CLI verifies a fixed seven-migration cluster and stops it.
+  const scratch = mkdtempSync(join(root, 'step4-pg-'))
+  const data = join(scratch, 'data')
+  const passwordFile = join(scratch, 'bootstrap.tmp')
+  const passwords = Object.fromEntries([bootstrap, ...roles].map(role => [role, randomBytes(32).toString('hex')]))
+  const tool = name => join(pgBin, name + suffix)
+  const pgctl = args => runTool(tool('pg_ctl'), ['-D', data, '-t', '15', '-w', ...args])
+  cleanup.push(() => {
+    if (existsSync(join(data, 'postmaster.pid'))) throw Error('PostgreSQL still running')
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 })
+  })
+  writeFileSync(passwordFile, passwords[bootstrap] + '\n', { flag: 'wx', mode: 0o600 })
+  try {
+    runTool(tool('initdb'), ['-D', data, '-U', bootstrap, '-A', 'scram-sha-256',
+      '--pwfile=' + passwordFile, '--locale=C', '--encoding=UTF8'])
+  } finally { rmSync(passwordFile, { force: true }) }
+
+  let child, exited
+  cleanup.push(async () => {
+    if (existsSync(join(data, 'postmaster.pid'))) pgctl(['-m', 'fast', 'stop'])
+    if (exited) await exited
+  })
+  if (process.platform === 'win32') {
+    child = spawn(tool('postgres'), ['-D', data, '-h', host, '-p', String(pgPort), '-c', 'log_statement=none'],
+      { windowsHide: true, stdio: 'ignore' })
+    exited = once(child, 'exit')
+    exited.catch(() => {})
+  } else {
+    pgctl(['-l', join(scratch, 'postgres.log'), '-o', '-h ' + host + ' -p ' + pgPort + " -k '' -c log_statement=none", 'start'])
+  }
+
+  const config = { host, port: pgPort, ssl: false, connectionTimeoutMillis: 1000, query_timeout: 5000,
+    options: '-c search_path=pg_catalog' }
+  const connect = async (db, work) => {
+    const client = new Client({ ...config, user: bootstrap, database: db, password: passwords[bootstrap] })
+    try { await client.connect(); return await work(client) }
+    finally { await client.end() }
+  }
+  const readyUntil = Date.now() + 15_000
+  for (;;) {
+    if (child && child.exitCode !== null) throw Error('PostgreSQL exited')
+    try {
+      await connect('postgres', async client => {
+        const { rows: [row] } = await client.query(`SELECT current_setting('data_directory') AS data,
+          current_setting('listen_addresses') AS host, current_setting('server_version_num')::int/10000 AS major`)
+        if (realpathSync(row.data) !== realpathSync(data) || row.host !== host || row.major !== 17) throw Error('cluster')
+        const { rows } = await client.query('SELECT auth_method,error FROM pg_hba_file_rules')
+        if (!rows.length || rows.some(row => row.auth_method !== 'scram-sha-256' || row.error)) throw Error('cluster auth')
+      })
+      break
+    } catch (error) {
+      if (Date.now() >= readyUntil || !['ECONNREFUSED', '57P03'].includes(error.code)) throw error
+      await delay(100)
+    }
+  }
+
+  await connect('postgres', async client => {
+    await client.query('REVOKE CONNECT,TEMPORARY ON DATABASE postgres,template0,template1 FROM PUBLIC')
+    await client.query('CREATE ROLE cloud_ai_migrator NOLOGIN NOINHERIT')
+    for (const role of roles) {
+      await client.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
+        NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 4 PASSWORD '${scramVerifier(passwords[role])}'`)
+    }
+    await client.query('CREATE DATABASE slipupclipz_cloud_ai OWNER cloud_ai_migrator')
+    await client.query('REVOKE ALL ON DATABASE slipupclipz_cloud_ai FROM PUBLIC')
+    await client.query('GRANT CONNECT ON DATABASE slipupclipz_cloud_ai TO ' + roles.join(','))
+  })
+  await connect(database, async client => {
+    await client.query(`CREATE SCHEMA cloud_ai AUTHORIZATION cloud_ai_migrator;
+      GRANT USAGE ON SCHEMA cloud_ai TO cloud_ai_app;
+      BEGIN; SET LOCAL ROLE cloud_ai_migrator;
+      CREATE TABLE cloud_ai.pilot_migration_history (version text PRIMARY KEY, sha256 text NOT NULL)`)
+    for (const { version, sql, checksum } of pilotMigrationFiles()) {
+      await client.query(sql)
+      await client.query('INSERT INTO cloud_ai.pilot_migration_history VALUES ($1,$2)', [version, checksum])
+    }
+    await client.query('COMMIT')
+  })
+
+  const transactions = [controllerRole, enrollerRole].map(user => {
+    const pool = new Pool({ ...config, user, database, password: passwords[user], max: 4 })
+    pool.on('error', () => {})
+    cleanup.push(() => pool.end())
+    return async work => {
+      const client = await pool.connect()
+      try {
+        await client.query('BEGIN')
+        const result = await work(client)
+        await client.query('COMMIT')
+        return result
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {})
+        throw error
+      } finally { client.release() }
+    }
+  })
+  return { controllerTransaction: transactions[0], enrollerTransaction: transactions[1] }
+}
+
+function pilotTls(directory, expectedCa) {
+  const caFile = join(directory, 'ca.pem')
+  const ca = readFileSync(caFile, 'utf8')
+  const cert = readFileSync(join(directory, 'server.pem'), 'utf8')
+  const key = readFileSync(join(directory, 'server.key'))
+  const caKey = join(directory, 'ca.key')
+  const issuer = new X509Certificate(ca)
+  const leaf = new X509Certificate(cert)
+  const now = Date.now()
+  if (ca !== expectedCa || !issuer.ca || leaf.ca || !leaf.checkIssued(issuer) || !leaf.verify(issuer.publicKey) ||
+      leaf.checkIP(host) !== host ||
+      !leaf.checkPrivateKey(createPrivateKey(key)) || !issuer.checkPrivateKey(createPrivateKey(readFileSync(caKey))) ||
+      [issuer, leaf].some(cert => now < Date.parse(cert.validFrom) || now >= Date.parse(cert.validTo))) throw Error('pilot TLS')
+  return { ca, cert, key, caFile, caKey }
+}
+
+function certificateSigner({ root, openssl, tls }) {
+  return ({ publicKey, expiresAt }, { signal }) => {
+    signal.throwIfAborted()
+    const scratch = mkdtempSync(join(root, 'step4-cert-'))
+    try {
+      const pub = join(scratch, 'worker.pub')
+      const cert = join(scratch, 'worker.pem')
+      const ext = join(scratch, 'client.ext')
+      writeFileSync(pub, publicKey.export({ type: 'spki', format: 'pem' }))
+      writeFileSync(ext, 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n')
+      const end = new Date(expiresAt).toISOString().slice(0, 19).replace(/[-:T]/g, '') + 'Z'
+      runTool(openssl, ['x509', '-new', '-force_pubkey', pub, '-subj', '/CN=SlipUpClipz Step 4 Worker',
+        '-CA', tls.caFile, '-CAkey', tls.caKey, '-set_serial', '0x' + randomBytes(16).toString('hex'),
+        '-not_after', end, '-extfile', ext, '-out', cert], { timeout: 3000 })
+      const certificate = readFileSync(cert, 'utf8')
+      if (!new X509Certificate(certificate).verify(new X509Certificate(tls.ca).publicKey)) throw Error('pilot issuer')
+      return { certificate, caChain: tls.ca }
+    } finally { rmSync(scratch, { recursive: true, force: true }) }
+  }
+}
+
+async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrollmentPort = 45489,
+  tls, signCertificate, target, binding, startupDeadline, syntheticPolicy, readInventory, armIsCurrent, watchdogPublicKey }) {
+  const cleanup = []
+  async function stop() {
+    const errors = []
+    for (const task of cleanup.splice(0).reverse()) {
+      try { await task() } catch (error) { errors.push(error) }
+    }
+    if (errors.length) throw new AggregateError(errors, 'Control host cleanup failed')
+  }
+  try {
+    const { controllerTransaction, enrollerTransaction } = await startPilotPostgres({ root, pgBin, pgPort, cleanup })
+    const controller = createPilotLogAttestationController(controllerTransaction)
+    const reader = createPilotLogAttestationReader(enrollerTransaction)
+    const secretRef = 'step4-enrollment-rehearsal'
+    const secret = randomBytes(32)
+    cleanup.push(() => secret.fill(0))
+    const workers = createWorkerGenerations({ transaction: enrollerTransaction,
+      resolveSecret: async ref => ref === secretRef ? Buffer.from(secret) : null })
+    const authority = createSaladPilotAuthority({ armIsCurrent, resolveWorker: workers.forInstance,
+      readRetirement: async () => null, watchdogPublicKey, repository: {
+        sharedGpuTransaction: work => controllerTransaction(async db => {
+          const { rows: [row] } = await db.query('SELECT state, clock_timestamp() AS at FROM cloud_ai.shared_gpu WHERE singleton FOR UPDATE')
+          const value = await work(row.state, { at: row.at.getTime() })
+          if (value === true) await db.query('UPDATE cloud_ai.shared_gpu SET state=$1 WHERE singleton', [row.state])
+          return value
+        }),
+      },
+    })
+    await controllerTransaction(db => db.query('UPDATE cloud_ai.shared_gpu SET state=$1 WHERE singleton', [{
+      spent: {}, disabled: false, lease: { id: binding.leaseId, phase: 'initializing', deadline: binding.deadline, startupDeadline },
+    }]))
+    const arm = { group: target.group, groupId: binding.groupId, leaseId: binding.leaseId,
+      image: target.image, deadline: binding.deadline, hourlyMicros: target.hourlyMicros }
+    const options = { tls, binding: { ...binding, instanceId: binding.generationId }, target, syntheticOnly: true,
+      syntheticPolicy, workers, secretRef, signCertificate, consume: createPilotPermitConsumer(enrollerTransaction),
+      async readInventory(options) {
+        if (!await authority.supervisionIsCurrent(arm, options.signal)) throw Error('guard')
+        return await readInventory(options)
+      },
+      reader: { readAttestation: async () => null, releaseChallenge: async () => null } }
+    const enrollment = createWorkerEnrollmentListener(options)
+    let activeRoute
+    const boot = await listen(onReady => {
+      const server = enrollment.listen(enrollmentPort, onReady)
+      // The existing listener owns TLS, limits and loopback binding. Replace its
+      // fixed handler with a dispatcher so early challenges get the same denial.
+      const [waitingRoute] = server.listeners('request')
+      server.removeListener('request', waitingRoute)
+      server.on('request', (req, res) => (activeRoute ?? waitingRoute)(req, res))
+      return server
+    })
+    cleanup.push(() => close(boot))
+    const { server: worker } = createWorkerTlsServer({ tls, lookup: workers.lookup, clientKey: secret,
+      repository: { apply() { throw Error('enrollment rehearsal only') } }, verifyTermination: async () => false })
+    await listen(onReady => worker.listen(workerPort, host, onReady))
+    cleanup.push(() => close(worker))
+    return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop,
+      async prepareGeneration(current, { signal, timeoutMs } = {}) {
+        if (activeRoute || !['organization', 'project', 'groupId', 'leaseId', 'generationId', 'deadline']
+          .every(field => current[field] === binding[field])) throw Error('generation binding')
+        await workers.register({ generationId: binding.generationId, workerId: randomUUID(),
+          podId: current.instanceId, bootId: randomUUID() }, { signal, timeoutMs })
+        signal?.throwIfAborted()
+        activeRoute = createPilotEnrollmentRoute({ ...options, binding: current, reader: {
+          readAttestation: reader.readAttestation,
+          async releaseChallenge(input, options) {
+            if (!await authority.supervisionIsCurrent(arm, options.signal)) return null
+            return await reader.releaseChallenge(input, options)
+          },
+        } })
+      } }
+  } catch (error) {
+    await stop()
+    throw error
+  }
+}
+
+function listen(start) {
+  return new Promise((ok, fail) => {
+    const server = start(() => { server.removeListener('error', fail); ok(server) })
+    server.once('error', fail)
+  })
+}
+
+function prepare(root, tlsDirectory, enrollHost, workerHost, minutes) {
+  if (!Number.isInteger(minutes) || minutes < 3 || minutes > 8) throw Error('startup minutes')
+  const tlsDir = realpathSync(tlsDirectory)
+  const now = Date.now()
+  const params = { group: 'slipupclipz-cloud-desktop-synthetic-step4-' + randomBytes(3).toString('hex'), leaseId: randomUUID(),
+    generationId: randomUUID(), startupDeadline: now + minutes * 60_000,
+    // The worker credential has a ten-minute validity cap and whole-second expiry.
+    deadline: Math.floor(now / 1000) * 1000 + (minutes + 2) * 60_000,
+    enrollHost, workerHost, tlsDir, caPem: readFileSync(join(tlsDir, 'ca.pem'), 'utf8') }
+  step4Environment(params)
+  pilotTls(tlsDir, params.caPem)
+  mkdirSync(root, { mode: 0o700 })
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+  writeFileSync(join(root, 'retirement-private.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600, flag: 'wx' })
+  writeFileSync(join(root, 'retirement-public.pem'), publicKey.export({ type: 'spki', format: 'pem' }), { flag: 'wx' })
+  writeFileSync(join(root, 'params.json'), JSON.stringify(params) + '\n', { flag: 'wx' })
+}
+
+async function runCli(args) {
+  const [action, directory, ...rest] = args
+  const root = resolve(directory)
+  if (action === 'prepare') {
+    const [tlsDir, enrollHost, workerHost, minutes] = rest
+    prepare(root, tlsDir, enrollHost, workerHost, Number(minutes))
+    console.log('PASS SALAD_STEP4_PREPARE')
+    return 0
+  }
+
+  const params = JSON.parse(readFileSync(join(root, 'params.json'), 'utf8'))
+  if (!groupName.test(params.group)) throw Error('group')
+  step4Environment(params)
+  const emergency = join(root, 'emergency-requested')
+  const guard = join(root, 'guard-heartbeat')
+  const pgBin = join(process.env.ProgramFiles, 'PostgreSQL', '17', 'bin')
+  const watchdogPublicKey = readFileSync(join(root, 'retirement-public.pem'))
+  const openssl = realpathSync(rest.shift())
+  async function compose(invocation, execute) {
+    const live = action === 'run'
+    if (live && (params.group !== invocation.group || params.leaseId !== invocation.leaseId ||
+        params.startupDeadline <= Date.now() || existsSync(emergency))) throw Error('run binding')
+    const hashes = live ? await promptStep4Tokens(undefined, { hashesOnly: true }) : {}
+    const groupId = invocation?.groupId ?? params.leaseId
+    const target = { ...step4Target(params, hashes, groupId), hourlyMicros: 200_000 }
+    // The enrollment-only host exposes no jobs or media. The policy requires a fixture entry.
+    const fixtureHash = '0'.repeat(64)
+    const syntheticPolicy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', target,
+      fixtures: [{ owner: 'pilot_' + fixtureHash, referenceSha256: fixtureHash, promptDigest: fixtureHash }] })
+    const binding = { organization: target.organization, project: target.project, groupId, leaseId: params.leaseId,
+      generationId: params.generationId, deadline: params.deadline }
+    const tls = pilotTls(params.tlsDir, params.caPem)
+    const armIsCurrent = async () => {
+      if (!live || existsSync(emergency)) return false
+      const age = Date.now() - statSync(guard).mtimeMs
+      return age >= 0 && age < 30_000
+    }
+    const readInventory = live ? createSaladEnrollmentInventory({ group: params.group, groupId, key: invocation.key })
+      : async () => { throw Error('standalone control host') }
+    const shutdown = new AbortController()
+    const cancel = () => shutdown.abort()
+    process.on('SIGINT', cancel)
+    process.on('SIGTERM', cancel)
+    let controlHost, monitor
+    try {
+      controlHost = await startControlHost({ root, pgBin, tls, target, binding, startupDeadline: params.startupDeadline,
+        syntheticPolicy, readInventory, armIsCurrent, watchdogPublicKey,
+        signCertificate: certificateSigner({ root, openssl, tls }) })
+      shutdown.signal.throwIfAborted()
+      if (live && existsSync(emergency)) throw Error('emergency')
+      console.log('PASS SALAD_STEP4_CONTROL_HOST_READY')
+      if (live) monitor = setInterval(() => {
+        if (existsSync(emergency)) process.emit('SIGTERM')
+      }, 1000)
+      if (live) return await execute({ syntheticOnly: true, syntheticPolicy, target,
+        generationId: binding.generationId, startupDeadline: params.startupDeadline, deadline: params.deadline,
+        controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration })
+      await once(shutdown.signal, 'abort')
+      return 0
+    } finally {
+      if (monitor) clearInterval(monitor)
+      try { await controlHost?.stop() }
+      finally {
+        process.removeListener('SIGINT', cancel)
+        process.removeListener('SIGTERM', cancel)
+      }
+    }
+  }
+  if (action === 'control-host') return await compose()
+  if (action !== 'run') throw Error('action')
+  return await supervisorCli(rest, { compose })
+}
+
+if (require.main === module) {
+  runCli(process.argv.slice(2)).then(code => { process.exitCode = code }).catch(() => {
+    console.error('FAIL SALAD_STEP4_CONTROL_HOST')
+    process.exitCode = 1
+  })
+}
+
+module.exports = { startControlHost, certificateSigner, pilotTls }

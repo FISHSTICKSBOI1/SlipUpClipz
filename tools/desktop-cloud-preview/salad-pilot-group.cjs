@@ -1,12 +1,14 @@
 'use strict'
 
-// Usage: node salad-pilot-group.cjs create|read GROUP [APPROVED_PROBES_JSON] --profile step2|step3 [--reader-dpapi RECORD]
+// Usage: node salad-pilot-group.cjs create|read GROUP [PROBES_OR_RUN_PARAMS_JSON] --profile step2|step3|step4
 
 const { readFile } = require('node:fs/promises')
 const readline = require('node:readline')
 const {
   matchesSaladGroup, emptyStopped, groupName, uuid, gpu3090,
 } = require('../../netlify/lib/cloud-ai/provider/salad-shared.cjs')
+const { matchesLogPilot, step4Image, step4Environment, step4TokenNames, tokenValue, tokenHash } =
+  require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 
 const organization = 'slipupclipz'
 const project = 'default'
@@ -23,6 +25,11 @@ const profiles = {
     readiness_probe: step3Probe(1),
     liveness_probe: step3Probe(0),
   },
+}
+profiles.step4 = {
+  ...profiles.step3,
+  image: step4Image,
+  command: ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py; exec sleep 900'],
 }
 
 function step3Probe(exitCode) {
@@ -97,7 +104,9 @@ function exactGroup(record, group, id) {
 }
 
 function approvedGroup(profile, probes) {
-  if (profile === 'step3' && probes === undefined) return { ...structuredClone(profiles.step3), gpuClass: gpu3090 }
+  if (['step3', 'step4'].includes(profile) && probes === undefined) {
+    return { ...structuredClone(profiles[profile]), gpuClass: gpu3090 }
+  }
   if (profile !== 'step2') throw Error('Salad profile')
   const approved = { ...structuredClone(profiles.step2), gpuClass: gpu3090 }
   for (const name of probeNames) {
@@ -110,9 +119,30 @@ function approvedGroup(profile, probes) {
   return approved
 }
 
-async function manageGroup({ action, group, profile = 'step2', probes, reader, ...connection }) {
+function step4Target(params, tokenHashes, id) {
+  return { ...approvedGroup('step4'), profile: 'step4', id, group: params.group, organization, project,
+    environment: step4Environment(params), tokenHashes }
+}
+
+async function promptStep4Tokens(prompt = maskedPrompt, { hashesOnly = false } = {}) {
+  const tokens = {}
+  for (const [name, label] of step4TokenNames.map((name, index) => [name, index ? 'secret' : 'ID'])) {
+    const value = await prompt('Pilot tunnel service token ' + label + ' (masked): ')
+    if (typeof value !== 'string' || !tokenValue.test(value)) throw Error('token')
+    tokens[name] = hashesOnly ? tokenHash(value) : value
+  }
+  return tokens
+}
+
+async function manageGroup({ action, group, profile = 'step2', probes, reader, params, tokens, ...connection }) {
   if (!['create', 'read'].includes(action)) throw Error('Salad action')
   const approved = approvedGroup(profile, probes)
+  let expected
+  if (profile === 'step4') {
+    if (params?.group !== group || !step4TokenNames.every(name =>
+      typeof tokens?.[name] === 'string' && tokenValue.test(tokens[name]))) throw Error('step4 params')
+    expected = step4Target(params, Object.fromEntries(step4TokenNames.map(name => [name, tokenHash(tokens[name])])))
+  }
   const request = saladApi({ ...connection, group })
   if (action === 'create') {
     if (!credential.test(reader?.username ?? '') || !credential.test(reader?.password ?? '')) {
@@ -127,13 +157,18 @@ async function manageGroup({ action, group, profile = 'step2', probes, reader, .
       },
     }
     for (const name of probeNames) body[name] = approved[name]
+    if (expected) body.container.environment_variables = {
+      ...expected.environment, ...Object.fromEntries(step4TokenNames.map(name => [name, tokens[name]])),
+    }
     await request('POST', null, 201, body)
   }
   const record = await request('GET', '', 200)
   // The group UUID is not secret; the watchdog needs it even if verification below fails.
   const id = typeof record?.id === 'string' && uuid.test(record.id) && record.name === group ? record.id : null
   const inventory = await request('GET', '/instances', 200)
-  if (!exactGroup(record, group) || !matchesSaladGroup(record, approved) || !emptyStopped(record, inventory?.instances)) {
+  if (!exactGroup(record, group) ||
+      !(expected ? matchesLogPilot(record, { ...expected, id }, params.leaseId) : matchesSaladGroup(record, approved)) ||
+      !emptyStopped(record, inventory?.instances)) {
     throw Object.assign(Error('Salad group verification'), { groupId: id })
   }
   return id
@@ -174,16 +209,22 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
     // Optional: the saved Salad management record instead of the masked prompt (exact file name enforced).
     const managementIndex = options.indexOf('--management-dpapi')
     const [, managementRecord] = managementIndex >= 0 ? options.splice(managementIndex, 2) : []
-    if ((managementIndex >= 0 && !managementRecord) || (dpapi && !readerRecord) || !['step2', 'step3'].includes(profile) ||
-        options.length !== (profile === 'step2' ? 1 : 0)) throw Error('usage')
+    if ((managementIndex >= 0 && !managementRecord) || (dpapi && !readerRecord) || !['step2', 'step3', 'step4'].includes(profile) ||
+        options.length !== (profile === 'step3' ? 0 : 1)) throw Error('usage')
     const probes = profile === 'step2' ? JSON.parse(await readFile(options[0], 'utf8')) : undefined
+    const params = profile === 'step4' ? JSON.parse(await readFile(options[0], 'utf8')) : undefined
     approvedGroup(profile, probes)
+    if (params) {
+      if (params.group !== group) throw Error('step4 group')
+      step4Environment(params)
+    }
     const key = managementRecord ? readDpapiSecret(managementRecord, 'salad-pilot-api-key.dpapi')
       : await prompt('Salad management key: ')
     const reader = action !== 'create' ? undefined : dpapi ? readReader(readerRecord) : {
       username: await prompt('GHCR reader username: '), password: await prompt('GHCR read-only token: '),
     }
-    const id = await run({ action, group, profile, probes, key, reader })
+    const tokens = profile === 'step4' ? await promptStep4Tokens(prompt) : undefined
+    const id = await run({ action, group, profile, probes, key, reader, ...(params && { params, tokens }) })
     if (typeof id === 'string' && uuid.test(id)) output('GROUP_ID ' + id)
   } catch (error) {
     if (typeof error?.groupId === 'string' && uuid.test(error.groupId)) output('GROUP_ID ' + error.groupId)
@@ -196,4 +237,5 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
 
 if (require.main === module) runCli(process.argv.slice(2)).then(code => { process.exitCode = code })
 
-module.exports = { manageGroup, runCli, maskedPrompt, saladApi, exactGroup, image, readDpapiSecret, approvedGroup }
+module.exports = { manageGroup, runCli, maskedPrompt, saladApi, exactGroup, image, readDpapiSecret, approvedGroup,
+  step4Target, promptStep4Tokens }
