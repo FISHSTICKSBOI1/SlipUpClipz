@@ -12,7 +12,7 @@ const denied = () => error('pilot_enrollment_denied')
 
 function enrollmentProof({ binding, nonce, evidence, publicKey }) {
   return Buffer.from(JSON.stringify([audience, binding.organization, binding.project, binding.groupId,
-    binding.instanceId, binding.leaseId, binding.generationId, nonce, digest(evidence), digest(publicKey)]))
+    binding.instanceId, binding.leaseId, binding.generationId, binding.deadline, nonce, digest(evidence), digest(publicKey)]))
 }
 
 function publicSigningKey(encoded) {
@@ -78,15 +78,14 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
 
       if (await verifyInventory(target, { signal }) !== true || signal?.aborted) throw denied()
       const consumeAt = now()
-      const latest = Math.min(identity.expiresAt, target.deadline)
-      if (!Number.isSafeInteger(consumeAt) || consumeAt < observedAt || consumeAt >= latest ||
-          consumeAt - identity.issuedAt > challengeLifetime) throw denied()
+      const latest = Math.min(identity.expiresAt, target.deadline, identity.issuedAt + challengeLifetime)
+      if (!Number.isSafeInteger(consumeAt) || consumeAt < observedAt || consumeAt >= latest) throw denied()
 
       // The store must atomically check the server-issued nonce and its issue/expiry times,
       // the exact active generation/lease, and the digest's single-use constraint.
       // An ambiguous result burns the permit. There is no automatic retry or reissue.
       const claimed = await consume({ binding: target, nonceSha256: digest(nonce),
-        evidenceSha256: digest(evidence), keySha256: digest(bytes), at: consumeAt,
+        evidenceSha256: digest(evidence), keySha256: digest(bytes), at: consumeAt, validUntil: latest,
         maxChallengeAge: challengeLifetime }, { signal })
       const issueAt = now()
       if (claimed !== true || signal?.aborted || !Number.isSafeInteger(issueAt) || issueAt < consumeAt || issueAt >= latest ||

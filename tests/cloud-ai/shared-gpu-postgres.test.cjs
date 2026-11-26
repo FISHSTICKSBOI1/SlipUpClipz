@@ -114,6 +114,90 @@ test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps c
       await service.emergencyStop()
       await competitor.reconcileCapacity()
       assert.deepEqual(await competitor.capacityStatus('bob'), {phase:'disabled'})
+      await t.test('pilot enrollment permit uses independent roles and one durable exact-instance consume', async () => {
+        const { createPilotPermitAuthorizer, createPilotPermitConsumer } =
+          require('../../netlify/lib/cloud-ai/pg/pilot-enrollment-permits.cjs')
+        await setup.query('BEGIN; SET LOCAL ROLE cloud_ai_migrator')
+        try {
+          await setup.query(readFileSync(join(__dirname,
+            '../../db/cloud-ai/shared-gpu-migrations/008_pilot_enrollment_permits.sql'), 'utf8'))
+          await setup.query('COMMIT')
+        } catch (failure) { await setup.query('ROLLBACK'); throw failure }
+
+        const enroller = new Pool({ ...connection, database, user: 'cloud_ai_enroller', max: 2 })
+        const app = new Client(config)
+        const transaction = pool => async action => {
+          const client = await pool.connect()
+          try {
+            await client.query('BEGIN')
+            const result = await action(client)
+            await client.query('COMMIT')
+            return result
+          } catch (failure) { await client.query('ROLLBACK'); throw failure }
+          finally { client.release() }
+        }
+        const approve = createPilotPermitAuthorizer(transaction(controllerPool))
+        const consume = () => createPilotPermitConsumer(transaction(enroller))
+        const hash = bytes => createHash('sha256').update(bytes).digest('hex')
+        const keySha256 = hash('approved independent key'), evidenceSha256 = hash('first verified evidence')
+        const { rows: [{ state: original }] } = await setup.query('SELECT state FROM cloud_ai.shared_gpu')
+        async function activate({ invalidate = false } = {}) {
+          const binding = { organization: 'slipupclipz', project: 'default', leaseId: randomUUID(),
+            groupId: randomUUID(), instanceId: randomUUID(), generationId: randomUUID(), deadline: Date.now() + 120_000 }
+          await enroller.query(`INSERT INTO cloud_ai.worker_generations(generation_id,worker_id,pod_id,boot_id)
+            VALUES($1,$2,$3,$4)`, [binding.generationId,randomUUID(),binding.instanceId,randomUUID()])
+          await setup.query('UPDATE cloud_ai.shared_gpu SET state=$1', [{ spent: {}, disabled: false,
+            lease: { id: binding.leaseId, phase: 'initializing', deadline: binding.deadline,
+              startupDeadline: binding.deadline - 1000 },
+            saladPilot: { consumed: true, binding } }])
+          if (invalidate) await enroller.query('UPDATE cloud_ai.worker_generations SET invalidated_at=clock_timestamp() WHERE generation_id=$1',
+            [binding.generationId])
+          return binding
+        }
+        const future = () => Date.now() + 45_000
+        try {
+          await app.connect()
+          const binding = await activate()
+          const ids = [binding.leaseId,binding.groupId,binding.instanceId,binding.generationId,binding.deadline]
+          const authorization = 'SELECT cloud_ai.authorize_pilot_enrollment($1,$2,$3,$4,$5,$6,$7)'
+          const redemption = 'SELECT cloud_ai.consume_pilot_enrollment($1,$2,$3,$4,$5,$6,$7,$8,$9)'
+          const nonce = await approve({ binding, keySha256 })
+          const input = { binding, keySha256, nonceSha256: hash(nonce), evidenceSha256, validUntil: future() }
+          await assert.rejects(approve({ binding, keySha256 }), {code:'pilot_enrollment_denied'})
+          await assert.rejects(enroller.query(authorization,[...ids,keySha256,hash('different nonce')]),{code:'42501'})
+          for (const port of [app,controllerPool]) await assert.rejects(port.query(redemption,
+            [...ids,keySha256,input.nonceSha256,evidenceSha256,new Date(future())]),{code:'42501'})
+          for (const port of [app,enroller,controllerPool]) await assert.rejects(port.query(
+            'SELECT * FROM cloud_ai.pilot_enrollment_permits'),{code:'42501'})
+          assert.equal(await consume()({ ...input, keySha256: hash('arbitrary new key') }),false)
+          assert.equal(await consume()({ ...input, validUntil: Date.now()-1 }),false)
+          assert.equal(await consume()({ ...input, binding: { ...binding, instanceId: randomUUID() } }),false)
+          assert.equal(await consume()({ ...input, binding: { ...binding, deadline: binding.deadline + 1 } }),false)
+          assert.equal(await consume()({ ...input, nonceSha256: hash('wrong nonce') }),false)
+          assert.deepEqual((await Promise.all([consume()(input),consume()(input)])).sort(),[false,true])
+          assert.equal(await consume()(input),false)
+          const second = await activate()
+          const secondNonce = await approve({ binding: second, keySha256 })
+          const secondInput = { ...input, binding: second, nonceSha256: hash(secondNonce), validUntil: future() }
+          assert.equal(await consume()(secondInput),false)
+          await setup.query("UPDATE cloud_ai.shared_gpu SET state=jsonb_set(state,'{disabled}','true')")
+          assert.equal(await consume()({ ...secondInput, evidenceSha256: hash('other verified evidence') }),false)
+          const revoked = await activate({ invalidate: true })
+          await assert.rejects(approve({ binding: revoked, keySha256 }),{code:'pilot_enrollment_denied'})
+          const expiring = await activate()
+          const expiringNonce = await approve({ binding: expiring, keySha256 })
+          await setup.query('UPDATE cloud_ai.pilot_enrollment_permits SET expires_at=clock_timestamp() WHERE lease_id=$1',
+            [expiring.leaseId])
+          assert.equal(await consume()({ ...input, binding: expiring, nonceSha256: hash(expiringNonce),
+            evidenceSha256: hash('third verified evidence'), validUntil: future() }),false)
+          const { rows: [{ count }] } = await setup.query(`SELECT count(*)::int AS count FROM cloud_ai.pilot_enrollment_permits
+            WHERE consumed_at IS NOT NULL AND evidence_sha256=$1`,[evidenceSha256])
+          assert.equal(count,1)
+        } finally {
+          await setup.query('UPDATE cloud_ai.shared_gpu SET state=$1',[original])
+          await Promise.all([app.end(),enroller.end()])
+        }
+      })
       const openssl = process.env.CLOUD_AI_TEST_OPENSSL
       await t.test('two fenced jobs share one worker through a raw TCP relay and capture one credit each',
         { skip: !openssl }, async () => {

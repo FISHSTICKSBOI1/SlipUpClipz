@@ -43,3 +43,35 @@ test('Cloud pilot accepts only enrolled development subjects, audience, Native c
     assert.equal(await policy.authenticate(await jwt({}, {jku:'https://wrong.invalid/jwks'})),null)
     assert.equal(await policy.authenticate('bad-token'),null)
   })
+
+test('interactive pilot exchange requires PKCE, the exact callback, and matching verified ID and API subjects',
+  {skip:!josePath}, async () => {
+    const {complete} = require('../../tools/desktop-cloud-preview/pilot-auth0-rehearsal.cjs')
+    const jose = await import(pathToFileURL(josePath).href)
+    const {publicKey,privateKey} = await jose.generateKeyPair('RS256',{extractable:true})
+    const key = await jose.exportJWK(publicKey)
+    key.kid = 'pilot-exchange-fixture'
+    const jwks = {keys:[key]}, keys = jose.createLocalJWKSet(jwks)
+    const clientId = 'syntheticCloudNativeClient', subjects = ['auth0|pilotA','auth0|pilotB']
+    const policy = await createAuth0PilotVerifier({clientId,subjects,jwks,jose})
+    const now = Math.floor(Date.now()/1000)
+    const nonce = 'a'.repeat(43), verifier = 'b'.repeat(43), code = 'synthetic-code'
+    const sign = claims => new jose.SignJWT({iss:issuer,iat:now-1,exp:now+60,...claims})
+      .setProtectedHeader({alg:'RS256',typ:'JWT',kid:key.kid}).sign(privateKey)
+    async function attempt({ id = {}, access = {}, extra = {} } = {}) {
+      const id_token = await sign({aud:clientId,sub:subjects[0],nonce,...id})
+      const access_token = await sign({aud:audience,sub:subjects[0],azp:clientId,scope,permissions:[scope],...access})
+      return complete({clientId,subjects,keys,jose,policy,nonce,verifier,code,async send(url,options) {
+        assert.equal(url.href,issuer+'oauth/token')
+        assert.equal(options.redirect,'error')
+        assert.deepEqual(Object.fromEntries(options.body),{grant_type:'authorization_code', client_id:clientId,
+          code,code_verifier:verifier,redirect_uri:'http://127.0.0.1:54322/auth/callback'})
+        return Response.json({id_token,access_token,token_type:'Bearer',...extra})
+      }})
+    }
+    await attempt()
+    for (const changes of [{id:{nonce:'c'.repeat(43)}},{id:{aud:'other-client'}},{id:{exp:now-1}},
+      {access:{sub:subjects[1]}},{access:{permissions:[]}},{extra:{refresh_token:'test-only'}}]) {
+      await assert.rejects(attempt(changes))
+    }
+  })
