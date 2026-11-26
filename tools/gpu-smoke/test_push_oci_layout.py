@@ -138,8 +138,10 @@ class PushTests(unittest.TestCase):
               patch.object(tool.getpass, "getpass", side_effect=["fixture-user", "fixture-private-token"]),
               patch.object(tool, "push", side_effect=self.push)):
             self.assertEqual(tool.main([str(self.layout)]), 1)
-        self.assertEqual(stdout.getvalue(), "FAIL OCI_PUSH\n")
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(stdout.getvalue(), "FAIL OCI_PUSH reason=ValueError: registry response GET 403\n")
+        self.assertEqual(stderr.getvalue(), "STAGE authenticate\n")
+        for secret in ("fixture-user", "fixture-private-token"):
+            self.assertNotIn(secret, stdout.getvalue() + stderr.getvalue())
 
     def test_plain_http_requires_explicit_numeric_loopback_override(self):
         with self.assertRaisesRegex(ValueError, "registry origin"):
@@ -192,4 +194,4 @@ class DpapiRecordTest(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(push.main(["layout", "--publisher-dpapi", "missing/ghcr-salad-pilot-publisher.dpapi"]), 1)
-        self.assertEqual(out.getvalue().strip(), "FAIL OCI_PUSH")
+        self.assertTrue(out.getvalue().startswith("FAIL OCI_PUSH reason="))

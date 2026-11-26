@@ -25,6 +25,11 @@ BLOCK_SIZE = 1024 * 1024
 
 
 OWNER = "fishsticksboi1"
+SAFE_REASON = re.compile(r"[a-z ]{1,40}(?: (?:GET|HEAD|POST|PUT|PATCH) [0-9]{3})?")
+
+
+def progress(line):
+    print(line, file=sys.stderr, flush=True)
 
 
 def read_dpapi_token(record):
@@ -79,7 +84,8 @@ class Registry:
             conn.request(method, path, body=body, headers=headers or {})
             with conn.getresponse() as response:
                 if response.status not in expected:
-                    raise ValueError("registry response")
+                    # Sanitized: method and status only (no path, headers or body).
+                    raise ValueError(f"registry response {method} {response.status}")
                 data = response.read(read_limit + 1) if read_limit else b""
                 if len(data) > read_limit:
                     raise ValueError("registry response size")
@@ -111,14 +117,24 @@ class Registry:
     def upload_blob(self, digest, size, source):
         status, _, _ = self.authorized("HEAD", self.prefix + "/blobs/" + digest, {200, 404})
         if status == 200:
+            progress("  already in registry, skipped")
             return
         start = self.prefix + "/blobs/uploads/"
         _, headers, _ = self.authorized("POST", start, {202}, headers={"Content-Length": "0"})
         upload = urlsplit(urljoin(self.origin + start, headers["Location"]))
-        if (upload.scheme + "://" + upload.netloc != self.origin or upload.fragment
-                or not re.fullmatch(re.escape(start) + r"[A-Za-z0-9._~-]+", upload.path)
+        # Sanitized sub-reasons: never include the URL itself.
+        if upload.scheme + "://" + upload.netloc != self.origin:
+            raise ValueError("upload location origin")
+        if upload.fragment:
+            raise ValueError("upload location fragment")
+        # GHCR answers with /blobs/upload/<session> (singular); the OCI spec examples use /uploads/.
+        allowed = (start, self.prefix + "/blobs/upload/")
+        session_prefix = next((prefix for prefix in allowed if upload.path.startswith(prefix)), None)
+        if session_prefix is None:
+            raise ValueError("upload location prefix")
+        if (not re.fullmatch(re.escape(session_prefix) + r"[A-Za-z0-9._~-]+", upload.path)
                 or upload.path.rsplit("/", 1)[-1] in {".", ".."}):
-            raise ValueError("upload location")
+            raise ValueError("upload location session")
         # Preserve the registry's opaque upload state in the query string.
         if any(key == "digest" for key, _ in parse_qsl(upload.query, keep_blank_values=True)):
             raise ValueError("upload location digest")
@@ -168,9 +184,13 @@ def push(layout, username, password, *, origin=REGISTRY, allow_test_loopback=Fal
                 raise ValueError("blob digest or size")
             source.seek(0)
             blobs[digest] = (size, source)
+        progress("STAGE authenticate")
         registry.authenticate(username, password)
-        for digest, (size, source) in blobs.items():
+        for index, (digest, (size, source)) in enumerate(blobs.items(), 1):
+            progress(f"STAGE blob {index}/{len(blobs)} {digest[7:19]} {size} bytes")
             registry.upload_blob(digest, size, source)
+
+    progress("STAGE manifest")
 
     path = registry.prefix + "/manifests/" + DIGEST
     registry.authorized("PUT", path, {201}, headers={"Content-Type": MEDIA_TYPE}, body=manifest)
@@ -193,8 +213,10 @@ def main(args):
         if not username or ":" in username or not password:
             raise ValueError("missing publisher credential")
         push(Path(args[0]), username, password)
-    except (Exception, KeyboardInterrupt):
-        print("FAIL OCI_PUSH")
+    except (Exception, KeyboardInterrupt) as error:
+        # Only our own fixed ValueError messages are shown; anything else is reduced to its type.
+        detail = str(error) if isinstance(error, ValueError) and SAFE_REASON.fullmatch(str(error)) else ""
+        print(f"FAIL OCI_PUSH reason={type(error).__name__}{(': ' + detail) if detail else ''}")
         return 1
     print("PASS OCI_PUSH")
     return 0
