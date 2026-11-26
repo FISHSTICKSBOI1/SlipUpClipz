@@ -52,6 +52,15 @@ function createWorkerGenerations({transaction, resolveSecret, now = Date.now}) {
             AND c.revoked_at IS NULL AND c.expires_at > clock_timestamp())`,
       [jobId,executionId,workerId,epoch,fingerprint,hostGeneration])).rowCount === 1)
     },
+    async forInstance(instanceId, signal) {
+      const { rows } = await transaction(db => db.query(`SELECT generation_id,worker_id
+        FROM cloud_ai.worker_generations g WHERE pod_id=$1 AND invalidated_at IS NULL
+          AND EXISTS (SELECT 1 FROM cloud_ai.worker_certificates c WHERE g.generation_id=c.generation_id
+            AND c.revoked_at IS NULL AND c.expires_at > clock_timestamp())
+        LIMIT 2`, [instanceId]))
+      if (signal?.aborted || rows.length !== 1) return null
+      return { id: rows[0].worker_id, hostGeneration: rows[0].generation_id }
+    },
     async lookup(pin,{signal} = {}) {
       const row = await transaction(async db => (await db.query(`SELECT g.generation_id,g.worker_id,g.pod_id,
         c.secret_ref,c.expires_at FROM cloud_ai.worker_certificates c JOIN cloud_ai.worker_generations g USING(generation_id)

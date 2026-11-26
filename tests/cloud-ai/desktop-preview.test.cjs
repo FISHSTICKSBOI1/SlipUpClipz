@@ -32,3 +32,23 @@ test('cancelling a queued preview releases the simulated hold and suppresses lat
   assert.notEqual((await dispatch('GET', `/cloud-ai/jobs/${id}/audio`)).statusCode, 200)
   assert.deepEqual(body(await dispatch('GET', '/cloud-ai/balance')), { available: 10, reserved: 0 })
 })
+
+test('isolated desktop client follows real simulator phases and charges only after its sample is ready', async () => {
+  let at = Date.now(), execute
+  const dispatch = await createDesktopPreview(sample, run => { execute = run }, true, () => at)
+  const capacity = '/cloud-ai/capacity'
+  assert.deepEqual(body(await dispatch('GET', capacity)), { phase: 'stopped' })
+  assert.deepEqual(body(await dispatch('POST', capacity)), { phase: 'starting' })
+  at += 1700
+  assert.deepEqual(body(await dispatch('GET', capacity)), { phase: 'downloading', downloadPercent: 50 })
+  assert.deepEqual(body(await dispatch('GET', '/cloud-ai/balance')), { available: 10, reserved: 0 })
+  at += 1800
+  assert.deepEqual(body(await dispatch('GET', capacity)), { phase: 'ready' })
+  const { id } = body(await dispatch('POST', '/cloud-ai/jobs', true))
+  assert.deepEqual(body(await dispatch('GET', '/cloud-ai/balance')), { available: 9, reserved: 1 })
+  await execute()
+  const response = await dispatch('GET', `/cloud-ai/jobs/${id}/audio`)
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(Buffer.from(response.body, 'base64'), sample)
+  assert.deepEqual(body(await dispatch('GET', '/cloud-ai/balance')), { available: 9, reserved: 0 })
+})

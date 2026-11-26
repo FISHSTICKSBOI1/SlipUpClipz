@@ -18,6 +18,13 @@ function createCloudHandler({ service, enabled = false } = {}) {
       const token = auth.slice(7)
       const path = event.path
       const method = event.httpMethod
+      if (path === '/cloud-ai/capacity' && service.requestCapacity) {
+        if (method === 'GET') return reply(200, await service.capacityStatus(token))
+        if (method === 'POST') {
+          if (event.isBase64Encoded || event.body) return reply(400, { error: 'invalid_body' })
+          return reply(200, await service.requestCapacity(token))
+        }
+      }
       if (path === '/cloud-ai/balance' && method === 'GET') return reply(200, await service.balance(token))
       if (service.authorizeReference && path === '/cloud-ai/references' && method === 'POST') {
         if (event.isBase64Encoded || typeof event.body !== 'string' || Buffer.byteLength(event.body) > 1024) {

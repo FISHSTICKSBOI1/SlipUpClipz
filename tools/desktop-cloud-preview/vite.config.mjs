@@ -36,7 +36,10 @@ export default defineConfig(({ command }) => {
         name: 'offline-cloud-ai-preview',
         async configureServer(server) {
           const sample = readFileSync(new URL('../gpu-smoke/reference.espeak-ng.wav', import.meta.url))
-          const dispatch = await createDesktopPreview(sample)
+          const dispatch = await createDesktopPreview(sample, undefined, true)
+          const reconcile = setInterval(() => void dispatch.reconcile().catch(() => {}), 1000)
+          reconcile.unref()
+          server.httpServer?.once('close', () => clearInterval(reconcile))
           server.middlewares.use(async (req, res, next) => {
             if (req.headers.host !== host) return res.writeHead(403).end()
             if (!req.url?.startsWith(`${prefix}/`)) {

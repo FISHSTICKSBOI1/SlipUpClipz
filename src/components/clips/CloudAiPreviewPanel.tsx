@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
+import type { CloudCapacity } from '../../../electron/cloudAiClient'
 
 export type CloudAiPreview = {
+  capacity?: (start?: boolean) => Promise<CloudCapacity>
   balance: () => Promise<number>
   submit: () => Promise<string>
   status: (id: string) => Promise<'queued' | 'running' | 'succeeded' | 'cancelled' | 'failed'>
@@ -10,6 +12,17 @@ export type CloudAiPreview = {
 
 type PreviewTake = { id: string; url: string }
 type PreviewAttempt = { id?: string; cancelled: boolean }
+const capacityLabel: Record<CloudCapacity['phase'], string> = {
+  disabled: 'Cloud AI is paused.',
+  stopped: 'The shared worker is stopped.',
+  starting: 'Starting the shared worker…',
+  allocating: 'Waiting for a GPU…',
+  downloading: 'Downloading the worker image…',
+  initializing: 'Loading the voice model…',
+  ready: 'The shared worker is ready.',
+  interrupted: 'The worker was interrupted.',
+  stopping: 'The shared worker is shutting down…',
+}
 
 export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
   client: CloudAiPreview
@@ -24,6 +37,9 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
   const [consent, setConsent] = useState(false)
   const [submissionUnconfirmed, setSubmissionUnconfirmed] = useState(false)
   const [takes, setTakes] = useState<PreviewTake[]>([])
+  const [capacity, setCapacity] = useState<CloudCapacity | null>(null)
+  const [watchCapacity, setWatchCapacity] = useState(false)
+  const [starting, setStarting] = useState(false)
   const pending = useRef<PreviewAttempt | null>(null)
   const urls = useRef<string[]>([])
   const alive = useRef(true)
@@ -59,8 +75,42 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
     return () => { current = false }
   }, [active, client])
 
+  useEffect(() => {
+    if (!active || !watchCapacity || !client.capacity) return
+    let current = true
+    let timer: ReturnType<typeof setTimeout>
+    async function poll() {
+      try {
+        const observed = await client.capacity!()
+        if (current) setCapacity(observed)
+      } catch {
+        if (current) setCapacity(null)
+      } finally {
+        if (current) timer = setTimeout(poll, 800)
+      }
+    }
+    timer = setTimeout(poll, 800)
+    return () => { current = false; clearTimeout(timer) }
+  }, [active, client, watchCapacity])
+
+  async function startWorker() {
+    if (!client.capacity || starting) return
+    setStarting(true)
+    setError('')
+    setWatchCapacity(true)
+    try {
+      const started = await client.capacity(true)
+      if (alive.current) setCapacity(started)
+    } catch {
+      if (alive.current) setError('Could not confirm the start request. Check the worker status before trying again.')
+    } finally {
+      if (alive.current) setStarting(false)
+    }
+  }
+
   async function generate() {
-    if (!consent || submissionUnconfirmed || pending.current || balance === null || balance < 1) return
+    if (!consent || submissionUnconfirmed || pending.current || balance === null || balance < 1 ||
+      (client.capacity && capacity?.phase !== 'ready')) return
     const attempt: PreviewAttempt = { cancelled: false }
     pending.current = attempt
     setBusy(true)
@@ -133,6 +183,18 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
           <div><dt className="text-xs text-ink-muted">Simulated cost</dt><dd>1 test credit</dd></div>
         </dl>
       </div>
+      {client.capacity && (
+        <div className="space-y-2">
+          <p className="helper-text" role="status">
+            {capacity ? capacityLabel[capacity.phase] : starting ? capacityLabel.starting : 'Request Cloud AI to check worker availability.'}
+            {capacity?.downloadPercent !== undefined && ` ${capacity.downloadPercent}%`}
+          </p>
+          {(!capacity || capacity.phase === 'stopped') && (
+            <button type="button" className="btn-secondary" disabled={starting || balance === null || balance < 1}
+              onClick={() => void startWorker()}>Start shared worker</button>
+          )}
+        </div>
+      )}
       <label className="flex items-start gap-2 text-sm text-ink-soft">
         <input type="checkbox" className="mt-1 accent-accent" checked={consent} disabled={busy}
           onChange={event => setConsent(event.target.checked)} />
@@ -142,7 +204,8 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange }: {
       {status && <p className="helper-text" aria-hidden="true">{status}</p>}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn-primary" disabled={!consent || submissionUnconfirmed || busy || balance === null || balance < 1}
+        <button type="button" className="btn-primary" disabled={!consent || submissionUnconfirmed || busy || balance === null || balance < 1
+          || (!!client.capacity && capacity?.phase !== 'ready')}
           onClick={() => void generate()}>
           {takes.length ? 'Simulate another generation' : 'Simulate generation'}
         </button>

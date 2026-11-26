@@ -1,23 +1,32 @@
 import { request } from 'node:https'
 import { Readable } from 'node:stream'
 import { CloudDesktopError, type CloudRequest } from './cloudAiClient.ts'
+import { MAX_WAV_BYTES } from '../shared/aiReference.ts'
 
 function allowedRoute(method: CloudRequest['method'], path: string) {
   if (path === '/cloud-ai/balance') return method === 'GET'
+  if (path === '/cloud-ai/capacity') return method === 'GET' || method === 'POST'
   if (path === '/cloud-ai/jobs') return method === 'POST'
   const job = /^\/cloud-ai\/jobs\/[a-zA-Z0-9_-]{1,100}(\/audio)?$/.exec(path)
   return !!job && (method === 'GET' || (method === 'DELETE' && !job[1]))
 }
 
 /** The origin and optional private trust root come from main-process configuration. */
-export function createCloudAiHttps(origin: string, ca?: string) {
+export function createCloudAiHttps(origin: string, ca?: string, { pilotReferences = false } = {}) {
   let base: URL
   try { base = new URL(origin) } catch { throw new CloudDesktopError('invalid_cloud_origin') }
   if (base.protocol !== 'https:' || base.username || base.password
     || base.pathname !== '/' || base.search || base.hash) throw new CloudDesktopError('invalid_cloud_origin')
   return async ({ path, method, headers, body, signal }: CloudRequest): Promise<Response> => {
-    if (!allowedRoute(method, path) || (method === 'POST'
-      ? typeof body !== 'string' || Buffer.byteLength(body) > 4096 : body !== undefined)) {
+    const referenceFile = pilotReferences && /^\/cloud-ai\/references\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(path)
+    const referenceGrant = pilotReferences && path === '/cloud-ai/references' && method === 'POST'
+    const upload = referenceFile && method === 'POST'
+    const validBody = upload ? body instanceof Uint8Array && body.byteLength <= MAX_WAV_BYTES
+      : referenceGrant || (path === '/cloud-ai/jobs' && method === 'POST')
+        ? typeof body === 'string' && Buffer.byteLength(body) <= (referenceGrant ? 1024 : 4096)
+        : body === undefined
+    const route = allowedRoute(method, path) || referenceGrant || (referenceFile && ['POST', 'DELETE'].includes(method))
+    if (!route || !validBody) {
       throw new CloudDesktopError('invalid_cloud_route')
     }
     return new Promise((resolve, reject) => {
@@ -27,7 +36,8 @@ export function createCloudAiHttps(origin: string, ca?: string) {
         headers: {
           authorization: headers.authorization,
           'Accept-Encoding': 'identity',
-          ...(body !== undefined && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }),
+          ...(body !== undefined && { 'Content-Type': upload ? 'audio/wav' : 'application/json',
+            'Content-Length': Buffer.byteLength(body) }),
         },
       }, incoming => {
         const status = incoming.statusCode ?? 0

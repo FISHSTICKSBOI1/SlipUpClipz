@@ -3,6 +3,9 @@ const { createHash, randomUUID } = require('node:crypto')
 const { ACTIVE, CloudError, fail, identifier, view, terminalAck } = require('./domain.cjs')
 const { memoryPort } = require('./memory-port.cjs')
 const { createReferences, requestDigest } = require('./references.cjs')
+const { createSharedGpu } = require('./shared-gpu.cjs')
+const { batchDispatch } = require('./dispatch-batch.cjs')
+const { isIsolatedHostedProvider } = require('./provider/hosted-pilot.cjs')
 const MODEL = Object.freeze({
   id: 'Qwen/Qwen3-TTS-12Hz-0.6B-Base',
   temperature: 1.05,
@@ -45,9 +48,21 @@ async function bounded(operation, ms, code, signal) {
 }
 
 // Persistence operations are atomic; external I/O never runs inside them.
-function createCloudService({ repository, authenticate, verifyPurchase, media, referenceStorage, provider, now=Date.now, policy:overrides={} }) {
+function createCloudService({ repository, authenticate, verifyPurchase, media, referenceStorage, provider,
+  now=Date.now, policy:overrides={}, sharedGpu }) {
   if(!repository || typeof authenticate!=='function' || !media || !provider?.generate)throw Error('Cloud server dependencies are required')
-  const port=repository.transaction ? memoryPort(repository) : repository
+  const port=repository.transaction ? memoryPort(repository, !!sharedGpu) : repository
+  const batchSize=sharedGpu?.maxBatchSize ?? 4
+  const hosted=isIsolatedHostedProvider(provider)
+  if(hosted && (sharedGpu?.isolatedHostedPilot!==true || batchSize!==1 || verifyPurchase)) {
+    throw Error('invalid_hosted_pilot_configuration')
+  }
+  if(sharedGpu && (![1,2,3,4,8].includes(batchSize) || (batchSize===8&&sharedGpu.experimentalBurst!==true) ||
+    typeof port.claimDispatchBatch!=='function' || (!hosted&&provider.kind!=='in-process-simulation') ||
+    typeof provider.generateBatch!=='function' || typeof provider.reconcile!=='function' || !referenceStorage)) {
+    throw Error('invalid_shared_dispatch_configuration')
+  }
+  const lifecycle=sharedGpu && createSharedGpu({repository,provider,config:sharedGpu})
   const policy=Object.freeze({...DEFAULT_POLICY,...overrides})
   for(const n of Object.values(policy))if(!Number.isSafeInteger(n)||n<1)throw Error('Invalid cloud policy')
   const controllers=new Map(),workerId=randomUUID()
@@ -93,15 +108,22 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     }))
   }
   async function acknowledgeProvider(id,ack){
-    if(!terminalAck(ack))return false
+    if(!terminalAck(ack) || (hosted ? ack.evidence?.kind!=='supervised-pilot' : ack.evidence?.kind==='supervised-pilot'))return false
     return port.complete({id,ack,at:now()})
   }
-  async function runJob(id){
+  async function prepareJob(id){
     identifier(id)
     const job=await port.claim({id,workerId,policy,at:now()})
     if(!job){await cleanup(id);return}
     if(job.action==='reconcile_only'){await reconcile(id);return}
-    if(!await port.markDispatch({id,executionId:job.executionId,workerId,at:now()}))return
+    if(await port.markDispatch({id,executionId:job.executionId,workerId,at:now()}))return job
+  }
+  async function runJob(id){
+    if(lifecycle)fail('shared_dispatch_required',503)
+    const job=await prepareJob(id)
+    if(job)await executeJob(id,job,request=>provider.generate(request))
+  }
+  async function executeJob(id,job,generate){
     const controller=new AbortController();controllers.set(id,controller)
     let heartbeatBusy=false
     const heartbeat=port.heartbeat?setInterval(async()=>{
@@ -112,11 +134,12 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     heartbeat?.unref()
     try{
       const wav=await bounded(async signal=>{
-        const result=await provider.generate({jobId:id,executionId:job.executionId,owner:job.owner,referenceId:job.referenceId,referenceSha256:job.referenceSha256,text:job.text,refText:job.refText,language:'English',model:MODEL,deadline:job.runUntil,signal,
+        const result=await generate({jobId:id,executionId:job.executionId,owner:job.owner,referenceId:job.referenceId,referenceSha256:job.referenceSha256,text:job.text,refText:job.refText,language:'English',model:MODEL,deadline:job.runUntil,signal,
           onProgress:async progress=>{if(progress?.executionId===job.executionId&&progress.disposition==='in_progress'&&port.recordProgress)await port.recordProgress({id,executionId:job.executionId,at:now()})}})
         const bytes=result?.wav instanceof Uint8Array ? Buffer.from(result.wav) : null
         if(!await acknowledgeProvider(id,result?.completion))fail('provider_completion_unverified')
         if(result.completion.disposition==='absent_fenced')fail('generation_stopped')
+        if(result.status && result.status!=='succeeded')fail('generation_failed')
         if(result.completion.evidence && (!bytes ||
           result.completion.evidence.resultSha256!==createHash('sha256').update(bytes).digest('hex')))fail('provider_output_unverified')
         if(!ACTIVE.has((await port.get({id})).status))await cleanup(id)
@@ -168,7 +191,7 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
         try{
           const ack=await bounded(signal=>provider.reconcile({jobId:id,executionId:job.executionId,cancel:true,signal}),policy.reconciliationTimeoutMs,'provider_timeout')
           if(ack?.disposition==='absent_fenced'&&ack.executionId===job.executionId&&ack.fenced===true&&ack.durable===true){
-            await port.complete({id,ack:{executionId:ack.executionId,terminal:true,fenced:true,durable:true,disposition:'absent_fenced',evidence:ack.evidence},at:now()})
+            if(!await acknowledgeProvider(id,{...ack,terminal:true}))return
             await port.settle({id,status:'failed',error:'generation_stopped',at:now()})
           }else if(await acknowledgeProvider(id,ack)){
             // A recovered terminal execution without a durably closed output
@@ -193,14 +216,42 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   }
   // Explicit internal local worker entry point, not an endpoint or timer.
   async function workOnce(){
+    if(lifecycle){
+      await lifecycle.tick()
+      const dispatch=await lifecycle.acquireDispatch()
+      if(dispatch){
+        try{
+          const events=await port.claimDispatchBatch({workerId,at:now(),limit:batchSize})
+          const prepared=await Promise.allSettled(events.map(event=>prepareJob(event.jobId)))
+          const generate=batchDispatch(provider,lifecycle,dispatch)
+          const executed=await Promise.allSettled(prepared.map((result,index)=>
+            result.status==='fulfilled' && result.value ? executeJob(events[index].jobId,result.value,generate) : undefined))
+          if(port.finishOutbox)await Promise.all(events.map((event,index)=>port.finishOutbox({
+            id:event.id,workerId,lease:event.lease,at:now(),
+            ok:prepared[index].status==='fulfilled'&&executed[index].status==='fulfilled',
+          })))
+          if(events.length)return true
+        }finally{await lifecycle.releaseDispatch(dispatch)}
+      }
+    }
     if(!port.claimOutbox)return false
-    const event=await port.claimOutbox({workerId,at:now()});if(!event)return false
+    const event=await port.claimOutbox({workerId,at:now(),maintenanceOnly:!!lifecycle});if(!event)return false
     let ok=false
-    try{if(event.kind==='dispatch')await runJob(event.jobId);else{await reconcile(event.jobId);await cleanup(event.jobId)}ok=true}
+    try{if(event.kind==='dispatch'&&!lifecycle)await runJob(event.jobId);else{await reconcile(event.jobId);await cleanup(event.jobId)}ok=true}
     finally{await port.finishOutbox({id:event.id,workerId,lease:event.lease,at:now(),ok})}
     return true
   }
   return Object.freeze({createJob,getJob,cancelJob,readOutput,balance,grantPurchase,runJob,sweep,workOnce,
+    ...(lifecycle && {
+      async requestCapacity(token){
+        const owner=await principal(token)
+        if((await port.balance({owner})).available<policy.creditsPerJob)fail('insufficient_credits',402)
+        return lifecycle.request()
+      },
+      async capacityStatus(token){await principal(token);return lifecycle.status()},
+      reconcileCapacity: lifecycle.tick,
+      emergencyStop: lifecycle.emergencyStop,
+    }),
     ...(references && {authorizeReference:references.authorizeReference,stageReference:references.stageReference,
       releaseUnclaimed:references.releaseUnclaimed,readReferenceForExecution:references.readReferenceForExecution})})
 }

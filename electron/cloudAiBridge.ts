@@ -2,6 +2,8 @@
 export function cloudAiBridge(invoke: (channel: string, ...args: unknown[]) => Promise<unknown>) {
   return Object.freeze({
     balance: () => invoke('cloud-ai:balance'),
+    requestCapacity: () => invoke('cloud-ai:request-capacity'),
+    capacityStatus: () => invoke('cloud-ai:capacity-status'),
     submit: (input: { consent: boolean; audioWav: Uint8Array; text: string; refText: string }) =>
       invoke('cloud-ai:submit', input),
     recover: () => invoke('cloud-ai:recover'),

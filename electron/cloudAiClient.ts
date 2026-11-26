@@ -3,15 +3,19 @@ import { MAX_REFERENCE_TEXT_CHARS, MAX_WAV_BYTES, referenceDurationMsAllowed } f
 import type { CloudRecovery, RecoveryEntry } from './cloudAiRecovery.ts'
 
 export type CloudJobStatus = 'queued' | 'running' | 'succeeded' | 'cancelled' | 'failed'
+export type CloudCapacity = {
+  phase: 'disabled' | 'stopped' | 'starting' | 'allocating' | 'downloading' | 'initializing' | 'ready' | 'interrupted' | 'stopping'
+  downloadPercent?: number
+}
 type CloudJob = { id: string; status: CloudJobStatus; reservedCredits: number; chargedCredits: number }
 // The account is an immutable subject from the trusted session issuer.
-type CloudSession = { token: string; expiresAt: number; account?: string }
-type ReferenceGrant = { referenceId: string; consentId: string; sha256: string; expiresAt: number }
+export type CloudSession = { token: string; expiresAt: number; account?: string }
+export type ReferenceGrant = { referenceId: string; consentId: string; sha256: string; expiresAt: number }
 export type CloudRequest = {
   path: string
   method: 'GET' | 'POST' | 'DELETE'
   headers: { authorization: string; 'Content-Type'?: string }
-  body?: string
+  body?: string | Uint8Array
   signal: AbortSignal
 }
 type Options = {
@@ -19,8 +23,9 @@ type Options = {
   session: () => CloudSession | null
   request: (request: CloudRequest) => Promise<Response>
   recovery?: CloudRecovery
-  // These are trusted, authenticated ports. No upload or consent route exists yet.
-  authorizeReference: (session: CloudSession, digest: string, signal: AbortSignal) => Promise<ReferenceGrant>
+  // These are trusted, authenticated ports used by main.
+  authorizeReference: (session: CloudSession, digest: string, signal: AbortSignal,
+    input: { text: string; refText: string }) => Promise<ReferenceGrant>
   stageReference: (session: CloudSession, grant: ReferenceGrant, audio: Uint8Array, signal: AbortSignal) => Promise<void>
   releaseUnclaimed: (session: CloudSession, grant: ReferenceGrant, signal: AbortSignal) => Promise<void>
 }
@@ -208,6 +213,17 @@ export function createCloudAiClient(options: Options) {
   }
 
   return {
+    async capacity(start = false): Promise<CloudCapacity> {
+      const session = currentSession()
+      const result = await send(session, start ? 'POST' : 'GET', '/cloud-ai/capacity') as CloudCapacity
+      stillAuthorized(session)
+      requireValue(result && ['disabled', 'stopped', 'starting', 'allocating', 'downloading', 'initializing',
+        'ready', 'interrupted', 'stopping'].includes(result.phase), 'invalid_response')
+      const downloadPercent = result.downloadPercent
+      requireValue(downloadPercent === undefined || (result.phase === 'downloading' &&
+        Number.isInteger(downloadPercent) && downloadPercent >= 0 && downloadPercent <= 100), 'invalid_response')
+      return { phase: result.phase, ...(downloadPercent !== undefined && { downloadPercent }) }
+    },
     async balance() {
       const session = currentSession()
       const payload = await send(session, 'GET', '/cloud-ai/balance') as { available?: unknown; reserved?: unknown }
@@ -230,7 +246,7 @@ export function createCloudAiClient(options: Options) {
         let admissionAttempted = false
         try {
           stillAuthorized(session)
-          grant = await bounded(signal => options.authorizeReference(session, digest, signal))
+          grant = await bounded(signal => options.authorizeReference(session, digest, signal, { text: target, refText: transcript }))
           const approved = grant
           requireValue(approved?.sha256 === digest && Number.isFinite(approved.expiresAt)
             && approved.expiresAt > Date.now(), 'verified_permission_required')

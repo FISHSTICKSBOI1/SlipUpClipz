@@ -20,14 +20,15 @@ function job(r) {
     objectKey:r.object_key,text:r.prompt,refText:r.ref_text,
     cleanup:{referencePending:r.reference_pending,outputPending:r.output_pending},cleanupPending:r.reference_pending||r.output_pending}
 }
-function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:injectedPool, privateReferences=false, confirmReferenceErasure }={}) {
+function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:injectedPool, privateReferences=false,
+  confirmReferenceErasure, sharedGpu=false, sharedGpuControllerPool }={}) {
   if(config.user!=='cloud_ai_app'||config.database!=='slipupclipz_cloud_ai')throw Error('Invalid runtime database role')
   const pool=injectedPool||new Pool({...config,max:8,idleTimeoutMillis:10000,maxLifetimeSeconds:300})
   pool.on('error',()=>{}) // Never emit driver messages containing customer values.
-  async function tx(fn){
+  async function tx(fn, connectionPool=pool){
     for(let attempt=0;attempt<3;attempt++){
       let c,broken=false
-      try{c=await pool.connect();await c.query('BEGIN ISOLATION LEVEL READ COMMITTED');const result=await fn(c);await c.query('COMMIT');return result}
+      try{c=await connectionPool.connect();await c.query('BEGIN ISOLATION LEVEL READ COMMITTED');const result=await fn(c);await c.query('COMMIT');return result}
       catch(e){if(c)try{await c.query('ROLLBACK')}catch{broken=true}
         if(['40001','40P01'].includes(e.code)&&attempt<2)continue
         if(e instanceof CloudError)throw e
@@ -79,6 +80,44 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
     if(!r)return null;if(r.fingerprint!==fingerprint)fail('idempotency_conflict',409);return view(job(r))
   }
   const port={
+    ...(sharedGpu && {
+      sharedGpuTransaction: mutate=>tx(async c=>{
+        if (sharedGpuControllerPool) {
+          const identity=await one(c,`SELECT session_user='cloud_ai_gpu_controller' AND current_user=session_user
+            AND current_database()='slipupclipz_cloud_ai' AS trusted`)
+          if (!identity.trusted) fail('database_unavailable',503)
+        }
+        // Same lock used by admission, job transitions and consent checks.
+        await c.query('SELECT cloud_ai.lock_capacity()')
+        const {state}=await one(c,'SELECT state FROM cloud_ai.shared_gpu WHERE singleton FOR UPDATE')
+        const facts=await one(c,`SELECT
+          floor(extract(epoch FROM clock_timestamp())*1000)::bigint AS at,
+          EXISTS(SELECT 1 FROM cloud_ai.jobs WHERE status IN ('queued','running')) AS queued,
+          EXISTS(SELECT 1 FROM cloud_ai.job_executions WHERE state='occupied' AND dispatch_started_at IS NOT NULL) AS occupied`)
+        const before=JSON.stringify(state)
+        const result=mutate(state,{...facts,at:number(facts.at)})
+        if(JSON.stringify(state)!==before)await c.query('UPDATE cloud_ai.shared_gpu SET state=$1 WHERE singleton',[state])
+        return result
+      },sharedGpuControllerPool),
+      claimDispatchBatch:({workerId,at,limit})=>tx(async c=>{
+        const {rows}=await c.query(`WITH candidates AS (
+          SELECT o.outbox_id,j.created_at,j.account_id,
+            row_number() OVER (PARTITION BY j.account_id ORDER BY j.created_at,j.job_id) AS owner_rank
+          FROM cloud_ai.outbox o JOIN cloud_ai.jobs j USING(job_id)
+          LEFT JOIN cloud_ai.job_executions e USING(job_id)
+          WHERE o.kind='dispatch' AND NOT o.completed AND o.available_at<=$3
+            AND (o.locked_until IS NULL OR o.locked_until<=$3)
+            AND (j.status='queued' OR (j.status='running' AND e.dispatch_started_at IS NULL AND e.lease_until<=$3))
+        ), locked AS (
+          SELECT o.outbox_id FROM cloud_ai.outbox o JOIN candidates q USING(outbox_id)
+          WHERE q.owner_rank=1 AND NOT o.completed AND (o.locked_until IS NULL OR o.locked_until<=$3)
+          ORDER BY q.created_at,o.outbox_id LIMIT $4 FOR UPDATE OF o SKIP LOCKED
+        )
+        UPDATE cloud_ai.outbox o SET locked_by=$1,locked_until=$2,attempts=o.attempts+1
+        FROM locked WHERE o.outbox_id=locked.outbox_id RETURNING o.*`,[workerId,date(at+300000),date(at),limit])
+        return rows.map(r=>({id:r.outbox_id,jobId:r.job_id,lease:ms(r.locked_until)}))
+      }),
+    }),
     ...(privateReferences ? postgresReferences(tx,one,date,confirmReferenceErasure) : {}),
     purchaseContract:'catalog-v1', close:()=>pool.end(),
     replay:args=>tx(c=>replay(c,args)),
@@ -90,6 +129,14 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
       const {owner,request:r,fingerprint,ref,policy:p,at,referenceRequestDigest}=args
       const a=await account(c,owner),prior=await replay(c,{owner,key:r.key,fingerprint});if(prior)return prior
       await c.query('SELECT cloud_ai.lock_capacity()')
+      if(sharedGpu){
+        const ready=await one(c,`SELECT state->'lease'->>'phase'='ready'
+          AND NOT (state->>'disabled')::boolean
+          AND (state->'lease'->>'deadline')::bigint > extract(epoch FROM clock_timestamp())*1000 + $1
+          AND (state->'lease'->>'lastObservationAt')::bigint + 60000 > extract(epoch FROM clock_timestamp())*1000
+          AS allowed FROM cloud_ai.shared_gpu WHERE singleton`,[p.jobTtlMs])
+        if(ready?.allowed!==true)fail('cloud_worker_not_ready',409)
+      }
       const cap=await one(c,'SELECT * FROM cloud_ai.cloud_capacity WHERE id=1')
       const upload=privateReferences && await one(c,'SELECT * FROM cloud_ai.reference_uploads WHERE reference_id=$1 FOR UPDATE',[r.referenceId])
       const reference=await one(c,'SELECT * FROM cloud_ai.media_references WHERE reference_id=$1 FOR UPDATE',[r.referenceId])
@@ -244,9 +291,11 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
         })
       }finally{await tx(c=>c.query("UPDATE cloud_ai.scheduler_leases SET locked_by=NULL,locked_until=NULL,last_completed_at=$2 WHERE name='reconcile_due_jobs' AND locked_by=$1",[workerId,date(at)]))}
     },
-    claimOutbox:({workerId,at})=>tx(async c=>{
+    claimOutbox:({workerId,at,maintenanceOnly=false})=>tx(async c=>{
       const r=await one(c,`UPDATE cloud_ai.outbox SET locked_by=$1,locked_until=$2,attempts=attempts+1 WHERE outbox_id=(SELECT outbox_id FROM cloud_ai.outbox
-        WHERE NOT completed AND available_at<=$3 AND (locked_until IS NULL OR locked_until<=$3) ORDER BY available_at,outbox_id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`,[workerId,date(at+30000),date(at)])
+        WHERE NOT completed AND available_at<=$3 AND (NOT $4::boolean OR kind<>'dispatch'
+          OR EXISTS(SELECT 1 FROM cloud_ai.jobs j WHERE j.job_id=cloud_ai.outbox.job_id AND j.status NOT IN ('queued','running')))
+        AND (locked_until IS NULL OR locked_until<=$3) ORDER BY available_at,outbox_id FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING *`,[workerId,date(at+30000),date(at),maintenanceOnly])
       return r?{id:r.outbox_id,jobId:r.job_id,kind:r.kind,lease:ms(r.locked_until)}:null
     }),
     finishOutbox:({id,workerId,lease,at,ok})=>tx(async c=>{

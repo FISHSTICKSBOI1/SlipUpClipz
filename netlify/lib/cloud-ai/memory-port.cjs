@@ -17,7 +17,7 @@ function finish(s,j,status,at,error) {
   Object.assign(j,{status,error,finishedAt:at,cleanup:{referencePending:true,outputPending:true}})
   delete j.text; delete j.refText; refresh(j); return true
 }
-function memoryPort(repository) {
+function memoryPort(repository, sharedGpu = false) {
   const tx=fn=>repository.transaction(fn)
   const replay=(s,owner,key,fingerprint)=>{
     const id=s.requestKeys.get(`${owner}:${key}`); if(!id)return null
@@ -28,6 +28,7 @@ function memoryPort(repository) {
     replay: ({owner,key,fingerprint})=>tx(s=>replay(s,owner,key,fingerprint)),
     admit: ({owner,request,fingerprint,ref,policy:p,at,referenceRequestDigest})=>tx(s=>{
       const prior=replay(s,owner,request.key,fingerprint);if(prior)return prior
+      if(sharedGpu && !sharedGpuReady(s.sharedGpu,at,p.jobTtlMs))fail('cloud_worker_not_ready',409)
       if(ref.expiresAt<=at)fail('invalid_reference')
       const j={id:randomUUID(),owner,referenceId:request.referenceId,referenceSha256:ref.sha256,consentId:request.consentId,
         text:request.text,refText:request.refText,fingerprint,cost:p.creditsPerJob,status:'queued',createdAt:at,
@@ -47,6 +48,15 @@ function memoryPort(repository) {
       if(upload)upload.state='claimed'
       s.ledger.push({id:`reserve:${j.id}`,owner,jobId:j.id,kind:'reserve',credits:j.cost,at});return view(j)
     }),
+    ...(sharedGpu && {
+      claimDispatchBatch:({limit})=>tx(s=>{
+        const owners=new Set()
+        return [...s.jobs.values()].filter(job=>{
+          if(job.status!=='queued'||owners.has(job.owner))return false
+          owners.add(job.owner);return true
+        }).slice(0,limit).map(job=>({jobId:job.id}))
+      }),
+    }),
     get: ({id})=>tx(s=>s.jobs.get(id)),
     getOwned: ({owner,id})=>tx(s=>view(owned(s,owner,id))),
     balance: ({owner})=>tx(s=>{const a=s.accounts.get(owner);return {available:a?a.balance-a.held:0,reserved:a?.held||0}}),
@@ -54,7 +64,8 @@ function memoryPort(repository) {
       const j=s.jobs.get(id);if(!j||j.status!=='queued')return null
       if(j.expiresAt<=at||!permission(s,j,at)){finish(s,j,'failed',at,'expired_or_permission_revoked');return null}
       if([...s.jobs.values()].filter(j=>j.providerState==='occupied').length>=p.maxActiveGlobal)return null
-      Object.assign(j,{status:'running',providerState:'occupied',executionId:randomUUID(),workerId,runUntil:Math.min(j.expiresAt,at+p.executionTimeoutMs)})
+      Object.assign(j,{status:'running',providerState:'occupied',executionId:randomUUID(),workerId,
+        workerLeaseUntil:at+30_000,runUntil:Math.min(j.expiresAt,at+p.executionTimeoutMs)})
       return j
     }),
     markDispatch: ({id,executionId,workerId})=>tx(s=>{const j=s.jobs.get(id);if(j?.status!=='running'||j.executionId!==executionId||j.workerId!==workerId||j.dispatchStarted)return false;j.dispatchStarted=true;return true}),
@@ -121,5 +132,9 @@ function memoryPort(repository) {
       s.receipts.set(key,{owner:r.owner,credits:r.credits});s.ledger.push({id:`purchase:${key}`,owner:r.owner,kind:'purchase',credits:r.credits,at});return {applied:true}
     }),
   }
+}
+function sharedGpuReady(state,at,jobTtlMs) {
+  const lease=state?.lease
+  return !state?.disabled&&lease?.phase==='ready'&&lease.deadline>at+jobTtlMs&&at-lease.lastObservationAt<60_000
 }
 module.exports={memoryPort}

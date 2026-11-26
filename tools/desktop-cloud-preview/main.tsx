@@ -39,6 +39,7 @@ async function request(path: string, method = 'GET') {
 
 const client: CloudAiPreview = {
   balance: async () => (await (await request('/balance')).json()).available,
+  capacity: async start => (await request('/capacity', start ? 'POST' : 'GET')).json(),
   submit: async () => {
     const response = await request('/jobs', 'POST')
     const job = await response.json().catch(() => null)

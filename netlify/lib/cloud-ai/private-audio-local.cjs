@@ -53,6 +53,10 @@ function createLocalAudioBroker({ filename, key, authorize, now = Date.now }) {
     } catch { fail('storage_unavailable',503) }
   }
   return Object.freeze({
+    hasErasureFence(referenceId, writeId) {
+      const row = select.get(`tmp/references/${identifier(referenceId)}`)
+      return Boolean(row && row.write_id === writeId && row.fence_id && !row.ciphertext)
+    },
     close() {
       try { db.close() } finally { credential.fill(0) }
     },

@@ -22,6 +22,12 @@ function transition(row, r, occupied, capacity) {
       epoch:randomUUID(), owner:null, until:0, cancel:false, receiptId:null, resultHash:null,
       fingerprint:p.fingerprint || null, cleanupPending:false }
     if (r.operation === 'submit' && (p.profileDigest !== PROFILE_DIGEST || !sha256(p.fingerprint))) throw error('controller_invalid_submission')
+    if (r.operation === 'submit' && p.targetWorker !== undefined) {
+      const { id, hostGeneration } = p.targetWorker ?? {}
+      if (!r.requireBoundWorker || !uuid(id) || !uuid(hostGeneration)) throw error('controller_invalid_submission')
+      row.owner = id
+      row.hostGeneration = hostGeneration
+    } else if (r.operation === 'submit' && r.requireBoundWorker) throw error('controller_invalid_submission')
     if (terminal(row.state)) row.receiptId = randomUUID()
   } else if (r.operation === 'submit') throw error('controller_duplicate_execution')
   const next = { ...row }
@@ -53,12 +59,14 @@ function transition(row, r, occupied, capacity) {
   return { row:next, reply:{...next, profileDigest:PROFILE_DIGEST, simulationOnly:true,
     terminal:terminal(next.state), fenced:terminal(next.state), durable:terminal(next.state) } }
 }
-function createController({ repository, clientKey, workerKey, authenticateWorker, verifyTermination, now=Date.now }) {
+function createController({ repository, clientKey, workerKey, authenticateWorker, verifyTermination,
+  requireTerminationReceipt=false, now=Date.now }) {
   const validKey = key => Buffer.isBuffer(key) && key.length === 32
   if (!validKey(clientKey) || (authenticateWorker === undefined
     ? !validKey(workerKey) || clientKey.equals(workerKey)
     : typeof authenticateWorker !== 'function' || workerKey !== undefined) ||
-    (verifyTermination !== undefined && (typeof verifyTermination !== 'function' || !authenticateWorker))) {
+    (verifyTermination !== undefined && (typeof verifyTermination !== 'function' || !authenticateWorker)) ||
+    (requireTerminationReceipt && !verifyTermination)) {
     throw error('controller_configuration')
   }
   const clientCredential=Buffer.from(clientKey)
@@ -97,14 +105,15 @@ function createController({ repository, clientKey, workerKey, authenticateWorker
         let verified
         try { verified=await bounded(signal=>verifyTermination(binding,{signal}),Math.min(2000,r.expiresAt-now())) }
         catch { throw error('controller_termination_unverified') }
-        if((verified!==true&&!uuid(verified?.receiptId))||r.expiresAt<=now())throw error('controller_termination_unverified')
+        if((!uuid(verified?.receiptId)&&(requireTerminationReceipt||verified!==true))||r.expiresAt<=now())throw error('controller_termination_unverified')
         // Only the trusted verifier may supply the identity of the local evidence.
         if(verified!==true)r.terminationReceiptId=verified.receiptId
         r.payload={...r.payload,simulatedStopped:true}
       }
       let result
       // Only the transport verifier may establish a principal.
-      try { result=await bounded(()=>repository.apply({...r,workerPrincipal,hostGeneration,credentialPin,at:now()}),5000) }
+      try { result=await bounded(()=>repository.apply({...r,workerPrincipal,hostGeneration,credentialPin,
+        requireBoundWorker:requireTerminationReceipt,at:now()}),5000) }
       catch(e){throw error(/^controller_[a-z_]+$/.test(e?.code)?e.code:'controller_registry_unavailable')}
       return seal(key,'response',{requestId:r.requestId,executionId:r.executionId,jobId:r.jobId,payload:result})
     } })

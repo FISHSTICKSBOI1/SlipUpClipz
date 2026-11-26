@@ -79,4 +79,84 @@ test('mutual TLS rejects unregistered or revoked workers and preserves controlle
     inventory.get(pin(rotated)).expiresAt=Date.now()+60000
     termination={receiptId:randomUUID()}
     assert.equal((await worker(rotated)('finish',job,{workerId:id,epoch,state:'failed'})).receiptId,termination.receiptId)
+
+    await t.test('isolated worker pulls one bound job and returns media only after independent execution proof', async () => {
+      const { createPilotWorkerBroker, createPilotWorker } =
+        require('../../netlify/lib/cloud-ai/provider/hosted-pilot.cjs')
+      const { wav } = require('./fixtures.cjs')
+      const { digest, PROFILE } = require('../../netlify/lib/cloud-ai/provider/profile.cjs')
+      const reference = wav()
+      const result = wav(1200)
+      const shutdown = new AbortController()
+      const prepared = { jobId: randomUUID(), executionId: randomUUID(), owner: 'alice',
+        referenceId: randomUUID(), referenceSha256: digest(reference), text: 'A synthetic line.',
+        refText: 'A synthetic reference.', language: 'English',
+        model: { id: PROFILE.model, temperature: 1.05, subtalker_temperature: 1.05 },
+        deadline: Date.now() + 15000, signal: shutdown.signal }
+      let pilotClient, fence, reads = 0
+      const broker = createPilotWorkerBroker({
+        client: (...args) => pilotClient(...args),
+        activeWorker: async () => ({ id, hostGeneration }),
+        async readReference(binding) {
+          assert.equal(binding.owner, 'alice')
+          assert.equal(binding.executionId, prepared.executionId)
+          reads++
+          return reference
+        },
+      })
+      const second = createWorkerTlsServer({ clientKey, lookup: p => inventory.get(p),
+        tls: { ...serverIdentity, ca: [rotated.cert, outsider.cert] }, pilot: broker,
+        verifyTermination: binding => binding.epoch === fence?.epoch && binding.resultHash === digest(result) &&
+          binding.hostGeneration === hostGeneration ? { receiptId: randomUUID() } : false,
+        repository: { async apply(request) {
+          const { row, reply } = transition(rows.get(request.executionId), request, 0, 1)
+          if (row) rows.set(request.executionId, row)
+          return reply
+        } },
+      })
+      const outsiderId = randomUUID()
+      inventory.set(pin(outsider), { hostGeneration: randomUUID(), id: outsiderId, key,
+        revoked: false, expiresAt: Date.now() + 60000 })
+      await new Promise(resolve => second.server.listen(0, '127.0.0.1', resolve))
+      const endpoint = 'https://127.0.0.1:' + second.server.address().port
+      const transportFor = identity => createWorkerTlsTransport({ origin: endpoint,
+        tls: { ...identity, ca: serverIdentity.cert } })
+      const trusted = transportFor(rotated)
+      const unrelated = transportFor(outsider)
+      pilotClient = createChannel({ controller: second.controller, role: 'client', key: clientKey })
+      const launch = createPilotWorker({ transport: trusted, workerId: id, key, runtime: {
+        async run({ reference: received }) {
+          assert.deepEqual(received, reference)
+          return result
+        },
+        async stopAndFence(binding) {
+          fence = binding
+          return { ...binding, exited: true, fenced: true }
+        },
+      } })
+      const output = broker.generate(randomUUID(), prepared)
+      void output.catch(() => {})
+      // Wait for the controller's accepted state without claiming the assignment.
+      try {
+        for (let i = 0; !rows.has(prepared.executionId) && i < 30; i++) {
+          await new Promise(resolve => setTimeout(resolve, 10))
+        }
+        assert(rows.has(prepared.executionId))
+        await assert.rejects(unrelated.pilot('assignment'), { code: 'controller_authentication' })
+        await assert.rejects(trusted.pilot('result', prepared.executionId, result), { code: 'controller_authentication' })
+        const otherChannel = createChannel({ controller: unrelated, role: 'worker', key })
+        await assert.rejects(otherChannel('claim', { jobId: prepared.jobId, executionId: prepared.executionId }, { workerId: outsiderId,
+          fingerprint: rows.get(prepared.executionId).fingerprint }), { code: 'controller_authentication' })
+        assert.equal(await launch.poll(), true)
+        const receipt = await output
+        assert.equal(receipt.completion.evidence.kind, 'supervised-pilot')
+        assert.equal(receipt.outputSha256, digest(result))
+        assert.deepEqual(receipt.wav, result)
+        assert.equal(reads, 1)
+        assert.equal(await launch.poll(), false)
+      } finally {
+        shutdown.abort()
+        await new Promise(resolve => second.server.close(resolve))
+      }
+    })
   })

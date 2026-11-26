@@ -56,9 +56,14 @@ async function test() {
         let balance = 10
         let state = 'queued'
         let submitted = 0
+        let capacityPolls = 0
         window.fetch = async (input, options) => {
           if (typeof input !== 'string' || !input.startsWith('/__desktop-cloud-preview/')) return original(input, options)
           if (input.endsWith('/balance')) return Response.json({ available: balance })
+          if (input.endsWith('/capacity')) {
+            if (options?.method === 'POST') return Response.json({ phase: 'allocating' })
+            return Response.json(++capacityPolls < 4 ? { phase: 'downloading', downloadPercent: 50 } : { phase: 'ready' })
+          }
           if (options?.method === 'POST') {
             if (options.headers?.['X-SlipUpClipz-Preview-Consent'] !== 'synthetic-reference') {
               return Response.json({ error: 'cloud_consent_required' }, { status: 403 })
@@ -101,6 +106,16 @@ async function test() {
       assert.equal(balance.status, 200)
       assert.equal(JSON.parse(balance.body).available, 10)
       assert.equal((await localRequest('/__desktop-cloud-preview/cloud-ai/jobs', 'POST')).status, 403)
+      const capacityPath = '/__desktop-cloud-preview/cloud-ai/capacity'
+      assert.equal(JSON.parse((await localRequest(capacityPath)).body).phase, 'stopped')
+      assert.equal((await localRequest(capacityPath, 'POST')).status, 200)
+      let capacity
+      for (let attempt = 0; attempt < 20; attempt++) {
+        capacity = JSON.parse((await localRequest(capacityPath)).body).phase
+        if (capacity === 'ready') break
+        await new Promise(resolve => setTimeout(resolve, 250))
+      }
+      assert.equal(capacity, 'ready')
       const created = await localRequest('/__desktop-cloud-preview/cloud-ai/jobs', 'POST', true)
       assert.equal(created.status, 200)
       const jobPath = '/__desktop-cloud-preview/cloud-ai/jobs/' + JSON.parse(created.body).id
@@ -133,6 +148,13 @@ async function test() {
       await cloud.check()
       assert.equal(await target.isVisible(), false)
       assert.equal(await page.getByRole('button', { name: 'Simulate generation', exact: true }).isDisabled(), true)
+      await page.getByRole('button', { name: 'Start shared worker' }).click()
+      await page.getByText('Downloading the worker image… 50%').waitFor()
+      assert.equal(await page.locator('dd').first().innerText(), '10')
+      await local.check()
+      assert.equal(await target.inputValue(), 'Keep this draft.')
+      await cloud.check()
+      await page.getByText('The shared worker is ready.').waitFor()
       await page.getByRole('checkbox', { name: /process the synthetic reference/ }).check()
       await page.getByRole('button', { name: 'Simulate generation', exact: true }).click()
       await page.getByRole('button', { name: 'Stop preview' }).click()
@@ -159,7 +181,7 @@ async function test() {
       await page.getByRole('button', { name: 'Generate AI voice', exact: true }).waitFor()
       assert.equal(await page.getByRole('radio', { name: /Cloud AI/ }).count(), 0)
       assert.deepEqual(pageErrors, [])
-      console.log('Desktop dialog passed: Local default, transcript and draft preservation, variations, save, simulated cancellation and credits, and Local-only view.')
+      console.log('Desktop dialog passed: shared startup, editing during startup, draft preservation, variations, save, simulated cancellation and credits, and Local-only view.')
     } catch (error) {
       for (const page of browser.contexts().flatMap(context => context.pages())) {
         console.error((await page.locator('body').innerText({ timeout: 1000 }).catch(() => '')).slice(0, 600))

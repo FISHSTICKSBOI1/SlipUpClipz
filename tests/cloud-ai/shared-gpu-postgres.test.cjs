@@ -1,0 +1,298 @@
+'use strict'
+const assert = require('node:assert/strict')
+const { test } = require('node:test')
+const { createHash, generateKeyPairSync, randomUUID } = require('node:crypto')
+const { execFileSync } = require('node:child_process')
+const { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } = require('node:fs')
+const { tmpdir } = require('node:os')
+const { join, resolve, basename } = require('node:path')
+const { createConnection, createServer } = require('node:net')
+const { once } = require('node:events')
+
+const bin = process.env.SLIPUP_CLOUD_TEST_PG_BIN
+test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps consent and settlement fenced',
+  { skip: !bin, timeout: 90000 }, async t => {
+    const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+    const { createPostgresRepository } = require('../../netlify/lib/cloud-ai/pg/repository.cjs')
+    const { createCloudService } = require('../../netlify/lib/cloud-ai/service.cjs')
+    const { requestDigest } = require('../../netlify/lib/cloud-ai/references.cjs')
+    const { createSharedGpuSimulation } = require('./shared-gpu-simulation.cjs')
+    const { createPrivateReferenceStore } = require('./private-reference-store.cjs')
+    const { fixture, wav } = require('./fixtures.cjs')
+    const suffix = process.platform === 'win32' ? '.exe' : ''
+    const root = mkdtempSync(join(realpathSync(tmpdir()), 'slipup-cloud-shared-test-'))
+    const data = join(root, 'data')
+    const run = (name, args, stdio = 'pipe') => execFileSync(join(resolve(bin), name + suffix), args,
+      { stdio, windowsHide: true, timeout: 25000 })
+    const listener = createServer()
+    listener.listen(0, '127.0.0.1')
+    await once(listener, 'listening')
+    const { port } = listener.address()
+    await new Promise(done => listener.close(done))
+    const database = 'slipupclipz_cloud_ai'
+    const connection = { host: '127.0.0.1', port, user: 'cloud_test_bootstrap', ssl: false }
+    let started = false, admin, setup, runtime, cancelRuntime, controllerPool
+    try {
+      run('initdb', ['-A', 'trust', '-U', connection.user, '-D', data])
+      run('pg_ctl', ['-D', data, '-l', join(root, 'postgres.log'), '-o', `-h 127.0.0.1 -p ${port}`, '-w', 'start'], 'ignore')
+      started = true
+      admin = new Client({ ...connection, database: 'postgres' })
+      await admin.connect()
+      const { rows: [server] } = await admin.query('SHOW data_directory')
+      assert.equal(realpathSync(server.data_directory), realpathSync(data))
+      await admin.query(`CREATE ROLE cloud_ai_migrator NOLOGIN; CREATE ROLE cloud_ai_app LOGIN;
+        CREATE ROLE cloud_ai_gpu_controller LOGIN NOINHERIT CONNECTION LIMIT 2;
+        CREATE ROLE cloud_ai_enroller LOGIN NOINHERIT;
+        CREATE ROLE cloud_ai_broker LOGIN NOINHERIT`)
+      await admin.query('CREATE DATABASE slipupclipz_cloud_ai')
+      setup = new Client({ ...connection, database })
+      await setup.connect()
+      await setup.query('CREATE SCHEMA cloud_ai AUTHORIZATION cloud_ai_migrator; GRANT USAGE ON SCHEMA cloud_ai TO cloud_ai_app')
+      await setup.query('BEGIN; SET LOCAL ROLE cloud_ai_migrator')
+      for (const file of ['migrations/001_cloud_ai.sql', 'controller-migrations/002_controller.sql',
+        'reference-migrations/003_private_references.sql', 'host-migrations/004_worker_generations.sql',
+        'shared-gpu-migrations/005_shared_gpu.sql']) {
+        await setup.query(readFileSync(join(__dirname, '../../db/cloud-ai', file), 'utf8'))
+      }
+      const { rows: [originalGrants] } = await setup.query(`SELECT
+        has_column_privilege('cloud_ai_app', 'cloud_ai.shared_gpu', 'state', 'UPDATE') AS raw_state_update`)
+      assert.equal(originalGrants.raw_state_update, true)
+      await setup.query(readFileSync(join(__dirname,
+        '../../db/cloud-ai/shared-gpu-migrations/006_shared_gpu_controller_grants.sql'), 'utf8'))
+      await setup.query(readFileSync(join(__dirname,
+        '../../db/cloud-ai/shared-gpu-migrations/007_pilot_service_grants.sql'), 'utf8'))
+      await setup.query('COMMIT')
+      const config = { ...connection, database, user: 'cloud_ai_app', password: '' }
+      const controllerConfig = { ...config, user: 'cloud_ai_gpu_controller' }
+      controllerPool = new Pool({ ...controllerConfig, max: 2 })
+      const settings = { config, privateReferences: true, sharedGpu: true, sharedGpuControllerPool: controllerPool }
+      runtime = createPostgresRepository(settings)
+      cancelRuntime = createPostgresRepository(settings)
+      const { media } = await fixture()
+      const storage = createPrivateReferenceStore()
+      const provider = createSharedGpuSimulation({ now: Date.now,
+        async generate(request) { return service.readReferenceForExecution({ ...request, sha256: request.referenceSha256 }) } })
+      const options = { media, provider, referenceStorage: storage,
+        sharedGpu: { gpuClass: 'synthetic', hourlyMicros: 440000, dailyBudgetMicros: 1000000 },
+        async authenticate(token) {
+          return ['alice','bob'].includes(token) && { subject: token, expiresAt: Date.now()+60000, cloudAllowed:true }
+        } }
+      const service = createCloudService({ ...options, repository: runtime })
+      const competitor = createCloudService({ ...options, repository: cancelRuntime })
+      await setup.query("INSERT INTO cloud_ai.accounts(account_id,balance) VALUES ('alice',4),('bob',4)")
+      await Promise.all([service.requestCapacity('alice'),competitor.requestCapacity('bob')])
+      assert.equal(provider.starts.length, 1)
+      provider.phase.set(provider.starts[0], { phase: 'ready' })
+      await service.reconcileCapacity()
+      async function submit(account, sample) {
+        const audio = wav()
+        audio.writeInt16LE(sample, 44)
+        const sha = createHash('sha256').update(audio).digest('hex')
+        const input = { consentId: 'consent-' + account, text: 'Synthetic prompt ' + account,
+          refText: 'Synthetic reference ' + account, idempotencyKey: 'request-' + account }
+        const digest = requestDigest(input)
+        await setup.query(`INSERT INTO cloud_ai.consents
+          (consent_id, account_id, reference_sha256, scope, status, evidence_id, expires_at)
+          VALUES($1,$2,$3,'voice-cloning','verified','test-evidence',clock_timestamp()+interval '1 hour')`,
+          [input.consentId,account,sha])
+        await setup.query('INSERT INTO cloud_ai.reference_consent_scopes VALUES ($1,$2)',[input.consentId,digest])
+        const grant = await service.authorizeReference(account,{consentId:input.consentId,sha256:sha,requestDigest:digest})
+        await service.stageReference(account,grant.referenceId,audio)
+        return { audio, job: await service.createJob(account,{...input,referenceId:grant.referenceId}) }
+      }
+      const alice = await submit('alice', 42), bob = await submit('bob', 84)
+      await Promise.all([service.workOnce(),competitor.workOnce()])
+      assert.equal(provider.batches.length,1)
+      assert.equal(provider.batches[0].length,2)
+      assert.deepEqual(await service.readOutput('alice',alice.job.id),alice.audio)
+      assert.deepEqual(await service.readOutput('bob',bob.job.id),bob.audio)
+      await assert.rejects(service.readOutput('alice',bob.job.id), {code:'job_not_found'})
+      assert.deepEqual(await service.balance('bob'), {available:3,reserved:0})
+      const {rows:[counts]} = await setup.query(`SELECT count(*) FILTER(WHERE kind='capture')::int AS captures,
+        count(*) FILTER(WHERE kind='reserve')::int AS reserves FROM cloud_ai.ledger_entries`)
+      assert.deepEqual(counts, {captures:2,reserves:2})
+      await service.emergencyStop()
+      await competitor.reconcileCapacity()
+      assert.deepEqual(await competitor.capacityStatus('bob'), {phase:'disabled'})
+      const openssl = process.env.CLOUD_AI_TEST_OPENSSL
+      await t.test('two fenced jobs share one worker through a raw TCP relay and capture one credit each',
+        { skip: !openssl }, async () => {
+          const { createWorkerGenerations } = require('../../netlify/lib/cloud-ai/pg/worker-generations.cjs')
+          const { createHostedPilotServer } = require('../../netlify/lib/cloud-ai/hosted-pilot-server.cjs')
+          const { createPilotWorker } = require('../../netlify/lib/cloud-ai/provider/hosted-pilot.cjs')
+          const { createWorkerTlsTransport } = require('../../netlify/lib/cloud-ai/provider/worker-tls.cjs')
+          const { createPilotMedia } = require('../../netlify/lib/cloud-ai/pilot-media.cjs')
+          // Reset only the synthetic lifecycle fixture. Keep its financial ledger.
+          await setup.query(`UPDATE cloud_ai.shared_gpu SET state='{"spent":{},"lease":null,"disabled":false}'`)
+          const enrollmentPool = new Pool({ ...connection, database, user:'cloud_ai_enroller', max: 1 })
+          const brokerPool = new Pool({ ...connection, database, user:'cloud_ai_broker', max: 2 })
+          const transaction = pool => async action => {
+            const client = await pool.connect()
+            try {
+              await client.query('BEGIN')
+              const result = await action(client)
+              await client.query('COMMIT')
+              return result
+            } catch (error) { await client.query('ROLLBACK'); throw error }
+            finally { client.release() }
+          }
+          function certificate(name, ext) {
+            execFileSync(openssl, ['req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:P-256',
+              '-nodes','-days','1','-subj','/CN='+name,'-addext',ext,'-addext','basicConstraints=critical,CA:FALSE',
+              '-keyout',name+'.key','-out',name+'.pem'], { cwd: root, stdio: 'ignore', windowsHide: true, timeout: 5000 })
+            return { cert: readFileSync(join(root,name+'.pem')), key: readFileSync(join(root,name+'.key')) }
+          }
+          const identities = { server: certificate('pilot-server','subjectAltName=IP:127.0.0.1'),
+            worker: certificate('pilot-worker','extendedKeyUsage=clientAuth') }
+          const workerKey = Buffer.alloc(32, 7)
+          const enrollment = createWorkerGenerations({ transaction:transaction(enrollmentPool), resolveSecret: async () => workerKey })
+          const registry = createWorkerGenerations({ transaction:transaction(controllerPool), resolveSecret: async () => workerKey })
+          const workerId = randomUUID(), generationId = randomUUID(), instance = randomUUID()
+          const probe = { exec: { command: ['/fixture-probe'] } }
+          const target = { organization: 'slipupclipz', project: 'default', group: 'slipupclipz-cloud-desktop-fixture',
+            id: randomUUID(), image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:'+'a'.repeat(64),
+            gpuClass: 'a5db5c50-cbcb-4596-ae80-6a0c8090d80f', hourlyMicros: 200000, priority: 'high',
+            command: ['/fixture-worker'], startup_probe: probe, readiness_probe: probe, liveness_probe: probe }
+          const group = { id: target.id, name: target.group, organization_name: 'slipupclipz', project_name: 'default',
+            priority: 'high', autostart_policy: false, restart_policy: 'never', replicas: 1, pending_change: false,
+            startup_probe: probe, readiness_probe: probe, liveness_probe: probe,
+            container: { image: target.image, command: target.command, image_caching: true,
+              resources: { cpu: 4, memory: 16384, storage_amount: 53687091200, gpu_classes: [target.gpuClass] } },
+            current_state: { status: 'stopped', instance_status_counts: {
+              allocating_count: 0, creating_count: 0, running_count: 0, stopping_count: 0,
+            } } }
+          const { publicKey } = generateKeyPairSync('ed25519')
+          const broker = createPilotMedia({ filename: join(root, 'pilot-audio.sqlite'), key: Buffer.alloc(32, 8),
+            query:brokerPool.query.bind(brokerPool) })
+          const pilotRuntime = createPostgresRepository({ ...settings, confirmReferenceErasure:broker.confirmReferenceErasure })
+          let pilot, relay, fence, starts = 0, work, pilotJob, pilotOwner
+          try {
+            await enrollment.register({generationId,workerId,podId:instance,bootId:randomUUID()})
+            await enrollment.enroll({generationId,certificate:identities.worker.cert,secretRef:'fixture-key',
+              expiresAt:Date.now()+120000})
+            pilot = createHostedPilotServer({ repository: pilotRuntime, controllerTransaction: transaction(controllerPool), workerRegistry: registry,
+              workerTls: { ...identities.server, ca: identities.worker.cert }, controllerKey: Buffer.alloc(32,9),
+              watchdog: { armIsCurrent: async () => true, readRetirement: async () => null, watchdogPublicKey: publicKey },
+              verifyTermination: binding => binding.epoch === fence?.epoch && binding.executionId === fence.executionId
+                ? { receiptId: randomUUID() } : false,
+              storage: broker, target, saladKey: 'fixture', eligibleAccounts: ['alice', 'bob'],
+              authenticate: options.authenticate,
+              async send(url, {method}) {
+                if (method === 'POST') {
+                  assert(url.endsWith('/start'))
+                  starts++
+                  group.current_state.status = 'running'
+                  group.current_state.instance_status_counts.running_count = 1
+                  return new Response(null, { status: 202 })
+                }
+                return url.endsWith('/instances') ? Response.json({ instances: starts ?
+                  [{ id: instance, state: 'running', ready: true, started: true }] : [] }) : Response.json(group)
+              },
+            })
+            await once(pilot.server.listen(0,'127.0.0.1'),'listening')
+            // Model a raw TCP tunnel. The controller itself must still see the
+            // original peer certificate and enforce the worker inventory pin.
+            relay = createServer(peer => {
+              const upstream = createConnection({ host:'127.0.0.1', port:pilot.server.address().port })
+              peer.on('error',()=>upstream.destroy())
+              upstream.on('error',()=>peer.destroy())
+              peer.on('close',()=>upstream.destroy())
+              upstream.on('close',()=>peer.destroy())
+              peer.pipe(upstream).pipe(peer)
+            })
+            await once(relay.listen(0,'127.0.0.1'),'listening')
+            const origin='https://127.0.0.1:'+relay.address().port
+            const transport = createWorkerTlsTransport({ origin, tls:{...identities.worker, ca:identities.server.cert} })
+            const unregistered = createWorkerTlsTransport({ origin, tls:{...identities.server, ca:identities.server.cert} })
+            await assert.rejects(unregistered.pilot('assignment'),{code:'controller_transport_unavailable'})
+            const samples = {alice:wav(),bob:wav(1800)}
+            const generated = {alice:wav(1200),bob:wav(2200)}
+            const worker = createPilotWorker({transport,key:workerKey,workerId,runtime:{
+              async run({ owner, reference }) { assert.deepEqual(reference,samples[owner]); return generated[owner] },
+              async stopAndFence(binding) { fence=binding; return {...binding,exited:true,fenced:true} },
+            }})
+            const cloud=pilot.service
+            const before=await cloud.balance('alice')
+            await assert.rejects(cloud.requestCapacity('unknown'),{code:'unauthenticated'})
+            await cloud.requestCapacity('alice')
+            await cloud.reconcileCapacity()
+            assert.equal((await cloud.capacityStatus('alice')).phase,'ready')
+            assert.deepEqual(await cloud.balance('alice'),before)
+            const executions = new Set()
+            for (const [owner, other] of [['alice','bob'],['bob','alice']]) {
+              const credits=await cloud.balance(owner)
+              const input={consentId:'consent-hosted-'+owner,text:'Pilot prompt '+owner,
+                refText:'Pilot reference '+owner,idempotencyKey:'hosted-'+owner}
+              const digest=requestDigest(input)
+              const sha=createHash('sha256').update(samples[owner]).digest('hex')
+              await setup.query(`INSERT INTO cloud_ai.consents
+                (consent_id,account_id,reference_sha256,scope,status,evidence_id,expires_at)
+                VALUES($1,$2,$3,'voice-cloning','verified','test-evidence',clock_timestamp()+interval '1 hour')`,[input.consentId,owner,sha])
+              await setup.query('INSERT INTO cloud_ai.reference_consent_scopes VALUES ($1,$2)',[input.consentId,digest])
+              const ref=await cloud.authorizeReference(owner,{consentId:input.consentId,sha256:sha,requestDigest:digest})
+              await cloud.stageReference(owner,ref.referenceId,samples[owner])
+              const job=await cloud.createJob(owner,{...input,referenceId:ref.referenceId})
+              pilotJob=job.id
+              pilotOwner=owner
+              work=cloud.workOnce()
+              void work.catch(()=>{})
+              let performed=false
+              for(let attempt=0;attempt<100&&!performed;attempt++){
+                performed=await worker.poll()
+                if(!performed)await new Promise(resolve=>setTimeout(resolve,20))
+              }
+              assert.equal(performed,true)
+              await work
+              assert.deepEqual(await cloud.readOutput(owner,job.id),generated[owner])
+              await assert.rejects(cloud.readOutput(other,job.id),{code:'job_not_found'})
+              assert.deepEqual(await cloud.balance(owner),{available:credits.available-1,reserved:0})
+              const {rows:[receipt]}=await setup.query(`SELECT execution_id, completion_evidence->'attestation'->>'kind' AS kind,
+                (SELECT count(*)::int FROM cloud_ai.ledger_entries WHERE kind='capture' AND job_id=$1) AS captures
+                FROM cloud_ai.job_executions WHERE job_id=$1`,[job.id])
+              assert.equal(receipt.kind,'supervised-pilot')
+              assert.equal(receipt.captures,1)
+              const {rows:[reference]}=await setup.query('SELECT state FROM cloud_ai.reference_uploads WHERE reference_id=$1',[ref.referenceId])
+              assert.equal(reference.state,'deleted')
+              executions.add(receipt.execution_id)
+              assert.equal((await cloud.capacityStatus(owner)).phase,'ready')
+            }
+            assert.equal(executions.size,2)
+            assert.equal(starts,1)
+          } finally {
+            if (pilotJob) {
+              const job = await pilot.service.getJob(pilotOwner,pilotJob).catch(()=>null)
+              if (job?.status === 'running' || job?.status === 'queued') {
+                await pilot.service.cancelJob(pilotOwner,pilotJob).catch(()=>{})
+              }
+            }
+            await work?.catch(()=>{})
+            if (relay?.listening) await new Promise(resolve => relay.close(resolve))
+            if (pilot?.server?.listening) await new Promise(resolve => pilot.server.close(resolve))
+            broker.close()
+            await Promise.all([pilotRuntime.close(),enrollmentPool.end(),brokerPool.end()])
+          }
+        })
+      const app = new Client(config), controller = new Client(controllerConfig)
+      try {
+        await app.connect()
+        // Close the pooled connections before using a direct role probe at its connection limit.
+        await controllerPool.end()
+        controllerPool = null
+        await controller.connect()
+        await assert.rejects(app.query("UPDATE cloud_ai.shared_gpu SET state='{}'"), { code: '42501' })
+        await assert.rejects(app.query('SET ROLE cloud_ai_gpu_controller'), { code: '42501' })
+        await assert.rejects(app.query('DELETE FROM cloud_ai.shared_gpu'), { code: '42501' })
+        await assert.rejects(app.query('UPDATE cloud_ai.shared_gpu SET singleton=false'), { code: '42501' })
+        await assert.rejects(controller.query('SELECT account_id FROM cloud_ai.jobs'), { code: '42501' })
+        await assert.rejects(controller.query('SELECT * FROM cloud_ai.ledger_entries'), { code: '42501' })
+        await assert.rejects(controller.query('DELETE FROM cloud_ai.shared_gpu'), { code: '42501' })
+        await assert.rejects(controller.query('CREATE TABLE cloud_ai.unapproved(id int)'), { code: '42501' })
+      } finally { await app.end(); await controller.end() }
+    } finally {
+      for (const client of [runtime, cancelRuntime]) await client?.close()
+      for (const client of [controllerPool, setup, admin]) await client?.end()
+      if (started || existsSync(join(data, 'postmaster.pid'))) run('pg_ctl', ['-D',data,'-m','fast','-w','stop'], 'ignore')
+      assert.match(basename(root), /^slipup-cloud-shared-test-/)
+      rmSync(root,{recursive:true,force:true,maxRetries:2})
+    }
+  })

@@ -7,6 +7,7 @@ const { error } = require('./protocol.cjs')
 const { createController } = require('./controller.cjs')
 
 const ROUTE = '/internal/cloud-ai/worker'
+const PILOT_ROUTE = /^\/internal\/cloud-ai\/pilot\/(assignment|(?:reference|result)\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/
 const MAX_FRAME = 16384 // Control messages only. Audio uses the media broker.
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value)
 
@@ -36,16 +37,44 @@ function createTlsWorkerAuthenticator({lookup, now = Date.now}) {
   }
 }
 
-function createWorkerTlsServer({tls, lookup, repository, clientKey, verifyTermination}) {
+function createWorkerTlsServer({tls, lookup, repository, clientKey, verifyTermination, pilot}) {
   if (typeof verifyTermination !== 'function' || typeof repository?.apply !== 'function') throw error('controller_configuration')
+  const authenticateWorker=createTlsWorkerAuthenticator({lookup})
   const controller = createController({repository,clientKey,verifyTermination,
-    authenticateWorker:createTlsWorkerAuthenticator({lookup})})
+    requireTerminationReceipt: Boolean(pilot), authenticateWorker})
   // Keep the listener dedicated to supervisors. Do not terminate mTLS at a
   // proxy that substitutes request headers for the peer certificate.
   const server = https.createServer({...credentials(tls),requestCert:true,requestTimeout:5000,
     headersTimeout:5000,keepAliveTimeout:1000,handshakeTimeout:5000}, async (req, res) => {
     const reply = (status, body = '') => {
       if (!res.destroyed) res.writeHead(status, {'content-type':'application/json','cache-control':'no-store'}).end(body)
+    }
+    const route = pilot && req.method === 'POST' && PILOT_ROUTE.exec(req.url)
+    if (route) {
+      const abort = new AbortController()
+      const timer = setTimeout(() => { abort.abort(); req.destroy() }, 8000)
+      let releaseUpload
+      try {
+        const worker = await authenticateWorker(req.socket, { signal: abort.signal })
+        if (!worker) { req.resume(); reply(403); return }
+        const [operation, executionId] = route[1].split('/')
+        if (operation === 'result') releaseUpload = await pilot.authorizeUpload({ worker, executionId, signal: abort.signal })
+        const chunks = []
+        let size = 0
+        const max = operation === 'result' ? 12 * 1024 * 1024 : 0
+        for await (const chunk of req) {
+          size += chunk.length
+          if (size > max) { req.destroy(); return }
+          chunks.push(chunk)
+        }
+        const value = await pilot.handleWorker({ worker, operation, executionId, bytes: Buffer.concat(chunks, size),
+          signal: abort.signal })
+        if (operation === 'reference') {
+          res.writeHead(200, {'content-type':'audio/wav','cache-control':'no-store'}).end(value)
+        } else reply(200, JSON.stringify(value))
+      } catch { reply(403) }
+      finally { releaseUpload?.(); clearTimeout(timer) }
+      return
     }
     if (req.method !== 'POST' || req.url !== ROUTE || req.headers['content-type'] !== 'application/json') {
       req.resume()
@@ -85,38 +114,57 @@ function createWorkerTlsTransport({tls, origin}) {
   if (target.protocol !== 'https:' || target.username || target.password ||
       target.pathname !== '/' || target.search || target.hash) throw error('controller_configuration')
   const context = createSecureContext(credentials(tls))
-  return Object.freeze({async exchange(role, frame) {
-    if (role !== 'worker') throw error('controller_authentication')
-    const body = JSON.stringify(frame)
-    if (Buffer.byteLength(body) > MAX_FRAME) throw error('provider_payload_limit')
+  function request(path, body, binary, maxBytes) {
     return new Promise((resolve, reject) => {
-      const req = https.request(new URL(ROUTE,target), {method:'POST',agent:false,
+      const req = https.request(new URL(path,target), {method:'POST',agent:false,
         secureContext:context,rejectUnauthorized:true,
-        headers:{'content-type':'application/json','content-length':Buffer.byteLength(body)}}, res => {
+        headers:{'content-type':path === ROUTE ? 'application/json' : 'application/octet-stream',
+          'content-length':Buffer.byteLength(body)}}, res => {
         const chunks = []
         let size = 0
         res.on('data', chunk => {
           size += chunk.length
-          if (size > MAX_FRAME) req.destroy()
+          if (size > maxBytes) req.destroy()
           else chunks.push(chunk)
         })
         res.once('error', () => reject(error('controller_transport_unavailable')))
         res.once('end', () => {
           try {
+            if (res.statusCode === 403) {
+              reject(error('controller_authentication'))
+              return
+            }
+            if (binary && res.statusCode === 200 && res.headers['content-type'] === 'audio/wav') {
+              resolve(Buffer.concat(chunks, size))
+              return
+            }
             const data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
             if (res.statusCode === 200) resolve(data)
-            else if (res.statusCode === 403) reject(error('controller_authentication'))
             else if (res.statusCode === 409 && typeof data?.code === 'string' && /^controller_[a-z_]+$/.test(data.code)) reject(error(data.code))
             else reject(error('controller_transport_unavailable'))
           } catch { reject(error('controller_transport_unavailable')) }
         })
       })
-      const timer = setTimeout(() => req.destroy(),5000)
+      const timer = setTimeout(() => req.destroy(),path === ROUTE ? 5000 : 8000)
       req.once('error', () => reject(error('controller_transport_unavailable')))
       req.once('close', () => clearTimeout(timer))
       req.end(body)
     })
-  }})
+  }
+  return Object.freeze({
+    async exchange(role, frame) {
+      if (role !== 'worker') throw error('controller_authentication')
+      const body = JSON.stringify(frame)
+      if (Buffer.byteLength(body) > MAX_FRAME) throw error('provider_payload_limit')
+      return request(ROUTE, body, false, MAX_FRAME)
+    },
+    async pilot(operation, executionId, bytes = Buffer.alloc(0)) {
+      const path = '/internal/cloud-ai/pilot/' + operation + (executionId ? '/' + executionId : '')
+      if (!PILOT_ROUTE.test(path) || !Buffer.isBuffer(bytes) ||
+          bytes.length > (operation === 'result' ? 12 * 1024 * 1024 : 0)) throw error('controller_invalid_request')
+      return request(path, bytes, operation === 'reference', operation === 'reference' ? 1048576 : MAX_FRAME)
+    },
+  })
 }
 
 module.exports = {createWorkerTlsServer,createWorkerTlsTransport}
