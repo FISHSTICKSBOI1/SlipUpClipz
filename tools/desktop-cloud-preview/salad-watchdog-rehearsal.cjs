@@ -73,6 +73,8 @@ async function rehearse({ target, neverStarted, privateKey, publicKey, wait = sl
 
   await request('DELETE', '', 202)
   await request('GET', '', 404)
+  // Claude review: space the absence reads so the second is an independent observation.
+  await wait(5_000)
   await request('GET', '', 404)
   retired = true
 
