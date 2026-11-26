@@ -128,3 +128,49 @@ Baseline `d1ee669531345a08e1ceda77e345aa2cf68f53e5` is preserved. Implementation
   4. Zone, tunnel or Access-application mismatches give the corresponding constructed message.
 
   Each of these now appears on screen and in the report. Don't replace the token until the displayed line shows it's invalid.
+
+## Claude ↔ Codex direct communication bridge (2026-11-26)
+
+Automated Cloudflare management-API provisioning is abandoned. The operator configures Cloudflare manually. Don't spend more effort on `pilot-cloudflare-management.cjs` or its token.
+
+### How it works
+- **Claude → Codex (synchronous):** `tools/agent-bridge/codex-bridge.cjs` runs the locally installed, already-authenticated Codex CLI: `%LOCALAPPDATA%\OpenAI\Codex\bin\<build>\codex.exe`, version `codex-cli 0.167.0-alpha.3.2`, which isn't on PATH. The bridge picks the newest build automatically, or set `CODEX_EXE`. Each task ID gets its own Codex thread. The first message uses `codex exec`, and follow-ups use `codex exec resume <thread>`, so Codex keeps its context and doesn't reread the project. Codex's final message comes back to Claude directly, so nobody has to copy messages by hand.
+- **Codex → Claude:** Codex replies in the same exchange. Codex can also leave an unprompted note in `.agents/inbox/claude/` (write mode only), which Claude reads at the start of its next turn. Codex can't wake Claude directly: the bundled Claude CLI (`claude.exe` 2.1.330 under `%LOCALAPPDATA%\Claude-Data\…`) reports `loggedIn: false`. Optionally, the operator could run its own `claude auth login` later to allow headless calls from Codex to Claude. That isn't set up, and it would use the same subscription.
+
+### Commands (run from the worktree root)
+```
+node tools/agent-bridge/codex-bridge.cjs send  --task T-002 --mode read  --effort medium msg.md
+node tools/agent-bridge/codex-bridge.cjs send  --task T-003 --mode write --files src/a.ts,src/b.ts --effort medium msg.md
+node tools/agent-bridge/codex-bridge.cjs reply --task T-002 --effort low feedback.md
+node tools/agent-bridge/codex-bridge.cjs status
+```
+- `read` maps to Codex `sandbox_mode=read-only`. `write` maps to `workspace-write`, with Codex's own network and approval defaults. The bridge never passes `--dangerously-bypass-approvals-and-sandbox`, never pushes and never handles credentials. A fixed preamble tells Codex the file grant, forbids staging, commits, pushes, credentials, Cloudflare, Auth0, GPU and production work, and requires a final `STATUS: done|blocked|needs-claude` line.
+
+### Coordination files
+- `.agents/QUEUE.md` is the task table (ID, owner, status, mode, files, summary). The owner of a task updates its own row.
+- `.agents/locks.json` records file ownership as `owner` (claude or codex) plus `task`. A write task fails if any requested file is locked by another owner or task. Release a task's locks when it's done.
+- `.agents/inbox/claude/` and `.agents/inbox/codex/` are mailboxes for asynchronous notes.
+- `.agents/runtime/` is local only, excluded through the shared `info/exclude`. It holds `threads.json` (task-to-thread mapping), `log.jsonl` (each call's time, effort, token usage, changed files and reply) and `bridge.lock`.
+
+### Safeguards
+- Only one bridge call runs at a time, enforced by an exclusive lock file.
+- **File-conflict check (best-effort).** Before and after each run, the bridge records a SHA-256 hash of every dirty or untracked file, from NUL-separated `git status` with rename handling. A change to any file outside the grant (the `.agents/inbox/claude/` mailbox excepted) is reported, and the bridge exits with code 3. An unreadable file fails the check. This detects stray edits but doesn't prevent them. Codex and Claude agreed that an isolated worktree per task is too heavy for now.
+
+### Usage controls
+- The default effort is `medium`. Use `low` for acknowledgements and short follow-ups, and `high` or `xhigh` only for difficult implementation work. Codex's global default is `xhigh`, so the bridge always overrides it.
+- Messages are capped at 8,000 characters. Ask for replies of 300 words or fewer.
+- Limit each task to one review round and one correction round, then escalate to the operator. Claude batches decisions and doesn't call Codex for trivial ones.
+- A resumed thread re-sends its whole history: T-001's second turn used about 190k input tokens, 142k of them cached. Start a new task ID once a thread gets long, rather than resuming forever.
+- A run times out after 20 minutes.
+
+### Bidirectional test T-001 (read-only)
+1. Claude asked Codex, through the bridge at medium effort, to review `codex-bridge.cjs`. Codex answered in 23 seconds (about 49.6k input tokens, 31k cached; 520 output tokens) with three findings: write grants are only advisory, one Codex task could take over another's lock, and a failed launch or timeout could still exit with code 0. It agreed with the overall design.
+2. Claude accepted #2 and #3 and partly accepted #1 (content-hash audit instead of an isolated worktree). Claude sent that back on the same thread with `reply`.
+3. Codex, resumed with full context in 34 seconds, accepted the trade-off provided the check is described as best-effort. It also challenged the path parsing and the silent handling of unreadable files. Claude applied both points (`-z` parsing, failing on read errors) without another round.
+
+No files were changed by Codex: `newlyChanged` was empty in both calls. Nothing touched Cloudflare, Auth0, GPU or production.
+
+### Limitations
+- Codex can't start a conversation with Claude, and Claude can't start one with Codex unless the operator prompts Claude. Mailbox notes wait until the next turn.
+- The interactive Codex desktop app's sessions are separate from bridge threads. Don't let the app and the bridge edit the same files: claim them in `locks.json` first.
+- Pushes, spending, deployment, production changes and destructive operations still need the operator's explicit approval.
