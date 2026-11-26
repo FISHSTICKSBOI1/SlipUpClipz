@@ -138,7 +138,8 @@ test('watchdog waits 15 seconds, checks absence twice and writes a verified boun
   assert.deepEqual(state.calls.map(call => [call.method, call.url, call.at]), [
     ['GET', path, 0], ['POST', path + '/stop', 0], ['GET', path, 0], ['GET', path + '/instances', 0],
     ['GET', path, 15_000], ['GET', path + '/instances', 15_000],
-    ['DELETE', path, 15_000], ['GET', path, 15_000], ['GET', path, 15_000],
+    // Absence reads are spaced 5 s apart (Claude review).
+    ['DELETE', path, 15_000], ['GET', path, 15_000], ['GET', path, 20_000],
   ])
   assert.ok(state.calls.every(call => call.key === watchdogKey && call.cache.includes('no-store')))
   const receipt = JSON.parse(await readFile(file('receipt.json'), 'utf8'))
