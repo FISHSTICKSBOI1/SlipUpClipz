@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict')
 const { createHash, randomUUID } = require('node:crypto')
-const { existsSync, mkdtempSync, rmSync } = require('node:fs')
+const { existsSync, mkdtempSync, readFileSync, rmSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { test } = require('node:test')
@@ -27,16 +27,24 @@ function pcm(frames = 12_000) {
   return buffer
 }
 
-async function setup(t) {
+const attempt = require('../../agent-inbox/claude/step5-attempt3-raw-items.json')
+const generated = attempt.items.find(item => item.json_log?.rehearsal === 'generated')
+const receivedAt = Date.parse(generated.receive_time)
+const from = Date.parse('2026-11-27T09:55:00.6Z')
+const runDeadline = Date.parse('2026-11-27T10:00:46Z')
+
+async function setup(t, replayFrom) {
   const root = mkdtempSync(join(tmpdir(), 'slipup-step5-unit-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  const group = 'slipupclipz-cloud-desktop-synthetic-step5-aabbcc'
+  const group = replayFrom === undefined ? 'slipupclipz-cloud-desktop-synthetic-step5-aabbcc' : attempt.group
   const syntheticPolicy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', fixtures: [fixture],
     target: { id: randomUUID(), group, organization: 'slipupclipz', project: 'default',
       image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + '1'.repeat(64) } })
-  let at = Date.now()
+  let at = replayFrom ?? Date.now()
   const binding = { generationId: randomUUID(), instanceId: randomUUID(), leaseId: randomUUID(),
     machineId: 'test-machine', deadline: at + 90_000, runDeadline: at + 30_000 }
+  if (replayFrom !== undefined) Object.assign(binding, { runDeadline, deadline: runDeadline + 60_000,
+    instanceId: 'a55e497f-f740-4684-9ca1-5d309c5ad4f7', machineId: 'c64f8449-0d0e-7852-9a81-ab7b01c87305' })
   const instance = { id: binding.instanceId, machine_id: binding.machineId, state: 'running' }
   const worker = { id: randomUUID(), hostGeneration: binding.generationId, credentialPin: 'fixture-pin', expiresAt: binding.deadline }
   let inventory = [instance]
@@ -69,6 +77,8 @@ async function setup(t) {
     json_log: { rehearsal: 'generated', duration_s: 0.5, gen_seconds: 1 }, time, receive_time: new Date(at + receiveSkewMs).toISOString() }]
   }
   return { assignment, binding, job, reference, worker, upload, proof,
+    replay: (end, items) => { at = end; logs = items },
+    denials: () => readFileSync(join(root, 'step5-media', 'result-denials.jsonl'), 'utf8'),
     atDeadline: () => { at = binding.runDeadline },
     drift: change => { inventory = [{ ...instance, ...change }] },
     receiptExists: () => existsSync(join(root, 'step5-media', 'receipt.json')) }
@@ -137,3 +147,47 @@ for (const [label, mutate] of [
     assert.equal(state.receiptExists(), false)
   })
 }
+
+for (const [label, skew] of [['in-flight ingestion', 0], ['host 500 ms behind', -500], ['host 750 ms ahead', 750]]) {
+  test('accepts attempt 3 records with ' + label, async t => {
+    const state = await setup(t, from + skew)
+    await state.reference(state.worker)
+    state.replay(receivedAt - 300 + skew, attempt.items)
+    assert.deepEqual(await state.upload(pcm(34_560)), { received: true })
+    assert.equal(state.job.verified(state.binding), true)
+  })
+}
+
+for (const [label, reason, mutate, end = receivedAt - 300] of [
+  ['receipt at deadline', 'exit_run_deadline', item => { item.receive_time = new Date(runDeadline).toISOString() }, runDeadline - 1],
+  ['receipt after deadline', 'exit_run_deadline', item => { item.receive_time = new Date(runDeadline + 1).toISOString() }, runDeadline - 1],
+  ['receipt beyond skew', 'exit_receive_late', () => {}, receivedAt - 5001],
+  ['different instance', 'exit_labels', item => { item.resource.labels.instance_id = randomUUID() }],
+  ['second distinct record', 'exit_duplicate', (item, items) => {
+    items.push({ ...item, receive_time: new Date(receivedAt + 1).toISOString() })
+  }],
+  ['different duration', 'exit_duration', item => { item.json_log.duration_s = 1.5 }],
+  ['generation exceeds elapsed plus tolerance', 'exit_gen_time', item => {
+    item.json_log.gen_seconds = (Date.parse(item.time) - from + 1001) / 1000
+  }],
+]) {
+  test('denies attempt 3 replay with ' + label, async t => {
+    const state = await setup(t, from)
+    await state.reference(state.worker)
+    const items = structuredClone(attempt.items)
+    mutate(items.find(item => item.json_log?.rehearsal === 'generated'), items)
+    state.replay(end, items)
+    await assert.rejects(state.upload(pcm(34_560)), { message: 'step5_job_denied', reason })
+    assert.equal(state.job.lastDenialReason(), reason)
+    assert.equal(state.receiptExists(), false)
+  })
+}
+
+test('writes exactly one private denial line containing only the allowed fields', async t => {
+  const state = await setup(t, from)
+  await state.reference(state.worker)
+  await assert.rejects(state.upload(pcm(), { executionId: 'untrusted-id' }))
+  assert.equal(state.denials(), JSON.stringify({
+    reason: 'authorize_binding', time: new Date(from).toISOString(), executionId: state.assignment.executionId,
+  }) + '\n')
+})

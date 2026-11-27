@@ -332,7 +332,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       await write(evidenceFile, { ...evidence, ...capture })
 
       if (interruption || (run && !(step5 ? reason === 'verified-result' : ['captured', 'credential-expired'].includes(reason)))) {
-        output(`FAIL ${label} stage=${interruption ? 'interrupted' : reason} http=${runStatus}`)
+        const denial = !interruption && reason === 'no-verified-result' && logAttestation?.lastDenialReason?.()
+        output(`FAIL ${label} stage=${interruption ? 'interrupted' : reason} http=${runStatus}${denial ? ' reason=' + denial : ''}`)
         return 1
       }
       output(logMode ? `PASS ${label}_LOG_ATTESTED_SYNTHETIC` : 'PASS SALAD_STEP3_PROBE')

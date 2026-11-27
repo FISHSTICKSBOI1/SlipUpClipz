@@ -94,7 +94,7 @@ test('Step 5 expires Create and Run admission at the same boundary and pins the 
     base: 'http://127.0.0.1:1', allowTestLoopback: true }), /log_attestation_denied/)
 })
 
-async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms, verified = () => false, expireEarly = false, logs = () => [line(epoch + pull - 4000)] } = {}) {
+async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms, verified = () => false, expireEarly = false, lastDenialReason, logs = () => [line(epoch + pull - 4000)] } = {}) {
   const params = await parameters()
   const target = { ...step5Target(params, Object.fromEntries(Object.entries(tokens)
     .map(([key, value]) => [key, tokenHash(value)])), groupId, image), hourlyMicros: 100_000 }
@@ -148,6 +148,7 @@ async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms
     syntheticOnly: true, syntheticPolicy, approvalTimeoutMs: 120_000,
     prompt: async () => fingerprint.slice(0, 16),
     prepareGeneration: async () => {},
+    lastDenialReason,
     verifiedResult: binding => verified(epoch + elapsed, window) && binding.instanceId === running.instanceId &&
       binding.machineId === running.machineId && binding.runDeadline === window.runDeadline,
     authority: { async claimOneShotStart() { calls.push(['claim', elapsed]); return true },
@@ -220,9 +221,10 @@ test('Step 5 picks up a committed result between the final poll and D', async t 
 })
 
 test('Step 5 credential expiry without a result is a non-compromise failure', async t => {
-  const run = await rehearse(t, { pull: 60_000, expireEarly: true })
+  const run = await rehearse(t, { pull: 60_000, expireEarly: true, lastDenialReason: () => 'exit_receive_late' })
   assert.equal(run.exit, 1)
   assert.equal(run.evidence.reason, 'no-verified-result')
+  assert.ok(run.output.includes('FAIL SALAD_STEP5 stage=no-verified-result http=0 reason=exit_receive_late'))
   assert.equal(run.calls.find(([call]) => call === 'close')[2], false)
 })
 

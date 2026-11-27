@@ -285,6 +285,7 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
     await listen(onReady => worker.listen(workerPort, host, onReady))
     cleanup.push(() => close(worker))
     return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop, inventoryDrifted: () => drifted, verifiedResult: job?.verified,
+      lastDenialReason: job?.lastDenialReason,
       async prepareGeneration(current, { signal, timeoutMs } = {}) {
         if (activeRoute || !['organization', 'project', 'groupId', 'leaseId', 'generationId', 'deadline']
           .every(field => current[field] === binding[field])) throw Error('generation binding')
@@ -452,7 +453,7 @@ async function runCli(args, { profile = 'step4' } = {}) {
       if (live) return await execute({ syntheticOnly: true, syntheticPolicy, target,
         generationId: binding.generationId, startupDeadline, deadline,
         ...(step5 && { setupDeadline, workerCeiling: params.startupDeadline, inventoryDrifted: controlHost.inventoryDrifted,
-          verifiedResult: controlHost.verifiedResult }),
+          verifiedResult: controlHost.verifiedResult, lastDenialReason: controlHost.lastDenialReason }),
         controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration,
         approvalTimeoutMs: 120_000 })
       await once(shutdown.signal, 'abort')

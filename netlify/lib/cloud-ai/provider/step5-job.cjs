@@ -2,7 +2,7 @@
 
 const { createHash, randomUUID } = require('node:crypto')
 const { execFileSync } = require('node:child_process')
-const { mkdirSync, readFileSync, openSync, writeFileSync, fsyncSync, closeSync, unlinkSync } = require('node:fs')
+const { appendFileSync, mkdirSync, readFileSync, openSync, writeFileSync, fsyncSync, closeSync, unlinkSync } = require('node:fs')
 const { join } = require('node:path')
 const { inspectWav } = require('../wav.cjs')
 const { requestDigest } = require('../references.cjs')
@@ -16,7 +16,13 @@ const text = 'The lantern is ready.'
 const refText = 'The little paper boat sailed across the quiet pond.'
 const fixture = Object.freeze({ owner: 'pilot_' + referenceSha256, referenceSha256,
   promptDigest: requestDigest({ text, refText }) })
-const denied = () => Error('step5_job_denied')
+class JobDenial extends Error {
+  constructor(reason) {
+    super('step5_job_denied')
+    this.reason = reason
+  }
+}
+const denied = reason => new JobDenial(reason)
 const bindingFields = ['generationId', 'leaseId', 'instanceId', 'machineId', 'runDeadline']
 
 function writeExclusive(path, bytes) {
@@ -66,23 +72,41 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
   let slot
   let committed
   let upload
+  let lastDenialReason
+
+  function recordDenial(error, fallback) {
+    const reason = error instanceof JobDenial ? error.reason ?? fallback : fallback
+    lastDenialReason = reason
+    // Use the host-issued ID even when the request supplied an invalid ID.
+    try {
+      appendFileSync(join(directory, 'result-denials.jsonl'), JSON.stringify({
+        reason, time: new Date(now()).toISOString(), executionId: slot?.assignment.executionId ?? null,
+      }) + '\n', { mode: 0o600 })
+    } catch {
+      // Preserve the denial and the supervisor signal if evidence storage fails.
+    }
+    return denied(reason)
+  }
 
   function authorizeBinding(worker, signal) {
-    signal.throwIfAborted()
+    if (signal.aborted) throw denied('authorize_binding')
     if (!slot || worker?.id !== slot.workerId || worker.hostGeneration !== slot.binding.generationId ||
         (slot.pin && worker.credentialPin !== slot.pin) || now() >= slot.assignment.deadline ||
-        monotonic() >= slot.monotonicDeadline || now() >= worker.expiresAt || committed) throw denied()
+        monotonic() >= slot.monotonicDeadline || now() >= worker.expiresAt || committed) throw denied('authorize_binding')
     return slot
   }
 
   async function authorize(worker, signal) {
     const current = authorizeBinding(worker, signal)
-    const credential = await lookup(worker.credentialPin, { signal })
+    let credential
+    try { credential = await lookup(worker.credentialPin, { signal }) }
+    catch { throw denied('authorize_credential') }
     if (credential?.revoked !== false || credential.id !== worker.id ||
         credential.hostGeneration !== worker.hostGeneration || credential.podId !== current.binding.instanceId ||
-        credential.expiresAt <= now()) throw denied()
+        credential.expiresAt <= now()) throw denied('authorize_credential')
     // Inventory is the final remote check before handing out media or committing it.
-    await readInventory({ signal })
+    try { await readInventory({ signal }) }
+    catch { throw denied('authorize_inventory') }
     return authorizeBinding(worker, signal)
   }
 
@@ -98,17 +122,26 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
     verified(binding) {
       return Boolean(committed && bindingFields.every(field => binding?.[field] === committed[field]))
     },
+    lastDenialReason: () => lastDenialReason,
     authorizeUpload({ worker, executionId, metadata, signal }) {
-      if (slot?.referenceAt === undefined || slot.assignment.executionId !== executionId || upload ||
-          metadata?.generationId !== slot.assignment.generationId || metadata?.leaseId !== slot.assignment.leaseId ||
-          typeof metadata.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(metadata.sha256)) throw denied()
-      authorizeBinding(worker, signal)
-      upload = signal
-      return () => { if (upload === signal) upload = undefined }
+      try {
+        if (slot?.referenceAt === undefined || slot.assignment.executionId !== executionId || upload ||
+            metadata?.generationId !== slot.assignment.generationId || metadata?.leaseId !== slot.assignment.leaseId) throw denied()
+        if (typeof metadata.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(metadata.sha256)) throw denied('sha_mismatch')
+        authorizeBinding(worker, signal)
+        upload = signal
+        return () => { if (upload === signal) upload = undefined }
+      } catch (error) {
+        throw recordDenial(error, 'authorize_binding')
+      }
     },
     async handleWorker({ worker, operation, executionId, metadata, bytes, signal }) {
-      const current = operation === 'result' ? authorizeBinding(worker, signal) : await authorize(worker, signal)
-      const { assignment, binding } = current
+      if (operation === 'result') {
+        try { return await receiveResult({ worker, executionId, metadata, bytes, signal }) }
+        catch (error) { throw recordDenial(error, 'write_failed') }
+      }
+      const current = await authorize(worker, signal)
+      const { assignment } = current
       if (operation === 'assignment') {
         if (current.pin) return null
         current.pin = worker.credentialPin
@@ -120,44 +153,56 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
         current.referenceAt = now()
         return Buffer.from(reference)
       }
-      if (operation !== 'result' || upload !== signal) throw denied()
-      const media = inspectWav(bytes)
-      const sha256 = digest(bytes)
-      if (sha256 !== metadata.sha256 || media.durationMs < 300 || media.durationMs > 30_000) throw denied()
-      const evidence = { jobId: assignment.jobId, executionId, workerId: worker.id,
-        hostGeneration: worker.hostGeneration, epoch: current.epoch, state: 'succeeded', resultHash: sha256 }
-      let observation
-      const verifyTermination = createSyntheticExitVerifier(async () => {
-        const end = now()
-        const logs = await readExecutionLogs({ group, from: current.referenceAt, end, signal })
-        observation = processExit(logs, { group, binding, from: current.referenceAt, end, media })
-        if (!observation) return null
-        // Only the host can consume the one-shot execution fence.
-        return { ...evidence, kind: 'synthetic-direct-process-v1', exited: true,
-          exitCode: 0, launchFenced: true, receiptId: randomUUID() }
-      })
-      const termination = await verifyTermination(evidence, { signal })
-      if (!termination) return { pending: true }
-      await authorize(worker, signal)
-      const receipt = { ...Object.fromEntries(bindingFields.map(field => [field, binding[field]])),
-        jobId: assignment.jobId, executionId, ...termination, sha256, ...media,
-        referenceBytes: reference.length, referenceSha256, referenceAt: current.referenceAt,
-        ...observation, acceptedAt: now() }
-      const receiptPath = join(directory, 'receipt.json')
-      const wavPath = join(directory, 'result.wav')
-      writeExclusive(wavPath, bytes)
-      try {
-        authorizeBinding(worker, signal)
-        writeExclusive(receiptPath, JSON.stringify(receipt) + '\n')
-        try { authorizeBinding(worker, signal) }
-        catch (error) { unlinkSync(receiptPath); throw error }
-      } catch (error) {
-        unlinkSync(wavPath)
-        throw error
-      }
-      committed = receipt
-      return { received: true }
+      throw denied()
     },
+  }
+
+  async function receiveResult({ worker, executionId, metadata, bytes, signal }) {
+    const current = authorizeBinding(worker, signal)
+    const { assignment, binding } = current
+    if (!current.pin || executionId !== assignment.executionId || upload !== signal) throw denied('authorize_binding')
+    let media
+    try { media = inspectWav(bytes) }
+    catch { throw denied('wav_invalid') }
+    const sha256 = digest(bytes)
+    if (sha256 !== metadata.sha256) throw denied('sha_mismatch')
+    if (media.durationMs < 300 || media.durationMs > 30_000) throw denied('wav_invalid')
+    const evidence = { jobId: assignment.jobId, executionId, workerId: worker.id,
+      hostGeneration: worker.hostGeneration, epoch: current.epoch, state: 'succeeded', resultHash: sha256 }
+    let observation
+    const verifyTermination = createSyntheticExitVerifier(async () => {
+      const end = now()
+      let logs
+      try { logs = await readExecutionLogs({ group, from: current.referenceAt, end, signal }) }
+      catch { throw denied(signal.aborted ? 'authorize_binding' : 'exit_shape') }
+      observation = processExit(logs, { group, binding, from: current.referenceAt, end, media })
+      if (!observation) return null
+      // Only the host can consume the one-shot execution fence.
+      return { ...evidence, kind: 'synthetic-direct-process-v1', exited: true,
+        exitCode: 0, launchFenced: true, receiptId: randomUUID() }
+    })
+    const termination = await verifyTermination(evidence, { signal })
+    if (signal.aborted) throw denied('authorize_binding')
+    if (!termination) return { pending: true }
+    await authorize(worker, signal)
+    const receipt = { ...Object.fromEntries(bindingFields.map(field => [field, binding[field]])),
+      jobId: assignment.jobId, executionId, ...termination, sha256, ...media,
+      referenceBytes: reference.length, referenceSha256, referenceAt: current.referenceAt,
+      ...observation, acceptedAt: now() }
+    const receiptPath = join(directory, 'receipt.json')
+    const wavPath = join(directory, 'result.wav')
+    writeExclusive(wavPath, bytes)
+    try {
+      authorizeBinding(worker, signal)
+      writeExclusive(receiptPath, JSON.stringify(receipt) + '\n')
+      try { authorizeBinding(worker, signal) }
+      catch (error) { unlinkSync(receiptPath); throw error }
+    } catch (error) {
+      unlinkSync(wavPath)
+      throw error
+    }
+    committed = receipt
+    return { received: true }
   }
 }
 
@@ -165,6 +210,7 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
 // exited successfully. Obtain that status via trusted inventory logs, separately
 // from the upload, and accept only the one matching stdout event in this slot.
 function processExit(items, { group, binding, from, end, media }) {
+  if (!Array.isArray(items)) throw denied('exit_shape')
   const observations = new Map()
   for (const item of items) {
     const labels = item?.resource?.labels
@@ -174,17 +220,20 @@ function processExit(items, { group, binding, from, end, media }) {
     const generatedAt = Date.parse(item.time)
     const receivedAt = Date.parse(item.receive_time)
     if (generatedAt < from) continue
-    if (!Number.isFinite(generatedAt) || !Number.isFinite(receivedAt) || receivedAt < generatedAt - logReceiveSkewMs ||
-        receivedAt > end || receivedAt >= binding.runDeadline || item.text_log !== undefined ||
-        labels.instance_id !== binding.instanceId || labels.machine_id !== binding.machineId ||
-        Object.keys(status).length !== 3 || !Number.isFinite(status.duration_s) ||
-        Math.abs(status.duration_s * 1000 - media.durationMs) > 1 ||
-        !Number.isFinite(status.gen_seconds) || status.gen_seconds < 0 ||
-        status.gen_seconds * 1000 > generatedAt - from + 1000) throw denied()
+    if (!Number.isFinite(generatedAt) || !Number.isFinite(receivedAt) ||
+        item.text_log !== undefined || Object.keys(status).length !== 3) throw denied('exit_shape')
+    if (receivedAt < generatedAt - logReceiveSkewMs) throw denied('exit_time_order')
+    if (receivedAt >= binding.runDeadline) throw denied('exit_run_deadline')
+    if (receivedAt > end + logReceiveSkewMs) throw denied('exit_receive_late')
+    if (labels.instance_id !== binding.instanceId || labels.machine_id !== binding.machineId) throw denied('exit_labels')
+    if (!Number.isFinite(status.duration_s) ||
+        Math.abs(status.duration_s * 1000 - media.durationMs) > 1) throw denied('exit_duration')
+    if (!Number.isFinite(status.gen_seconds) || status.gen_seconds < 0 ||
+        status.gen_seconds * 1000 > generatedAt - from + 1000) throw denied('exit_gen_time')
     observations.set(JSON.stringify([item.time, item.receive_time, status.duration_s, status.gen_seconds]),
       { generatedAt, observedAt: receivedAt, generationSeconds: status.gen_seconds })
   }
-  if (observations.size > 1) throw denied()
+  if (observations.size > 1) throw denied('exit_duplicate')
   return observations.values().next().value
 }
 
