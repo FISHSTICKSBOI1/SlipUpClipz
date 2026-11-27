@@ -4,7 +4,7 @@ const { execFileSync, spawn } = require('node:child_process')
 const { X509Certificate, createHash, createHmac, createPrivateKey, generateKeyPairSync,
   pbkdf2Sync, randomBytes, randomUUID } = require('node:crypto')
 const { once } = require('node:events')
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } = require('node:fs')
 const { join, resolve } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
@@ -21,13 +21,30 @@ const { step4Environment } = require('../../netlify/lib/cloud-ai/provider/log-at
 const { step4Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
 const { runCli: supervisorCli, createSaladEnrollmentInventory, setupFailure } = require('./salad-step3-supervisor.cjs')
 
-/** Live setup heartbeat in the supervisor's format (ms timestamp in OUT_DIR/heartbeat). */
-function startSetupHeartbeat(outDir, { write = writeFileSync, now = Date.now, intervalMs = 10_000 } = {}) {
-  if (typeof outDir !== 'string' || !outDir) throw setupFailure('RUN_BINDING', Error('output directory'))
-  const beat = () => { try { write(join(outDir, 'heartbeat'), String(now())) } catch { /* guard treats a stale beat as dead */ } }
-  beat()
-  const timer = setInterval(beat, intervalMs)
+/**
+ * Live setup heartbeat in the supervisor's format (ms timestamp in OUT_DIR/heartbeat). Codex review:
+ * it stops at `until` (the startup deadline) so a stalled prompt or boot goes stale for the guard, and
+ * compose stops it before handing over to the supervisor, which owns the heartbeat from then on.
+ */
+function startSetupHeartbeat(outDir, { until, write = writeFileSync, now = Date.now, intervalMs = 10_000,
+  inspect = lstatSync } = {}) {
+  if (typeof outDir !== 'string' || !outDir || !Number.isSafeInteger(until)) {
+    throw setupFailure('RUN_BINDING', Error('output directory'))
+  }
+  const file = join(outDir, 'heartbeat')
+  let existing = null
+  try { existing = inspect(file) } catch (error) { if (error?.code !== 'ENOENT') throw setupFailure('RUN_BINDING', error) }
+  // Never write through a link to another file (e.g. a planted receipt or evidence file).
+  if (existing && (!existing.isFile() || existing.nlink !== 1)) throw setupFailure('RUN_BINDING', Error('heartbeat file'))
+  let timer
+  const beat = () => {
+    const at = now()
+    if (at >= until) return clearInterval(timer)
+    try { write(file, String(at)) } catch { /* guard treats a stale beat as dead */ }
+  }
+  timer = setInterval(beat, intervalMs)
   timer.unref?.()
+  beat()
   return () => clearInterval(timer)
 }
 
@@ -315,12 +332,15 @@ async function runCli(args) {
   // Attempt 3: the launcher guard allows 180 s before the FIRST heartbeat, but the supervisor only beats
   // after the masked token prompts and host boot. Beat from the start of live setup so the guard's
   // existing 90 s stale-heartbeat rule watches this process instead. Nothing billable precedes Start.
+  // The setup beat ends at the startup deadline and is stopped before the supervisor takes over, so it
+  // never covers Start, supervision or host cleanup (Codex review P1/P2).
   async function compose(invocation, execute) {
-    const stopBeat = action === 'run' ? startSetupHeartbeat(invocation.outDir) : () => {}
-    try { return await composeSteps(invocation, execute) }
+    const stopBeat = action === 'run'
+      ? startSetupHeartbeat(invocation.outDir, { until: params.startupDeadline }) : () => {}
+    try { return await composeSteps(invocation, execute, stopBeat) }
     finally { stopBeat() }
   }
-  async function composeSteps(invocation, execute) {
+  async function composeSteps(invocation, execute, stopBeat) {
     const live = action === 'run'
     if (live && existsSync(emergency)) throw setupFailure('EMERGENCY', Error('emergency'))
     if (live && (params.group !== invocation.group || params.leaseId !== invocation.leaseId ||
@@ -373,6 +393,9 @@ async function runCli(args) {
       if (live) monitor = setInterval(() => {
         if (existsSync(emergency)) process.emit('SIGTERM')
       }, 1000)
+      // Hand heartbeat ownership to the supervisor (it beats right after its remote preflight; the
+      // guard's 90 s staleness covers that gap). From here a dead or hung supervisor goes stale.
+      if (live) stopBeat()
       if (live) return await execute({ syntheticOnly: true, syntheticPolicy, target,
         generationId: binding.generationId, startupDeadline: params.startupDeadline, deadline: params.deadline,
         controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration })

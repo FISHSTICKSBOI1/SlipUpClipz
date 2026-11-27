@@ -6,7 +6,7 @@
 
 const assert = require('node:assert/strict')
 const { generateKeyPairSync, randomUUID } = require('node:crypto')
-const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises')
+const { link, mkdtemp, readFile, rm, writeFile } = require('node:fs/promises')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { test } = require('node:test')
@@ -15,11 +15,37 @@ const { startSetupHeartbeat } = require('../../tools/desktop-cloud-preview/pilot
 const { runCli, setupFailure, setupReasons } = require('../../tools/desktop-cloud-preview/salad-step3-supervisor.cjs')
 
 const group = 'slipupclipz-cloud-desktop-synthetic-step4-ab1234'
+const absent = () => { throw Object.assign(Error('absent'), { code: 'ENOENT' }) }
+
+test('setup heartbeat stops at the startup deadline so a stalled prompt goes stale for the guard', async () => {
+  const writes = []
+  let clock = 0
+  const stop = startSetupHeartbeat('out', { until: 3, inspect: absent, write: (_, value) => writes.push(value),
+    now: () => clock++, intervalMs: 5 })
+  await delay(60)
+  stop()
+  assert.deepEqual(writes, ['0', '1', '2'])
+  const late = []
+  startSetupHeartbeat('out', { until: 10, inspect: absent, write: (_, value) => late.push(value), now: () => 10 })()
+  assert.deepEqual(late, [], 'no beat once the deadline has passed')
+})
+
+test('setup heartbeat refuses to write through a link to another file', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'step4-link-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, 'receipt.json'), 'receipt')
+  await link(join(dir, 'receipt.json'), join(dir, 'heartbeat'))
+  assert.throws(() => startSetupHeartbeat(dir, { until: Date.now() + 60_000 }), error => error.setupReason === 'RUN_BINDING')
+  assert.equal(await readFile(join(dir, 'receipt.json'), 'utf8'), 'receipt')
+  const symlinkLike = { isFile: () => false, nlink: 1 }
+  assert.throws(() => startSetupHeartbeat('out', { until: 1e12, inspect: () => symlinkLike }),
+    error => error.setupReason === 'RUN_BINDING')
+})
 
 test('setup heartbeat writes the supervisor format at once and on its interval until stopped', async () => {
   const writes = []
   let clock = 1_000
-  const stop = startSetupHeartbeat('out', { write: (file, value) => writes.push([file, value]), now: () => clock++, intervalMs: 15 })
+  const stop = startSetupHeartbeat('out', { until: 1e12, inspect: absent, write: (file, value) => writes.push([file, value]), now: () => clock++, intervalMs: 15 })
   assert.deepEqual(writes[0], [join('out', 'heartbeat'), '1000'])
   await delay(70)
   stop()
@@ -31,17 +57,18 @@ test('setup heartbeat writes the supervisor format at once and on its interval u
 })
 
 test('setup heartbeat swallows write errors and refuses a missing output directory', async () => {
-  const stop = startSetupHeartbeat('out', { write: () => { throw Error('disk') }, intervalMs: 10 })
+  const stop = startSetupHeartbeat('out', { until: 1e12, inspect: absent, write: () => { throw Error('disk') }, intervalMs: 10 })
   await delay(30)
   stop()
-  assert.throws(() => startSetupHeartbeat(undefined), error => error.setupReason === 'RUN_BINDING')
+  assert.throws(() => startSetupHeartbeat(undefined, { until: 1e12 }), error => error.setupReason === 'RUN_BINDING')
+  assert.throws(() => startSetupHeartbeat('out', {}), error => error.setupReason === 'RUN_BINDING')
 })
 
 test('setup heartbeat writes a real file the launcher guard can parse', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'step4-beat-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const before = Date.now()
-  const stop = startSetupHeartbeat(dir)
+  const stop = startSetupHeartbeat(dir, { until: Date.now() + 60_000 })
   stop()
   const beat = Number((await readFile(join(dir, 'heartbeat'), 'utf8')).trim())
   assert.ok(Number.isSafeInteger(beat) && beat >= before && beat <= Date.now())
