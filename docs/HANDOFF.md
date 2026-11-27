@@ -719,3 +719,50 @@ The building blocks are done, but the **control-host composition** for a live ru
   - (B) Anchor the attestation window to the instance reaching `running` rather than to Prepare. This is a design change and needs Codex review.
   - (C) Widen the fixed startup window. This loosens the log-attestation window.
 - **Cleanup still owed:** the owner revokes the fresh Access service token and stops the connector (it stops itself 45 min after connecting).
+
+## Slim enrollment-only step 4 image (2026-11-26, owner-approved build and push; no GPU run)
+
+- **Why:** in attempt 2 the 7.5 GB v4 image was still downloading (more than 10.75 min) when the unchanged 16-minute startup window ended.
+- **Build:** `tools/gpu-smoke/derive_salad_enrollment_slim_oci.py` derives it from the pinned v4 layout, which is read-only and unmodified.
+  - **Kept byte-for-byte from v4:**
+    - Ubuntu base `afad30e5…`
+    - CA certificates `bd06d3ff…`, which cloudflared needs to verify the Cloudflare edge
+    - NVIDIA `ld.so.conf` `95c4042e…`, for the host-injected nvidia-smi
+    - non-root user 10001 `fe17a1d8…`
+    - the v4 enrollment layer `5789626f…`: the 5 reviewed modules at 0644 root, and cloudflared 2026.11.2 at 0755 with its pinned SHA-256
+  - **One new layer** `d348e669…` (47.8 MB), filtered from the v4 runtime layer with the original tar headers: the bundled CPython 3.11.16 and the venv's interpreter links plus `pyvenv.cfg`.
+  - **Excluded:** site-packages (PyTorch, CUDA wheels), CUDA libraries, Qwen weights, and the worker and benchmark scripts.
+  - **Config unchanged** apart from rootfs and history: entrypoint, `User 10001:10001`, env and working directory. The step 4 command, probes and seven-variable env pinning are unchanged too.
+- **Digest:** **`sha256:fd5cf275df9b0bc270ad904be3ad226fb4d26920c3090f4d2b13eae36b956136`**, 6 layers, **102.0 MB compressed** (v4: 7,603 MB), 286 MB unpacked. Two independent builds gave the identical digest. Local layout: `D:\SlipUpClipz-GPU-Validation\salad-enrollment-slim-oci`; the `-repro` copy is the second build.
+- **Verification (Claude):**
+  - `--verify` passes all 11 checks:
+    - user and entrypoint
+    - interpreter links
+    - `ssl` present (statically linked in this CPython)
+    - empty site-packages
+    - no torch, nvidia, model, triton, libcu* or worker paths
+    - modules byte-identical to the repo at 0644 root
+    - cloudflared pin at 0755 root
+    - CA bundle
+    - `sh`/`sleep`
+    - passwd
+  - **Linux execution (WSL, rootfs unpacked from the six layers, `unshare --root`):**
+    - The image's own `/opt/qwen/venv/bin/python` runs Python 3.11.16 with OpenSSL 3.5.8, `prefix=/opt/qwen/venv`, and no torch.
+    - All 5 modules import; `cloudflared --version` reports 2026.11.2; `/etc/ssl/certs/ca-certificates.crt` and `timeout`/`sleep` are present.
+    - The enrollment key, client and orchestrator suites run **inside the slim rootfs: 16/16 OK**.
+  - **Regression:** full `npm run test:cloud` with PostgreSQL 17 and OpenSSL: **270/270, 0 skipped**. Python suites (slim derivation, enrollment key, client and orchestrator, identity probe, push): **43/43 OK**.
+- **Pins (commit `d340806c`):**
+  - `log-attestation.cjs` `step4Image` → the slim digest, and the step 4 test pins it.
+  - `push_oci_layout.py` allowlists slim next to v4.
+  - `Invoke-SaladStep4.ps1 -Phase Push` now pushes the slim layout.
+- **Push:** `PASS OCI_PUSH`, uploading only the new config and runtime layer; the other 5 blobs were already in the registry.
+  - **Independent check:** the GHCR reader fetches both slim and v4 with body digests matching, and v4 still has its 20 layers.
+  - An **anonymous token request is refused (401)**, so the package stays private.
+- **Not done:** no GPU run, Salad group or Cloudflare change.
+- **Next exact action:** owner approval for step 4 attempt 3 with the slim image and unchanged windows, using the same sequence:
+  1. fresh connector
+  2. token check (502 with the token, 403 without)
+  3. Prepare → Create, then retire if `pending` lasts more than 3 min
+  4. Run with the 30 s approval
+  
+  The Access token from attempt 2 should be revoked first and a new one minted for attempt 3.
