@@ -15,9 +15,9 @@ const invalid = () => Error('log_attestation_denied')
 // Step 4 runs slim v3 (enrollment layer from repo: retry, check codes, 540 s ceiling client), derived by derive_salad_enrollment_slim_oci.py from v4
 // (sha256:87da91fe..., kept as the full AI image). Live attempt 2 hit the startup deadline while the 7.5 GB v4 pulled.
 const step4Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:60b531002fb6f860a72dd1be9aef7160d727e2de9a8c2bbedbe4120bb2c41372'
-// T3 replaces this sentinel with the reviewed Step 5 image digest.
-const STEP5_IMAGE_DIGEST_PLACEHOLDER = '0'.repeat(64)
-const step5Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + STEP5_IMAGE_DIGEST_PLACEHOLDER
+// Step 5 image v5: all 20 v4 layers + one top layer of repo modules (derive_salad_step5_oci.py).
+const STEP5_IMAGE_DIGEST = '7f9cb21c7549135ed83423fde12dc2b8a21d89a9616ed335b4bf55c999e68fd5'
+const step5Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + STEP5_IMAGE_DIGEST
 const runningAnchorMode = 'running-anchor'
 const step5Windows = Object.freeze({
   admissionMs: 30 * 60_000, hardCeilingMs: 25 * 60_000, attestationMs: 5 * 60_000,
