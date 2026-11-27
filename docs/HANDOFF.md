@@ -1257,3 +1257,49 @@ The building blocks are done, but the **control-host composition** for a live ru
   - success is judged only by PASS with `verified-result`, plus the worker's `assigned`/`generated`/`uploaded` lines and the stored result receipt;
   - expected cost under $0.10.
 - **Codex usage on step 5:** design, adversarial review, T1, T2 and T3 (5 medium tasks). The current allowance is not visible to Claude.
+
+## Step 5 attempt 1 (image v5): generation succeeded on the GPU; the result was never accepted, because of a log-label filter bug (2026-11-27)
+
+- **Pre-checks:**
+  - Connector and fresh Access token: PASS.
+  - Prepare: 00:13:28 (admission until 00:43:28).
+  - **Create:** the group `…step5-1131d2` was created on Salad, but the CLI exited without printing `GROUP_ID`. The error happened between the POST and the follow-up GET, most likely the 10 s request timeout on a slow create; deferred per the owner. Claude recorded the UUID (`554d9e83…`) from an exact-name Salad read.
+  - First-digest **pending lasted about 13 min** (to 00:26:55).
+  - Claude ran a full read-only configuration check before Start: exact group, stopped/0, v5 image, the `--step5` command, probes (deep-equal), RTX 3090, resources, and all 7 env names with the non-secret values equal. All passed.
+  - The connector was restarted at 00:30 to outlast H.
+- **Timeline** (worker Salad logs + supervisor evidence; same instance `b9a388f2…` and machine `c76ffa92…` throughout):
+
+  | Time | Event |
+  |---|---|
+  | 00:30:15 | Run admission; H = 00:55:15 |
+  | 00:30:50 | Start |
+  | 00:31:08 → 00:46:24 | deploying: **15 min download** |
+  | 00:46:24 | **R**; A = 00:51:24, D = 00:53:24 |
+  | 00:46:16 | `forwarders_ready` and the fingerprint |
+  | 00:48:31 / 00:48:32 | **`enrolled`** / **`mtls_accepted` TLSv1.3** |
+  | 00:48:34 | **`assigned`** |
+  | (implied) | reference downloaded and pinned-verified |
+  | **00:49:03** | **`generated` gen_seconds=27.597 (model load + Qwen generation on the RTX 3090), duration_s=1.92** |
+  | 00:49:03 → 00:53:24 | **no `uploaded`** |
+  | 00:53:24 (= D) | `job_failed code=deadline` |
+  | | Supervisor: `FAIL SALAD_STEP5 stage=no-verified-result`; stopped 00:53:25; retired 00:53:47 |
+- **Progress by stage:** enrollment and mTLS ✅; assignment ✅; reference download ✅; model load + Qwen generation ✅; result upload ❌ (never accepted); result validation not reached. No result was stored (`step5-media` is empty).
+- **The deadline was NOT the cause:** generation finished 4 min 21 s before D.
+- **Root cause (Claude, code-verified):**
+  - The worker's upload loop retries on `{"pending":true}`; a non-200 would have produced `upload_failed`, which was not seen. The control host therefore kept answering pending.
+  - Its independent execution proof `processExit` (`netlify/lib/cloud-ai/provider/step5-job.cjs`) **skips every log item without `labels.stream === 'stdout'`**.
+  - Live Salad log records carry no `stream` label (confirmed in attempt 5), so the worker's `generated` line was never observed. The proof stayed pending until D.
+  - All step 5 test fixtures and the fake preload include `stream: 'stdout'`, so the tests passed.
+  - This is the requirement Claude rejected in the step 5 adversarial review; the enrollment attestation correctly accepts an absent label (`log-attestation.cjs:125`).
+- **Secondary risk (not proven to have fired):** `processExit` also requires `gen_seconds*1000 <= generatedAt − referenceAt + 1000`, where `generatedAt` is the Salad log time and `referenceAt` the Windows control-host time. Here 27.6 s of generation against roughly 28 s elapsed leaves only about 1 s of cross-clock tolerance. Attempt 6 showed real clock skew between the hosts.
+- **Cleanup:**
+  - Group **404** (Claude-confirmed); only the three older groups remain.
+  - The guard fired `deadline` at H after the supervisor had already retired the group, then exited. No leftover processes.
+  - No `ALERT` or `REVOCATION_UNCONFIRMED`, so the closing invalidation was confirmed. The certificate (issued about 00:48:31) was capped at D. Receipt `workerGeneration=null`.
+  - Archived to `step5-attempt1/` (container log and transcript); private PEM deleted.
+  - **Cost:** about 7.0 min Running, roughly $0.023.
+- **Proposed minimal fix (owner approval; Codex, low effort):**
+  - accept an absent `stream` label in `processExit` while still rejecting an explicit non-`stdout` value, matching `createLogObservation`;
+  - make the step 5 fixtures and the fake preload live-shaped (no `stream` label), with a regression test;
+  - optionally widen the generation-time cross-clock tolerance from 1 s to a small bounded value (for example 5 s), owner's call.
+  - This changes the control host only, not the image, so v5 stays valid. Deferred: the Create timeout handling.
