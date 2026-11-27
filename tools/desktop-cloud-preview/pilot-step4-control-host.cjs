@@ -19,7 +19,17 @@ const { createSaladPilotAuthority } = require('../../netlify/lib/cloud-ai/provid
 const { createSyntheticPilotPolicy } = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
 const { step4Environment } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 const { step4Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
-const { runCli: supervisorCli, createSaladEnrollmentInventory } = require('./salad-step3-supervisor.cjs')
+const { runCli: supervisorCli, createSaladEnrollmentInventory, setupFailure } = require('./salad-step3-supervisor.cjs')
+
+/** Live setup heartbeat in the supervisor's format (ms timestamp in OUT_DIR/heartbeat). */
+function startSetupHeartbeat(outDir, { write = writeFileSync, now = Date.now, intervalMs = 10_000 } = {}) {
+  if (typeof outDir !== 'string' || !outDir) throw setupFailure('RUN_BINDING', Error('output directory'))
+  const beat = () => { try { write(join(outDir, 'heartbeat'), String(now())) } catch { /* guard treats a stale beat as dead */ } }
+  beat()
+  const timer = setInterval(beat, intervalMs)
+  timer.unref?.()
+  return () => clearInterval(timer)
+}
 
 const host = '127.0.0.1'
 const suffix = process.platform === 'win32' ? '.exe' : ''
@@ -302,38 +312,63 @@ async function runCli(args) {
   const pgBin = join(process.env.ProgramFiles, 'PostgreSQL', '17', 'bin')
   const watchdogPublicKey = readFileSync(join(root, 'retirement-public.pem'))
   const openssl = realpathSync(rest.shift())
+  // Attempt 3: the launcher guard allows 180 s before the FIRST heartbeat, but the supervisor only beats
+  // after the masked token prompts and host boot. Beat from the start of live setup so the guard's
+  // existing 90 s stale-heartbeat rule watches this process instead. Nothing billable precedes Start.
   async function compose(invocation, execute) {
+    const stopBeat = action === 'run' ? startSetupHeartbeat(invocation.outDir) : () => {}
+    try { return await composeSteps(invocation, execute) }
+    finally { stopBeat() }
+  }
+  async function composeSteps(invocation, execute) {
     const live = action === 'run'
+    if (live && existsSync(emergency)) throw setupFailure('EMERGENCY', Error('emergency'))
     if (live && (params.group !== invocation.group || params.leaseId !== invocation.leaseId ||
-        params.startupDeadline <= Date.now() || existsSync(emergency))) throw Error('run binding')
-    const hashes = live ? await promptStep4Tokens(undefined, { hashesOnly: true }) : {}
+        params.startupDeadline <= Date.now())) throw setupFailure('RUN_BINDING', Error('run binding'))
+    let hashes = {}
+    if (live) {
+      try { hashes = await promptStep4Tokens(undefined, { hashesOnly: true }) }
+      catch (error) { throw setupFailure('TOKEN_INPUT', error) }
+      // Skip host boot if the guard fired while the operator was typing. The setup beat keeps the guard's
+      // no-heartbeat rule from bounding the prompts, so the startup deadline bounds them instead.
+      if (existsSync(emergency)) throw setupFailure('EMERGENCY', Error('emergency'))
+      if (params.startupDeadline <= Date.now()) throw setupFailure('RUN_BINDING', Error('startup deadline'))
+    }
     const groupId = invocation?.groupId ?? params.leaseId
-    const target = { ...step4Target(params, hashes, groupId), hourlyMicros: 200_000 }
-    // The enrollment-only host exposes no jobs or media. The policy requires a fixture entry.
-    const fixtureHash = '0'.repeat(64)
-    const syntheticPolicy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', target,
-      fixtures: [{ owner: 'pilot_' + fixtureHash, referenceSha256: fixtureHash, promptDigest: fixtureHash }] })
-    const binding = { organization: target.organization, project: target.project, groupId, leaseId: params.leaseId,
-      generationId: params.generationId, deadline: params.deadline }
-    const tls = pilotTls(params.tlsDir, params.caPem)
+    let target, syntheticPolicy, binding, tls
+    try {
+      target = { ...step4Target(params, hashes, groupId), hourlyMicros: 200_000 }
+      // The enrollment-only host exposes no jobs or media. The policy requires a fixture entry.
+      const fixtureHash = '0'.repeat(64)
+      syntheticPolicy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', target,
+        fixtures: [{ owner: 'pilot_' + fixtureHash, referenceSha256: fixtureHash, promptDigest: fixtureHash }] })
+      binding = { organization: target.organization, project: target.project, groupId, leaseId: params.leaseId,
+        generationId: params.generationId, deadline: params.deadline }
+    } catch (error) { throw setupFailure('SUPERVISOR_CONFIG', error) }
+    try { tls = pilotTls(params.tlsDir, params.caPem) } catch (error) { throw setupFailure('CONTROL_HOST', error) }
     const armIsCurrent = async () => {
       if (!live || existsSync(emergency)) return false
       const age = Date.now() - statSync(guard).mtimeMs
       return age >= 0 && age < 30_000
     }
-    const readInventory = live ? createSaladEnrollmentInventory({ group: params.group, groupId, key: invocation.key })
-      : async () => { throw Error('standalone control host') }
+    let readInventory
+    try {
+      readInventory = live ? createSaladEnrollmentInventory({ group: params.group, groupId, key: invocation.key })
+        : async () => { throw Error('standalone control host') }
+    } catch (error) { throw setupFailure('SALAD_CONFIG', error) }
     const shutdown = new AbortController()
     const cancel = () => shutdown.abort()
     process.on('SIGINT', cancel)
     process.on('SIGTERM', cancel)
-    let controlHost, monitor
+    let controlHost, monitor, failed = false
     try {
-      controlHost = await startControlHost({ root, pgBin, tls, target, binding, startupDeadline: params.startupDeadline,
-        syntheticPolicy, readInventory, armIsCurrent, watchdogPublicKey,
-        signCertificate: certificateSigner({ root, openssl, tls }) })
-      shutdown.signal.throwIfAborted()
-      if (live && existsSync(emergency)) throw Error('emergency')
+      try {
+        controlHost = await startControlHost({ root, pgBin, tls, target, binding, startupDeadline: params.startupDeadline,
+          syntheticPolicy, readInventory, armIsCurrent, watchdogPublicKey,
+          signCertificate: certificateSigner({ root, openssl, tls }) })
+      } catch (error) { throw setupFailure(shutdown.signal.aborted ? 'INTERRUPTED' : 'CONTROL_HOST', error) }
+      if (shutdown.signal.aborted) throw setupFailure('INTERRUPTED', Error('interrupted'))
+      if (live && existsSync(emergency)) throw setupFailure('EMERGENCY', Error('emergency'))
       console.log('PASS SALAD_STEP4_CONTROL_HOST_READY')
       if (live) monitor = setInterval(() => {
         if (existsSync(emergency)) process.emit('SIGTERM')
@@ -343,9 +378,14 @@ async function runCli(args) {
         controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration })
       await once(shutdown.signal, 'abort')
       return 0
+    } catch (error) {
+      failed = true
+      throw error
     } finally {
       if (monitor) clearInterval(monitor)
+      // A cleanup failure must not mask the setup reason of the original failure.
       try { await controlHost?.stop() }
+      catch (error) { if (!failed) throw setupFailure('CONTROL_HOST', error) }
       finally {
         process.removeListener('SIGINT', cancel)
         process.removeListener('SIGTERM', cancel)
@@ -364,4 +404,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { startControlHost, certificateSigner, pilotTls }
+module.exports = { startControlHost, certificateSigner, pilotTls, startSetupHeartbeat }

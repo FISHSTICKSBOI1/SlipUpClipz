@@ -567,18 +567,31 @@ async function runCli(args, { readSecret = readDpapiSecret, run = supervise, out
     const invocation = { ...input, privateKey, publicKey, key, outDir, output }
     if (modeFlag) {
       const execute = async config => {
-        if (compose) checkConfig(config)
+        if (compose) try { checkConfig(config) } catch (error) { throw setupFailure('SUPERVISOR_CONFIG', error) }
         return await run({ ...invocation, enrollmentMode: mode, logAttestation: config })
       }
       return compose ? await compose(invocation, execute) : await execute(logAttestation)
     }
     return await run(invocation)
-  } catch {
-    output(`FAIL ${profile === 'step4' ? 'SALAD_STEP4' : 'SALAD_STEP3'} stage=setup http=0`)
+  } catch (error) {
+    // Fixed enum only (attempt 3 diagnosis): never messages, paths, tokens or hashes.
+    const reason = setupReasons.has(error?.setupReason) ? error.setupReason : 'OTHER'
+    output(`FAIL ${profile === 'step4' ? 'SALAD_STEP4' : 'SALAD_STEP3'} stage=setup http=0 reason=${reason}`)
     return 1
   }
 }
 
+const setupReasons = new Set(['TOKEN_INPUT', 'EMERGENCY', 'INTERRUPTED', 'RUN_BINDING', 'SALAD_CONFIG',
+  'CONTROL_HOST', 'SUPERVISOR_CONFIG', 'OTHER'])
+
+/** Tag an error with a setup reason once (the first, innermost boundary wins). */
+function setupFailure(reason, error) {
+  if (!setupReasons.has(reason)) throw Error('setup reason')
+  const tagged = error instanceof Error ? error : Error('setup')
+  if (!setupReasons.has(tagged.setupReason)) tagged.setupReason = reason
+  return tagged
+}
+
 if (require.main === module) runCli(process.argv.slice(2)).then(code => { process.exitCode = code })
 
-module.exports = { supervise, runCli, createSaladEnrollmentInventory }
+module.exports = { supervise, runCli, createSaladEnrollmentInventory, setupFailure, setupReasons }
