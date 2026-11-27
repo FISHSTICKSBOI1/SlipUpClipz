@@ -1,0 +1,9 @@
+3:30:07 PM inst=a7a60730 mach=766c8305 {"cgroup_root_writable_by_probe":false,"cgroup_v2_visible":false,"independent_execution_fencing_verified":false,"instance_compute_inventory_available"
+3:30:07 PM inst=a7a60730 mach=766c8305 {"salad_identity":{"error":"imds_fetch_failed_http_500"}}
+3:30:07 PM inst=a7a60730 mach=766c8305 {"rehearsal":"forwarders_ready"}
+3:30:07 PM inst=a7a60730 mach=766c8305 {"lease":"ea569925-206f-4acd-b4d8-3992f8d5f548","slipup_enrollment_key":"<long>","v":1}
+3:31:32 PM inst=a7a60730 mach=766c8305 {"rehearsal":"enrolled"}
+3:31:33 PM inst=a7a60730 mach=766c8305 {"tls":"TLSv1.3","rehearsal":"mtls_accepted"}
+3:31:34 PM inst=a7a60730 mach=766c8305 {"rehearsal":"assigned"}
+3:31:59 PM inst=a7a60730 mach=766c8305 {"duration_s":1.84,"gen_seconds":23.891,"rehearsal":"generated"}
+3:32:04 PM inst=a7a60730 mach=766c8305 {"rehearsal":"uploaded"}

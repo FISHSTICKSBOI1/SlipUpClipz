@@ -1507,3 +1507,61 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Archived to `step5-attempt4-preflight/`; private PEM deleted.
   - **Cost $0.**
 - **Next exact action:** owner approval for attempt 5 with the same procedure. Restart the connector so Run starts within about 7 min of it, and type the **same new token** in all three windows (STEP 2, Create and Run).
+
+## ✅ MILESTONE: Step 5 attempt 5 PASSED: first end-to-end synthetic cloud Qwen generation, independently verified (2026-11-27 15:20–15:32)
+
+- **Procedure:**
+  - fresh connector 15:18:21;
+  - **new Access token** (`cfast_` secret format) PASS on both hostnames (502 with it, 403 without), with the same pair typed in STEP 2, Create and Run;
+  - Prepare 15:19:08;
+  - Create, stopped at once;
+  - Claude's full configuration check passed 15:20:02;
+  - Run 15:20:12;
+  - operator approval within the 120 s window.
+- **Timeline** (supervisor evidence + worker Salad logs; instance `a7a60730…`, machine `766c8305…` throughout):
+
+  | Time | Event |
+  |---|---|
+  | 15:20:13 | Admission; H = 15:55:13 |
+  | 15:21:10 | Start |
+  | 15:21:41 → 15:30:12 | deploying (8.5 min, unbilled) |
+  | **15:30:12** | R; A = 15:35:12; D = 15:37:12 |
+  | 15:30:07 | `forwarders_ready` and the fingerprint |
+  | 15:31:32 | **`enrolled`** |
+  | 15:31:33 | **`mtls_accepted` TLSv1.3** |
+  | 15:31:34 | **`assigned`** |
+  | **15:31:59** | **`generated` gen_seconds=23.891, duration_s=1.84** |
+  | **15:32:04** | **`uploaded`** |
+  | 15:32:05 | control-host receipt `acceptedAt` |
+  | 15:32:13 | supervisor `reason=verified-result` |
+  | | stopped 15:32:15; deleted; retired 15:32:36 |
+  
+  Terminal: `PASS SALAD_STEP5_LOG_ATTESTED_SYNTHETIC`, `GUARD disarmed`, `Run exit=0`.
+- **Independent verification (Claude):**
+  - **Receipt:** `step5-media/receipt.json`, with generation, lease, instance, machine, runDeadline, job, execution, receipt ID, sha256, bytes, durationMs, reference sha and bytes, referenceAt, generatedAt, observedAt, generationSeconds and acceptedAt. **`sha256` = `4420ece99122e41a4fc03e6c3d0be7f2bdecacbb3519f02268cdf94db1c9228c` = SHA-256 of `result.wav`** (recomputed twice, with Node and `Get-FileHash`).
+  - **WAV:** 88,364 bytes (matches the receipt); RIFF/WAVE PCM, mono, 24 kHz, 16-bit; data 88,320 bytes, so **1.840 s** (matches the receipt's `durationMs` 1840 and the worker's `duration_s`). **Not silent:** peak 19,200, RMS 2,367.
+  - **Reference:** the pinned espeak synthetic reference (sha `af348bcb…`). Prompt: "The lantern is ready." Qwen3-TTS-12Hz-0.6B-Base with the pinned settings: temperature and subtalker_temperature 1.05, top_k 50, top_p 1.0, repetition penalty 1.05.
+  - **Proof:** no `result-denials.jsonl`, so the proof was accepted at the first opportunity.
+  - **Generation time:** **23.9 s** (worker-measured, including model load). The control host recorded the same value.
+- **Cleanup (Claude-verified):**
+  - Group **404**; only the three older stopped groups remain.
+  - No `ALERT` or `REVOCATION_UNCONFIRMED`, so the closing invalidation was confirmed. The credential was capped at D = 15:37:12. Supervisor receipt `workerGeneration=null` (lifecycle field).
+  - Guard disarmed; no leftover guard, control-host or PostgreSQL processes.
+  - **Connector stopped.**
+  - **No `retirement-private.pem` remains** under `cloud-ai-pilot-control`.
+- **Evidence archive:** `%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step5-attempt5-SUCCESS\`, containing `step5-media\result.wav`, `step5-media\receipt.json`, `run\evidence.json`, `run\receipt.json`, `run-admission.json`, `container-log.txt` and `run-transcript.txt`. The log copy is also in `agent-inbox/claude/step5-success-container-log.txt`.
+- **GPU cost:**
+  - This run: **2.05 min Running = about $0.007** at $0.200/h.
+  - Step 5 total: attempt 1 (about 7.0 min) + 2 (about 0) + 3 (about 7.0) + 4 (0) + 5 (2.05), so about 16 min, **roughly $0.054**.
+  - Step 4 attempts 4–7 (earlier): about 27 min, roughly $0.09.
+  - **Cloud AI pilot GPU total: about $0.15.** The owner should confirm against the Salad balance.
+- **Status:** the synthetic cloud voice pipeline (Salad RTX 3090, log-attested enrollment with operator approval, mTLS, one-job assignment, Qwen generation, independently verified result) is **proven end to end**.
+  - The production gates are unchanged: IMDS signed identity (still HTTP 500), in-container isolation (no cgroup v2), and GPU-memory cleanup proof.
+  - This remains **synthetic-only**.
+- **Deferred:**
+  - the Create-timeout handling;
+  - bracketed-paste handling in the masked prompt;
+  - the optional server-side mTLS acknowledgement;
+  - the Windows Time service on the control host (owner);
+  - cleanup of the Codex sandbox leftovers in the main `SlipUpClipz` checkout (owner go-ahead).
+- **Next:** owner decision on step 6. Per the owner, nothing is started yet: no GPU and no step 6 work.
