@@ -46,7 +46,7 @@ Prove one complete **synthetic** generation on a shared on-demand Salad RTX 3090
 
 ## Owner decisions needed before implementation
 
-- **A. Startup window for a 7.6 GB image (the main decision).** The step 4 window is 16 min from Prepare. Live v4 pulls took 7–10+ min, and pending lasted about 10 min the first time a new digest was used. Options:
+- **A. Startup window for a 7.6 GB image (the main decision). Owner decision (2026-11-26): option 1, anchor at `running`. A Codex read-only design and adversarial review comes before any implementation.** The step 4 window is 16 min from Prepare. Live v4 pulls took 7–10+ min, and pending lasted about 10 min the first time a new digest was used. Options:
   1. **Recommended:** anchor the attestation and approval windows to the instance reaching `running`, not to Prepare. Download time is unbilled, and the log-evidence window stays as tight as today. This is a security-window design change and needs Codex adversarial review plus owner approval.
   2. Raise the fixed startup window to about 30 min. This is simpler, but it loosens the log-attestation window.
   3. Keep a slim enrollment-only image and load the model from a separate trusted, pinned download after enrollment. This adds a new trust path.

@@ -1157,3 +1157,21 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Milestone:** worker enrollment via log attestation with mandatory operator approval, a short-lived credential and a live mTLS handshake through Access is **proven live for the synthetic pilot**. The production gates (IMDS identity, isolation, GPU-memory cleanup) are unchanged.
 - **Next milestone prepared:** `docs/CLOUD_AI_STEP5_SYNTHETIC_GENERATION_PLAN.md` covers end-to-end synthetic voice generation: reused components, Codex work items, owner decisions A–C, and the sequence. The main decision is the startup window for the 7.6 GB model image.
 - **Next exact action:** the owner decides plan items A–C. No implementation, build or GPU run until then.
+
+### Step 5 decision A (anchor at running): design and adversarial review (2026-11-26; not implemented)
+
+- **Owner decision:** anchor the attestation and approval windows at the bound instance first being observed `running`.
+- **Codex design** (read-only, medium), reviewed by Claude; full text in `agent-inbox/claude/step5-running-anchor-design.md`:
+  - a separate Create/Run admission window;
+  - an immutable hard ceiling **H** = Run admission + 25 min, armed in the guard before Start, which becomes the absolute backstop instead of deadline + 15 min;
+  - a one-shot **R** latch stored in a new pilot-only migration;
+  - **A** = min(R + 5 min, H) for evidence, approval and enrollment;
+  - **D** = min(H, A + 2 min) for the run and results, with the certificate at min(issue + 540 s, D);
+  - DB fences on A and D;
+  - strict retirement on any instance or machine change.
+- **Claude disagreed with one element**, the post-R "logging challenge" in the fingerprint line. Per CLAUDE.md, Codex ran an adversarial review.
+  - **Codex's verdict: optional hardening.** It accepts Claude's simpler `[S, A]` event window (lower bound at Start, as today) plus two small checks: the same instance and machine pair Running continuously through result commit, and `receive_time <= A`.
+  - The strongest counter-example, a same-instance restart, already exists in step 4.
+  - Claude rejected Codex's added `stream: stdout` requirement, because live Salad records carry no stream label.
+- **Recommended final design:** the agreed clocks, the `[S, A]` window and the two small checks; the logging challenge is deferred. The numbers (30/25/5/2 min) are to be confirmed in the no-GPU rehearsal, especially whether 2 min after A covers model load plus generation.
+- **Still open for the owner:** B (keep the synthetic audio, or record its hash and delete it) and C (budget, under $0.10 per attempt). Then Codex implements the step 5 work items under file ownership.
