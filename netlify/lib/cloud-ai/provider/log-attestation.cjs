@@ -159,9 +159,15 @@ async function terminalPrompt(message, { signal }) {
   finally { input.close() }
 }
 
-async function requireOperator({ binding, group, keySha256, output, prompt = terminalPrompt, signal }) {
+async function requireOperator({ binding, group, keySha256, output, prompt = terminalPrompt, signal,
+  approvalBudget, approvalDeadline }) {
   signal.throwIfAborted()
   output(`ENROLLMENT_APPROVAL group=${group} instance_id=${binding.instanceId} machine_id=${binding.machineId} lease=${binding.leaseId} fingerprint=${keySha256}`)
+  output(`  instance_id: ${binding.instanceId}`)
+  output(`  machine_id:  ${binding.machineId}`)
+  output(`  fingerprint: ${keySha256}`)
+  const localDeadline = new Date(approvalDeadline).toTimeString().slice(0, 8)
+  output(`  approval time available: ${Math.ceil(approvalBudget / 1000)} s (until ${localDeadline} local)`)
   let cancel
   const aborted = new Promise((_, reject) => {
     cancel = () => reject(invalid())

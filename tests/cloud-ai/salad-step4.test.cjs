@@ -134,6 +134,7 @@ for (const [name, drift] of [
 test('Step 4 rejects mismatched supervisor startup deadline and invalid run parameters before provider I/O', async t => {
   const f = await fixture(t)
   assert.equal(await f.run({ startupDeadline: startupDeadline + 1 }), 1)
+  assert.equal(await f.run({ approvalTimeoutMs: 120_001 }), 1)
   for (const changes of [{ enrollHost: 'host.slipupclipz.com.example.com' }, { caPem: f.params.caPem.repeat(2) }]) {
     await writeFile(f.paramsFile, JSON.stringify({ ...f.params, ...changes }))
     assert.equal(await f.groupCli(), 1)

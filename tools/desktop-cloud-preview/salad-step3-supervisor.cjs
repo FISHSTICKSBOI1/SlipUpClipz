@@ -418,11 +418,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           const candidate = await checkLogs(signal)
           nextLog = monotonic() + logInterval
           if (candidate && !approvedKey) {
-            const approvalBudget = Math.min(log.approvalTimeoutMs, startupRemaining())
+            const approvalBudget = Math.min(log.approvalTimeoutMs, startupRemaining() - 15_000)
+            if (approvalBudget <= 0) return 'operator-approval'
             const approvalEnds = monotonic() + approvalBudget
             try {
               await requireOperator({ binding: bound, group, keySha256: candidate, output, prompt: log.prompt,
-                signal: within(approvalBudget) })
+                signal: within(approvalBudget), approvalBudget, approvalDeadline: now() + approvalBudget })
               if (monotonic() >= approvalEnds || startupRemaining() <= 0) throw Error('approval window')
             } catch { return 'operator-approval' }
             const confirm = within(startupRemaining())
@@ -456,6 +457,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       // plus the migration 010 controller store. Both run and emergency use the same binding.
       const { syntheticOnly, syntheticPolicy, target, generationId, startupDeadline, deadline,
         controller, authority, prepareGeneration, prompt, approvalTimeoutMs = 30_000 } = logAttestation ?? {}
+      const approvalLimit = profile === 'step4' ? 120_000 : 30_000
       assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target })
       if (target.group !== group || target.id !== groupId || !uuid.test(generationId ?? '') ||
           (profile === 'step4' && (target.profile !== profile ||
@@ -467,7 +469,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           !['reserve','approve','close','enrollmentState'].every(port => typeof controller?.[port] === 'function') ||
           !['claimOneShotStart','supervisionIsCurrent'].every(port => typeof authority?.[port] === 'function') ||
           typeof prepareGeneration !== 'function' || (prompt !== undefined && typeof prompt !== 'function') ||
-          !Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs < 1 || approvalTimeoutMs > 30_000) throw Error('mode')
+          !Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs < 1 || approvalTimeoutMs > approvalLimit) throw Error('mode')
       return { profile: structuredClone(target), generationId, startupDeadline, deadline,
         controller, authority, prepareGeneration, prompt, approvalTimeoutMs }
     }

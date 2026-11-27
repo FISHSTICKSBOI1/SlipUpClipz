@@ -398,7 +398,8 @@ async function runCli(args) {
       if (live) stopBeat()
       if (live) return await execute({ syntheticOnly: true, syntheticPolicy, target,
         generationId: binding.generationId, startupDeadline: params.startupDeadline, deadline: params.deadline,
-        controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration })
+        controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration,
+        approvalTimeoutMs: 120_000 })
       await once(shutdown.signal, 'abort')
       return 0
     } catch (error) {

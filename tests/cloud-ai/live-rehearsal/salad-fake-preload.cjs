@@ -6,7 +6,11 @@
 //   * every non-loopback socket refused (net/tls/http/https), as a second barrier;
 //   * a JSON-lines evidence log of Salad calls and of each run/heartbeat write with its writer.
 // At the fake POST /start, REHEARSAL_MODE=kill terminates the process 15 s later (crashed supervisor);
-// REHEARSAL_MODE=stall freezes the event loop (hung supervisor). Never used outside this rehearsal.
+// REHEARSAL_MODE=stall freezes the event loop (hung supervisor).
+// REHEARSAL_MODE=approve presents one synthetic fingerprint (type 0123456789abcdef);
+// no worker enrolls, so expect enrollment-deadline retirement after approval.
+// REHEARSAL_DRIFT=machine simulates a machine change 20 s after the first log read.
+// Never used outside this rehearsal.
 
 const fs = require('node:fs')
 const net = require('node:net')
@@ -19,7 +23,7 @@ const { createHash } = require('node:crypto')
 const dir = process.env.REHEARSAL_DIR
 const log = process.env.REHEARSAL_LOG
 const mode = process.env.REHEARSAL_MODE
-if (!dir || !log || !['kill', 'stall'].includes(mode)) {
+if (!dir || !log || !['kill', 'stall', 'approve'].includes(mode)) {
   process.stderr.write('REHEARSAL_PRELOAD_MISCONFIGURED\n')
   process.exit(97)
 }
@@ -86,6 +90,12 @@ const params = JSON.parse(fs.readFileSync(path.join(dir, 'params.json'), 'utf8')
 const groupId = fs.readFileSync(path.join(dir, 'group-id.txt'), 'utf8').trim()
 let status = 'stopped'
 let deleted = false
+const instanceId = '00000000-0000-4000-8000-000000000001'
+const machineId = 'rehearsal-machine-01'
+const fingerprint = '0123456789abcdef'.repeat(4)
+let currentMachine = machineId
+let fingerprintTime
+let firstLogServed = false
 const createdAt = new Date(Date.now() - 60_000).toISOString()
 function groupRecord() {
   const { approvedGroup } = require('../../../tools/desktop-cloud-preview/salad-pilot-group.cjs')
@@ -98,7 +108,8 @@ function groupRecord() {
     container: { image: approved.image, command: approved.command, image_caching: true,
       environment_variables: { ...step4Environment(params), ...TOKENS },
       resources: { cpu: 4, memory: 16384, storage_amount: 53687091200, gpu_classes: [approved.gpuClass] } },
-    current_state: { status, instance_status_counts: { allocating_count: 0, creating_count: 0, running_count: 0, stopping_count: 0 } } }
+    current_state: { status, instance_status_counts: { allocating_count: 0, creating_count: 0,
+      running_count: Number(status === 'running'), stopping_count: 0 } } }
 }
 const reply = (code, body) => new Response(body === undefined ? null : JSON.stringify(body),
   { status: code, headers: body === undefined ? {} : { 'Content-Type': 'application/json' } })
@@ -110,13 +121,43 @@ globalThis.fetch = async function fakeFetch(input, init = {}) {
   const base = '/api/public/organizations/slipupclipz/projects/default/containers/' + params.group
   const suffix = url.pathname.startsWith(base) ? url.pathname.slice(base.length) : null
   record({ event: 'salad', method, path: suffix === null ? 'other:' + createHash('sha256').update(url.pathname).digest('hex').slice(0, 12) : suffix || '/' })
+  if (mode === 'approve' && method === 'POST' && url.pathname === '/api/public/organizations/slipupclipz/log-entries') {
+    const items = status === 'running' && fingerprintTime ? [{
+      resource: { type: 'container', labels: { project_name: 'default', container_group_name: params.group,
+        instance_id: instanceId, machine_id: machineId, stream: 'stdout' } },
+      json_log: { slipup_enrollment_key: fingerprint, lease: params.leaseId, v: 1 },
+      time: fingerprintTime, receive_time: fingerprintTime,
+    }] : []
+    record({ event: 'log-entries-served', count: items.length })
+    if (!firstLogServed && process.env.REHEARSAL_DRIFT === 'machine') {
+      setTimeout(() => {
+        currentMachine = 'rehearsal-machine-02'
+        record({ event: 'drift-begin', instance_id: instanceId, machine_id: currentMachine })
+      }, 20_000).unref()
+    }
+    firstLogServed = true
+    return reply(200, { organization_name: 'slipupclipz', items })
+  }
   if (suffix === null) return reply(500)
   if (method === 'GET' && suffix === '') return deleted ? reply(404) : reply(200, groupRecord())
-  if (method === 'GET' && suffix === '/instances') return reply(200, { instances: [] })
+  if (method === 'GET' && suffix === '/instances') return reply(200, {
+    instances: status === 'running' ? [{ instance_id: instanceId, machine_id: currentMachine, state: 'running' }] : [],
+  })
   if (method === 'POST' && suffix === '/stop') { status = 'stopped'; return reply(202) }
   if (method === 'DELETE' && suffix === '') { deleted = true; return reply(202) }
   if (method === 'POST' && suffix === '/start') {
     record({ event: 'start-intercepted', mode })
+    if (mode === 'approve') {
+      status = 'pending'
+      setTimeout(() => {
+        if (status !== 'pending') return
+        const runningAt = Date.now()
+        if (runningAt <= params.startupDeadline) fingerprintTime = new Date(runningAt).toISOString()
+        status = 'running'
+        record({ event: 'running', instance_id: instanceId, machine_id: currentMachine })
+      }, 10_000).unref()
+      return reply(202)
+    }
     if (mode === 'kill') {
       setTimeout(() => { record({ event: 'self-terminate' }); process.kill(process.pid, 'SIGKILL') }, 15_000)
       return new Promise(() => {})

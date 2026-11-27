@@ -63,4 +63,10 @@ Codex recommended **D**. Its findings and how they're addressed:
 
 **Revised recommendation (Claude): B with D's operator gate for the first pilot.** The supervisor proposes `{instance_id, machine_id, key fingerprint, lease}` from provider-labeled logs. The operator confirms the same instance and machine in the Salad portal and approves at a prompt. Only then is the attestation record written. Later runs can drop the human gate once B has been shown to behave correctly.
 
+### Step 4 operator steps
+
+1. Open the exact container group in the Salad portal before starting the rehearsal.
+2. At `ENROLLMENT_APPROVAL`, compare the displayed `instance_id` and `machine_id` with the single running instance in the portal. The terminal displays the time available and the local cutoff. Step 4 allows up to 120 seconds and reserves 15 seconds before the startup deadline for re-verification. With 15 seconds or less remaining, the supervisor retires without prompting.
+3. If both IDs match, type the first 16 hex characters of the displayed fingerprint exactly and press Enter. A wrong answer or timeout retires the run. After a correct answer the supervisor rechecks inventory and the complete log window before authorizing enrollment.
+
 **Trade-off vs Codex's pure D:** the same provenance and residual risks as D, but the verification is automated and repeatable, with the human gate kept for the first real enrollment. **Trade-off vs IMDS:** the evidence is unsigned. Log provenance plus in-container trust is weaker than a provider-signed token, so it's **never acceptable for customer audio**.

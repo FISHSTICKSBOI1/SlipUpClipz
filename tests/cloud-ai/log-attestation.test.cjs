@@ -9,10 +9,12 @@ const { mkdtemp, readFile, rm } = require('node:fs/promises')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { supervise, createSaladEnrollmentInventory } = require('../../tools/desktop-cloud-preview/salad-step3-supervisor.cjs')
-const { approvedGroup } = require('../../tools/desktop-cloud-preview/salad-pilot-group.cjs')
+const { approvedGroup, step4Target } = require('../../tools/desktop-cloud-preview/salad-pilot-group.cjs')
 const { createSyntheticPilotPolicy } = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
 const { createPilotEnrollment, createPilotEnrollmentKey } = require('../../netlify/lib/cloud-ai/provider/pilot-enrollment.cjs')
-const { mode, matchesLogPilot, createLogObservation, readLogItems } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
+const { createPilotEnrollmentRoute } = require('../../netlify/lib/cloud-ai/provider/pilot-enrollment-route.cjs')
+const { mode, matchesLogPilot, createLogObservation, readLogItems, tokenHash } =
+  require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 
 const id = n => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
 const groupId = id(1)
@@ -45,14 +47,14 @@ const line = (changes = {}) => ({
   json_log: { slipup_enrollment_key: fingerprint, lease: leaseId, v: 1 }, ...changes,
 })
 
-function record(running) {
+function record(running, targetProfile = target, environment = { SLIPUP_PILOT_LEASE: leaseId }) {
   return { name: group, id: groupId, organization_name: 'slipupclipz', project_name: 'default', replicas: 1,
     priority: 'high', pending_change: false, autostart_policy: false, restart_policy: 'never',
     create_time: iso(epoch - 90_000),
-    startup_probe: target.startup_probe, readiness_probe: target.readiness_probe, liveness_probe: target.liveness_probe,
-    container: { image: target.image, command: target.command, image_caching: true,
-      environment_variables: { SLIPUP_PILOT_LEASE: leaseId },
-      resources: { cpu: 4, memory: 16384, storage_amount: 53687091200, gpu_classes: [target.gpuClass] } },
+    startup_probe: targetProfile.startup_probe, readiness_probe: targetProfile.readiness_probe, liveness_probe: targetProfile.liveness_probe,
+    container: { image: targetProfile.image, command: targetProfile.command, image_caching: true,
+      environment_variables: environment,
+      resources: { cpu: 4, memory: 16384, storage_amount: 53687091200, gpu_classes: [targetProfile.gpuClass] } },
     current_state: { status: running ? 'running' : 'stopped', instance_status_counts: {
       allocating_count: 0, creating_count: 0, running_count: Number(running), stopping_count: 0,
     } } }
@@ -72,10 +74,38 @@ test('the Step 4 image cannot use the Step 3 lease-only attestation environment'
 
 async function fixture(t, options = {}) {
   const events = new EventEmitter()
+  const profile = options.profile ?? 'step3'
+  const startupEnd = options.startupDeadline ?? startupDeadline
+  let targetProfile = target
+  let syntheticPolicy = policy
+  let environment
+  let challengeRoute
+  const challengePath = '/internal/cloud-ai/pilot/enrollment/challenge'
+  const state = { at: 0, wallOffset: 0, calls: [], output: [], running: false, deleted: false, approved: false, closed: false }
+  const now = () => epoch + state.at + state.wallOffset
+  if (profile === 'step4') {
+    const caPem = await readFile(join(__dirname, 'tls-fixtures', 'localhost-cert.pem'), 'utf8')
+    const tokens = { TUNNEL_SERVICE_TOKEN_ID: 'test-tunnel-token-ID', TUNNEL_SERVICE_TOKEN_SECRET: 'test-tunnel-token-secret' }
+    const hashes = Object.fromEntries(Object.entries(tokens).map(([name, value]) => [name, tokenHash(value)]))
+    targetProfile = { ...step4Target({ group, leaseId, startupDeadline: startupEnd, caPem,
+      enrollHost: 'pilot-enroll.slipupclipz.com', workerHost: 'pilot-worker.slipupclipz.com' }, hashes, groupId),
+    hourlyMicros: target.hourlyMicros }
+    environment = { ...targetProfile.environment, ...tokens }
+    syntheticPolicy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', target: targetProfile,
+      fixtures: [{ owner: 'pilot_' + fingerprint, referenceSha256: fingerprint, promptDigest: fingerprint }] })
+    const unused = async () => assert.fail('unexpected enrollment operation')
+    challengeRoute = createPilotEnrollmentRoute({ binding, target: targetProfile, syntheticPolicy, syntheticOnly: true,
+      now, readInventory: unused, consume: unused, signCertificate: unused,
+      workers: { enroll: unused }, secretRef: 'fixture',
+      reader: { readAttestation: unused, async releaseChallenge() {
+        return state.approved && !state.closed ? { evidence: attestationId, nonce: fingerprint } : null
+      } },
+    })
+  }
   const outDir = await mkdtemp(join(tmpdir(), 'salad-log-attestation-'))
   t.after(() => rm(outDir, { recursive: true, force: true }))
-  const state = { at: 0, calls: [], output: [], running: false, deleted: false, approved: false, closed: false }
   const server = createServer(async (req, res) => {
+    if (challengeRoute && req.url === challengePath) return challengeRoute(req, res)
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
     if (req.headers['salad-api-key'] !== key) { res.writeHead(403).end(); return }
@@ -98,14 +128,14 @@ async function fixture(t, options = {}) {
       assert.equal(request.start_time, saladIso(epoch - 90_000))
       payload = { items: options.logs?.(state) ?? [line()] }
     } else if (state.deleted) status = 404
-    else payload = record(state.running)
+    else payload = record(state.running, targetProfile, environment)
     res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(payload))
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => new Promise(resolve => server.close(resolve)))
   const config = {
-    syntheticOnly: true, syntheticPolicy: policy, target, generationId, startupDeadline, deadline,
+    syntheticOnly: true, syntheticPolicy, target: targetProfile, generationId, startupDeadline: startupEnd, deadline,
     prompt: options.prompt ?? (async () => fingerprint.slice(0, 16)),
     approvalTimeoutMs: options.approvalTimeoutMs,
     authority: { claimOneShotStart: async () => true, supervisionIsCurrent: async () => true },
@@ -121,6 +151,7 @@ async function fixture(t, options = {}) {
         return true
       },
       async enrollmentState() {
+        await options.enrollmentState?.()
         return { status: 'consumed', issued: true, expiresAt: epoch + state.at + 60_000 }
       },
       async close(_binding, compromised) {
@@ -132,11 +163,112 @@ async function fixture(t, options = {}) {
   }
   const connection = { key, base: 'http://127.0.0.1:' + server.address().port, allowTestLoopback: true }
   const run = input => supervise({ action: 'run', group, groupId, leaseId, maxMinutes: 5, ...keys, ...connection, outDir, events,
-    enrollmentMode: mode, logAttestation: config, now: () => epoch + state.at, monotonic: () => state.at,
+    profile, enrollmentMode: mode, logAttestation: config, now, monotonic: () => state.at,
     wait: async ms => { state.at += ms }, output: value => state.output.push(value), ...input })
   return { state, events, run, config, outDir, connection,
+    challenge: async () => fetch(connection.base + challengePath, { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ publicKey: createPilotEnrollmentKey().publicKey }) }),
     read: async name => JSON.parse(await readFile(join(outDir, name + '.json'))) }
 }
+
+test('Step 3 keeps its 30 second approval cap', async t => {
+  const f = await fixture(t, { approvalTimeoutMs: 30_001 })
+  assert.equal(await f.run(), 1)
+  assert.deepEqual(f.state.calls, [])
+})
+
+test('Step 4 accepts approval after 45 seconds and rechecks inventory and logs before enabling enrollment', async t => {
+  const f = await fixture(t, { profile: 'step4', startupDeadline: epoch + 200_000, approvalTimeoutMs: 120_000,
+    prompt: async () => {
+      assert.equal((await f.challenge()).status, 403)
+      f.state.at += 45_000
+      return fingerprint.slice(0, 16)
+    },
+    enrollmentState: async () => assert.equal((await f.challenge()).status, 200),
+  })
+  assert.equal(await f.run(), 0)
+  assert.deepEqual(f.state.calls.filter(([, at]) => at === 75_000).slice(0, 5).map(([call]) => call),
+    ['generation', group, 'instances', 'log-entries', 'approve'])
+  assert.ok(f.state.output.some(line => line.startsWith('  approval time available: 120 s ')))
+})
+
+for (const [startupMs, budgetMs] of [[200_000, 120_000], [70_000, 25_000]]) {
+  test(`Step 4 rejects an answer at the ${budgetMs} ms monotonic cutoff`, async t => {
+    const f = await fixture(t, { profile: 'step4', startupDeadline: epoch + startupMs, approvalTimeoutMs: 120_000,
+      prompt: async () => {
+        f.state.at += budgetMs
+        return fingerprint.slice(0, 16)
+      },
+    })
+    assert.equal(await f.run(), 1)
+    assert.equal((await f.read('evidence')).reason, 'operator-approval')
+    assert.ok(f.state.output.some(line => line.startsWith(`  approval time available: ${budgetMs / 1000} s `)))
+    assert.ok(!f.state.calls.some(([call]) => ['generation', 'approve'].includes(call)))
+  })
+
+  test(`Step 4 aborts an unanswered prompt after the ${budgetMs} ms budget`, async t => {
+    const timeout = AbortSignal.timeout.bind(AbortSignal)
+    const expiry = new AbortController()
+    let scheduled
+    t.mock.method(AbortSignal, 'timeout', ms => {
+      if (ms !== budgetMs) return timeout(ms)
+      scheduled = ms
+      return expiry.signal
+    })
+    const f = await fixture(t, { profile: 'step4', startupDeadline: epoch + startupMs, approvalTimeoutMs: 120_000,
+      prompt: async () => {
+        queueMicrotask(() => expiry.abort())
+        return new Promise(() => {})
+      },
+    })
+    assert.equal(await f.run(), 1)
+    assert.equal(scheduled, budgetMs)
+    assert.equal((await f.read('evidence')).reason, 'operator-approval')
+    assert.ok(!f.state.calls.some(([call]) => ['generation', 'approve'].includes(call)))
+  })
+}
+
+for (const [name, options, reason] of [
+  ['machine drift', { instances: s => [s.at > 30_000 ? { ...instance, machine_id: 'different' } : instance] }, 'poll'],
+  ['second fingerprint', { logs: s => s.at <= 30_000 ? [line()] : [line(),
+    line({ json_log: { ...line().json_log, slipup_enrollment_key: 'b'.repeat(64) } })] }, 'poll'],
+  ['missing original event', { logs: s => s.at <= 30_000 ? [line()] : [] }, 'poll'],
+  ['stale event', { logs: s => s.at <= 30_000 ? [line()] : [line({ time: iso(epoch - 1) })] }, 'poll'],
+  ['expired startup', {}, 'operator-approval'],
+  ['incorrect fingerprint', {}, 'operator-approval'],
+  ['insufficient startup', { startupDeadline: epoch + 45_000 }, 'operator-approval'],
+]) {
+  test(`Step 4 retires without approval or a challenge after ${name}`, async t => {
+    let prompts = 0
+    const f = await fixture(t, { profile: 'step4', approvalTimeoutMs: 120_000, ...options,
+      prompt: async () => {
+        prompts++
+        f.state.at = 45_000
+        if (name === 'expired startup') f.state.wallOffset = startupDeadline - epoch - f.state.at
+        return name === 'incorrect fingerprint' ? 'b'.repeat(16) : fingerprint.slice(0, 16)
+      },
+    })
+    assert.equal(await f.run(), 1)
+    assert.equal((await f.read('evidence')).reason, reason)
+    assert.equal(prompts, name === 'insufficient startup' ? 0 : 1)
+    assert.equal(f.state.approved, false)
+    assert.equal(f.state.calls.some(([call]) => call === 'generation'), reason === 'poll')
+    assert.equal((await f.challenge()).status, 403)
+    assert.ok(f.state.deleted)
+  })
+}
+
+test('Step 4 rejects approval if startup expires during the final checks', async t => {
+  const f = await fixture(t, { profile: 'step4', approvalTimeoutMs: 120_000, logs: state => {
+    if (state.calls.some(([call]) => call === 'generation')) state.wallOffset = startupDeadline - epoch - state.at
+    return [line()]
+  } })
+  assert.equal(await f.run(), 1)
+  assert.equal((await f.read('evidence')).reason, 'attestation-authorization')
+  assert.equal(f.state.approved, false)
+  assert.ok(f.state.deleted)
+})
 
 test('operator confirms the complete running-instance binding, then monitoring continues until retirement', async t => {
   const f = await fixture(t, { logs: () => [line(), line()] })
