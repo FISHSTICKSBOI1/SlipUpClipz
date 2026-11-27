@@ -103,7 +103,7 @@ test('Step 4 create sources seven pinned environment values from params and mask
   assert.equal(await f.groupCli('read'), 0)
   assert.deepEqual(f.created.container.environment_variables, f.environment)
   assert.equal(f.created.container.image,
-    'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:87da91feecbf7d7ccd011a4c6991d3629a28c7af52517a600f55e4fcab50c4a7')
+    'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:fd5cf275df9b0bc270ad904be3ad226fb4d26920c3090f4d2b13eae36b956136')
   assert.deepEqual(f.created.container.command,
     ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py; exec sleep 900'])
   for (const key of ['startup_probe', 'readiness_probe', 'liveness_probe']) {
