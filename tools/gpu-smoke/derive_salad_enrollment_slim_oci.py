@@ -11,7 +11,8 @@ runtime layer: the bundled CPython and the venv's interpreter links and pyvenv.c
 headers. Excluded: site-packages (PyTorch, CUDA wheels), CUDA libraries, model weights, the Qwen worker.
 The config (entrypoint, user, env, working directory) is unchanged apart from rootfs and history, so the
 step 4 command `/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py` runs unmodified.
-Re-running with the same source gives the same manifest digest.
+Pass --cloudflared PATH to replace the v4 enrollment layer with the current repo modules and the
+pinned cloudflared binary. Re-running with the same inputs gives the same manifest digest.
 """
 
 import argparse
@@ -23,6 +24,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import sys
 import tarfile
 
 SOURCE_MANIFEST = 'sha256:87da91feecbf7d7ccd011a4c6991d3629a28c7af52517a600f55e4fcab50c4a7'
@@ -96,7 +98,7 @@ def runtime_layer(path):
     return tar_bytes, gz.getvalue()
 
 
-def derive(source, output):
+def derive(source, output, cloudflared=None):
     if output.exists():
         raise SystemExit('output exists; choose a new directory (never overwrite a layout)')
     index = json.loads((source / 'index.json').read_text())
@@ -115,19 +117,33 @@ def derive(source, output):
 
     tar_bytes, gz_bytes = runtime_layer(verified(source, manifest['layers'][RUNTIME[0]]))
     runtime = {'mediaType': MEDIA + 'layer.v1.tar+gzip', 'digest': sha(gz_bytes), 'size': len(gz_bytes)}
-    layers, new_diff_ids, new_history = [], [], []
+    generated_blobs = [gz_bytes]
+    reused_layers, new_diff_ids, new_history = [], [], []
     for index_, _ in KEEP:
-        layers.append(manifest['layers'][index_])
+        reused_layers.append(manifest['layers'][index_])
         new_diff_ids.append(diff_ids[index_])
         new_history.append(history[index_])
-    layers.append(runtime)
+    layers = [*reused_layers, runtime]
     new_diff_ids.append(sha(tar_bytes))
     new_history.append({'created': '1970-01-01T00:00:00Z', 'created_by':
                         'slim: CPython and venv interpreter links from v4 runtime layer ' + RUNTIME[1][7:19] +
                         ' (site-packages, PyTorch and CUDA wheels excluded)'})
-    layers.append(manifest['layers'][ENROLLMENT[0]])
-    new_diff_ids.append(diff_ids[ENROLLMENT[0]])
-    new_history.append(history[ENROLLMENT[0]])
+    if cloudflared is None:
+        enrollment = manifest['layers'][ENROLLMENT[0]]
+        reused_layers.append(enrollment)
+        new_diff_ids.append(diff_ids[ENROLLMENT[0]])
+        new_history.append(history[ENROLLMENT[0]])
+    else:
+        from derive_salad_probe_oci import V4_FILES, layer
+
+        enrollment_tar, enrollment_gz = layer(V4_FILES, cloudflared)
+        enrollment = {'mediaType': MEDIA + 'layer.v1.tar+gzip',
+                      'digest': sha(enrollment_gz), 'size': len(enrollment_gz)}
+        generated_blobs.append(enrollment_gz)
+        new_diff_ids.append(sha(enrollment_tar))
+        new_history.append({'created': '1970-01-01T00:00:00Z',
+                            'created_by': 'slim v2: enrollment modules from repo + pinned cloudflared'})
+    layers.append(enrollment)
     config['rootfs']['diff_ids'] = new_diff_ids
     config['history'] = new_history
     config_bytes = json.dumps(config, sort_keys=True, separators=(',', ':')).encode()
@@ -136,16 +152,15 @@ def derive(source, output):
     out_manifest = json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()
 
     blobs = output / 'blobs' / 'sha256'
+    output.mkdir(parents=True)
     blobs.mkdir(parents=True)
-    for item in layers:
-        if item is runtime:
-            continue
+    for item in reused_layers:
         source_path = verified(source, item)
         try:
             os.link(source_path, blob(output, item['digest']))
         except OSError:
             shutil.copyfile(source_path, blob(output, item['digest']))
-    for data in (gz_bytes, config_bytes, out_manifest):
+    for data in (*generated_blobs, config_bytes, out_manifest):
         blob(output, sha(data)).write_bytes(data)
     (output / 'oci-layout').write_text('{"imageLayoutVersion":"1.0.0"}')
     (output / 'index.json').write_text(json.dumps({'schemaVersion': 2, 'manifests': [{
@@ -205,14 +220,20 @@ def main():
     parser.add_argument('--source', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--verify', type=Path)
+    parser.add_argument('--cloudflared', type=Path,
+                        help='derive slim v2 with current enrollment modules and pinned cloudflared-linux-amd64')
     args = parser.parse_args()
     if args.verify:
+        if args.cloudflared is not None:
+            parser.error('--cloudflared requires derive mode (--source and --output)')
         verify(args.verify)
     elif args.source and args.output:
-        print(json.dumps({'manifest': derive(args.source, args.output)}))
+        print(json.dumps({'manifest': derive(args.source, args.output, args.cloudflared)}))
     else:
         parser.error('--source and --output, or --verify')
 
 
 if __name__ == '__main__':
+    # The documented -I invocation omits the script directory from sys.path.
+    sys.path.insert(0, str(HERE))
     main()
