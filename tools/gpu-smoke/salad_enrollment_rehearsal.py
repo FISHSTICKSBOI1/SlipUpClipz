@@ -84,7 +84,11 @@ def main():
             context = client.enroll(f'https://127.0.0.1:{ENROLL_PORT}', os.environ['SLIPUP_PILOT_CA_PEM'],
                                     int(os.environ['SLIPUP_PILOT_STARTUP_DEADLINE_MS']))
         except client.EnrollmentError as error:
-            line('enrollment_failed', code=str(error))
+            fields = {}
+            if error.phase is not None:
+                fields = {'phase': error.phase, 'outcome': error.outcome,
+                          'transient_failures': error.transient_failures}
+            line('enrollment_failed', code=str(error), **fields)
             return 4
         line('enrolled')
         try:

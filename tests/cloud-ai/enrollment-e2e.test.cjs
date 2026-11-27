@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const {test} = require('node:test')
 const {once} = require('node:events')
 const {execFileSync, spawn} = require('node:child_process')
-const {createServer} = require('node:net')
+const {createConnection, createServer} = require('node:net')
 const {request} = require('node:https')
 const {createInterface} = require('node:readline')
 const {randomUUID, X509Certificate} = require('node:crypto')
@@ -25,8 +25,8 @@ const openssl = process.env.CLOUD_AI_TEST_OPENSSL
 const suffix = process.platform === 'win32' ? '.exe' : ''
 const host = '127.0.0.1'
 const close = server => new Promise((ok, fail) => server.close(error => error ? fail(error) : ok()))
-const listen = server => new Promise((ok, fail) => {
-  const listener = server.listen(0, () => ok(listener.address().port))
+const listen = (server, ...address) => new Promise((ok, fail) => {
+  const listener = server.listen(0, ...address, () => ok(listener))
   listener.once('error', fail)
 })
 
@@ -169,7 +169,7 @@ finally:
     worker.close()
 `
 
-test('Python enrolls through disposable PostgreSQL and uses the issued certificate over mTLS',
+test('Python survives a challenge connection reset and enrolls through disposable PostgreSQL over TLS',
   {skip:bin === undefined || openssl === undefined, timeout:60_000}, async t => {
     const root = mkdtempSync(join(realpathSync(tmpdir()), 'slipup-enrollment-e2e-'))
     // Register deletion last in the cleanup sequence even if setup fails.
@@ -203,7 +203,8 @@ test('Python enrolls through disposable PostgreSQL and uses the issued certifica
         issued = sign(grant)
         return issued
       }})
-    const bootstrapPort = await listen(enrollment)
+    const enrollmentServer = await listen(enrollment)
+    const bootstrapPort = enrollmentServer.address().port
     cleanup.unshift(() => close(enrollment))
     const {server:worker} = createWorkerTlsServer({tls, lookup:workers.lookup,
       clientKey:Buffer.alloc(32), repository:{apply() { assert.fail('unexpected controller frame') }},
@@ -225,35 +226,70 @@ test('Python enrolls through disposable PostgreSQL and uses the issued certifica
       assert.deepEqual(await post(bootstrapPort, tls.ca, pathname), [404, {code:'enrollment_not_found'}])
       await assert.rejects(post(workerPort, tls.ca, pathname))
     }
+    let connections = 0, resets = 0, pending = 0
+    const proxy = createServer(socket => {
+      // The dedicated worker proxy sees one connection per POST. Drop its second
+      // challenge before TLS can reach the real listener.
+      if (++connections === 2) {
+        resets++
+        socket.resetAndDestroy()
+        return
+      }
+      const upstream = createConnection({host, port:bootstrapPort})
+      socket.on('error', () => upstream.destroy())
+      upstream.on('error', () => socket.destroy())
+      socket.pipe(upstream).pipe(socket)
+    })
+    await listen(proxy, host)
+    const proxyPort = proxy.address().port
+    cleanup.unshift(() => close(proxy))
+
+    let approveAfterPending
+    const polledAfterReset = new Promise(resolve => { approveAfterPending = resolve })
+    enrollmentServer.on('request', (req, res) => {
+      if (req.url === path + 'challenge') {
+        res.once('finish', () => {
+          if (res.statusCode === 403 && ++pending === 2) approveAfterPending()
+        })
+      }
+    })
     const child = spawn(process.env.SLIPUP_TEST_PYTHON || 'python', ['-B','-c',python], {
       cwd:resolve(__dirname, '../../tools/gpu-smoke'), windowsHide:true, timeout:25_000,
       env:{...process.env, SLIPUP_PILOT_LEASE:binding.leaseId, SLIPUP_PILOT_CA_PEM:tls.ca,
         SLIPUP_PILOT_STARTUP_DEADLINE_MS:String(Date.now() + 20_000), TEST_WORKER_PORT:String(workerPort),
-        SLIPUP_PILOT_ENROLLMENT_ORIGIN:`https://${host}:${bootstrapPort}`},
+        SLIPUP_PILOT_ENROLLMENT_ORIGIN:`https://${host}:${proxyPort}`},
     })
     const lines = createInterface({input:child.stdout})
     const output = []
     let errors = ''
     child.stderr.setEncoding('utf8').on('data', chunk => { errors = (errors + chunk).slice(-4096) })
-    let approval
-    lines.on('line', line => {
-      output.push(line)
-      if (output.length !== 1) return
-      approval = Promise.resolve().then(async () => {
-        const fingerprint = JSON.parse(line)
-        assert.equal(fingerprint.lease, binding.leaseId)
-        assert.equal(fingerprint.v, 1)
-        const keySha256 = fingerprint.slipup_enrollment_key
-        assert.match(keySha256, /^[a-f0-9]{64}$/)
-        assert.equal(await control.approve({binding, keySha256}), true)
-        return keySha256
-      })
-      approval.catch(() => child.kill())
+    lines.on('line', line => output.push(line))
+    const closed = once(child, 'close')
+    const approved = (async () => {
+      // If the worker dies before another pending poll, report its failure
+      // instead of waiting for approval that can never complete.
+      await Promise.race([
+        polledAfterReset,
+        closed.then(([exit]) => assert.fail(`Worker exited before retrying (${exit}): ${errors}`)),
+      ])
+      const fingerprint = JSON.parse(output[0])
+      assert.equal(fingerprint.lease, binding.leaseId)
+      assert.equal(fingerprint.v, 1)
+      const keySha256 = fingerprint.slipup_enrollment_key
+      assert.match(keySha256, /^[a-f0-9]{64}$/)
+      assert.equal(await control.approve({binding, keySha256}), true)
+      return keySha256
     })
-    const [exit] = await once(child, 'close')
-    const keySha256 = await approval
+    const [[exit], keySha256] = await Promise.all([closed, approved().catch(error => {
+      child.kill()
+      throw error
+    })])
     assert.equal(exit, 0, errors)
-    assert.equal(output.length, 1)
+    assert.equal(resets, 1)
+    assert.equal(pending, 2)
+    assert.equal(output.length, 2)
+    const retry = JSON.parse(output[1])
+    assert.deepEqual(retry, {rehearsal:'challenge_retry', phase:'tls', outcome:'reset', consecutive:1})
     assert.equal(accepted, 1)
     const certificate = new X509Certificate(issued.certificate)
     assert.equal(Date.parse(certificate.validTo), Math.floor(binding.deadline / 1000) * 1000)

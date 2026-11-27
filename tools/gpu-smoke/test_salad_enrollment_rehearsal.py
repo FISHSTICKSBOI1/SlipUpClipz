@@ -81,6 +81,22 @@ class RehearsalTests(unittest.TestCase):
         self.assertTrue(all(p.terminated for p in spawned))
         self.assert_no_secret(text, spawned)
 
+    def test_transport_failure_reports_only_enum_and_integer_fields(self):
+        def fail(*a, **k):
+            error = rehearsal.client.EnrollmentError('enrollment_network_failed',
+                                                       phase='tls', outcome='timeout')
+            error.transient_failures = 3
+            raise error from OSError('private host:port and header values')
+
+        code, text, spawned, _ = self.run_main(enroll=fail)
+        self.assertEqual(code, 4)
+        self.assertEqual(json.loads(text.splitlines()[-1]), {
+            'rehearsal': 'enrollment_failed', 'code': 'enrollment_network_failed',
+            'phase': 'tls', 'outcome': 'timeout', 'transient_failures': 3,
+        })
+        self.assertNotIn('private host:port and header values', text)
+        self.assert_no_secret(text, spawned)
+
     def test_mtls_rejection_and_missing_forwarder_fail_closed(self):
         def reject(*a):
             raise OSError('reset')

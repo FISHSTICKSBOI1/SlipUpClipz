@@ -20,12 +20,39 @@ _PATH = '/internal/cloud-ai/pilot/enrollment/'
 _MAX_REPLY = 32768
 _REQUEST_TIMEOUT = 4
 _POLL_INTERVAL = 2.5
+_MAX_TRANSIENT_FAILURES = 2
+_TRANSIENT_OUTCOMES = frozenset(('timeout', 'refused', 'reset', 'eof', 'tls_io'))
 _UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 _PEM_HEADER = ('-----BEGIN CERTIFICATE-----\n', '-----BEGIN CERTIFICATE-----\r\n')
 
 
 class EnrollmentError(Exception):
-    """Carry only a fixed diagnostic code."""
+    """Carry a fixed code and optional transport diagnostics."""
+
+    def __init__(self, code, *, phase=None, outcome=None):
+        super().__init__(code)
+        self.phase = phase
+        self.outcome = outcome
+        self.transient_failures = 0
+
+
+def _transport_outcome(error):
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return 'tls_verify'
+    if isinstance(error, TimeoutError):
+        return 'timeout'
+    if isinstance(error, ConnectionRefusedError):
+        return 'refused'
+    if (isinstance(error, (EOFError, ssl.SSLEOFError, ssl.SSLZeroReturnError,
+                           http.client.RemoteDisconnected, http.client.IncompleteRead))
+            or isinstance(error, ssl.SSLError)
+            and getattr(error, 'reason', None) == 'UNEXPECTED_EOF_WHILE_READING'):
+        return 'eof'
+    if isinstance(error, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return 'reset'
+    if isinstance(error, ssl.SSLError):
+        return 'tls_io'
+    return 'other'
 
 
 def _tls_context(ca_pem):
@@ -39,9 +66,13 @@ def _tls_context(ca_pem):
 
 class _EnrollmentConnection(http.client.HTTPSConnection):
     active_socket = None
+    phase = 'connect'
+    status = None
 
     def connect(self):
         raw = socket.create_connection((self.host, self.port), self.timeout)
+        self.active_socket = raw
+        self.phase = 'tls'
         try:
             self.sock = self._context.wrap_socket(raw, server_hostname=self.host,
                                                   do_handshake_on_connect=False)
@@ -58,40 +89,54 @@ class _EnrollmentConnection(http.client.HTTPSConnection):
             kind, name = 'IP Address', str(host)
         if not any(label == kind and value.lower() == name
                    for label, value in self.sock.getpeercert().get('subjectAltName', ())):
-            raise ssl.SSLError('enrollment_hostname_mismatch')
+            raise ssl.SSLCertVerificationError('enrollment_hostname_mismatch')
 
 
 def _post(target, context, operation, payload, deadline):
-    timeout = min(_REQUEST_TIMEOUT, deadline - time.monotonic())
-    if timeout <= 0:
+    now = time.monotonic()
+    request_end = min(now + _REQUEST_TIMEOUT, deadline)
+    if request_end <= now:
         raise EnrollmentError('enrollment_startup_deadline')
-    request_end = time.monotonic() + timeout
-    connection = _EnrollmentConnection(target.hostname, target.port, timeout=timeout, context=context)
-    outcome = queue.Queue(maxsize=1)
+    connection = _EnrollmentConnection(target.hostname, target.port,
+                                       timeout=request_end - now, context=context)
+    results = queue.Queue(maxsize=1)
+
+    def transport_failure(outcome):
+        if operation == 'challenge' and connection.status not in (None, 200, 403):
+            return EnrollmentError('enrollment_challenge_failed')
+        if outcome == 'timeout' and time.monotonic() >= deadline:
+            return EnrollmentError('enrollment_startup_deadline')
+        return EnrollmentError('enrollment_network_failed', phase=connection.phase, outcome=outcome)
+
     # Bound DNS, TLS and incremental HTTP reads by one wall-clock budget.
     def exchange():
         try:
             connection.connect()
             if time.monotonic() >= request_end:
                 return
+            connection.phase = 'http_write'
             connection.request('POST', _PATH + operation, json.dumps(payload),
                                {'Content-Type': 'application/json'})
+            connection.phase = 'http_read'
             with connection.getresponse() as response:
+                connection.status = response.status
                 body = response.read(_MAX_REPLY + 1)
                 if len(body) > _MAX_REPLY:
                     raise EnrollmentError('enrollment_response_limit')
-                outcome.put_nowait((response.status, body))
+                if response.length:
+                    raise http.client.IncompleteRead(body, response.length)
+                results.put_nowait((response.status, body))
         except EnrollmentError as exc:
-            outcome.put_nowait(exc)
-        except Exception:
-            outcome.put_nowait(EnrollmentError('enrollment_network_failed'))
+            results.put_nowait(exc)
+        except Exception as exc:
+            results.put_nowait(transport_failure(_transport_outcome(exc)))
         finally:
             connection.close()
 
     thread = threading.Thread(target=exchange, daemon=True)
     thread.start()
     try:
-        result = outcome.get(timeout=max(0, request_end - time.monotonic()))
+        result = results.get(timeout=max(0, request_end - time.monotonic()))
     except queue.Empty:
         active_socket = connection.active_socket
         if active_socket is not None:
@@ -99,9 +144,11 @@ def _post(target, context, operation, payload, deadline):
                 active_socket.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        raise EnrollmentError('enrollment_network_failed') from None
+        raise transport_failure('timeout') from None
     if isinstance(result, EnrollmentError):
         raise result
+    if time.monotonic() >= deadline:
+        raise EnrollmentError('enrollment_startup_deadline')
     return result
 
 
@@ -137,12 +184,26 @@ def enroll(origin, ca_pem, startup_deadline_ms, *, lease=None, context_factory=N
     key = SaladEnrollmentKey()
     print(key.fingerprint_line(lease), flush=True)
     public = {'publicKey': key.public_key}
+    consecutive = 0
     while True:
-        status, body = _post(target, context, 'challenge', public, deadline)
-        if status == 200:
-            break
-        if status != 403 or _response(body) != {'code': 'pilot_enrollment_denied'}:
-            raise EnrollmentError('enrollment_challenge_failed')
+        try:
+            status, body = _post(target, context, 'challenge', public, deadline)
+        except EnrollmentError as error:
+            if error.outcome not in _TRANSIENT_OUTCOMES:
+                error.transient_failures = consecutive
+                raise
+            consecutive += 1
+            if consecutive > _MAX_TRANSIENT_FAILURES:
+                error.transient_failures = consecutive
+                raise
+            print(json.dumps({'rehearsal': 'challenge_retry', 'phase': error.phase,
+                              'outcome': error.outcome, 'consecutive': consecutive}), flush=True)
+        else:
+            if status == 200:
+                break
+            if status != 403 or _response(body) != {'code': 'pilot_enrollment_denied'}:
+                raise EnrollmentError('enrollment_challenge_failed')
+            consecutive = 0
         remaining = deadline - time.monotonic()
         if remaining <= _POLL_INTERVAL:
             raise EnrollmentError('enrollment_startup_deadline')
