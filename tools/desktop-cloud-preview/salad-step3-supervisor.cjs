@@ -12,7 +12,7 @@ const { isDeepStrictEqual } = require('node:util')
 const { setTimeout: sleep } = require('node:timers/promises')
 const { createRetirementSigner, createRetirementVerifier } = require('../../netlify/lib/cloud-ai/provider/salad-retirement.cjs')
 const { emptyStopped, groupName, matchesSaladGroup, uuid } = require('../../netlify/lib/cloud-ai/provider/salad-shared.cjs')
-const { mode, assertSyntheticMode, singleRunning, matchesLogPilot, createLogObservation, readLogItems, requireOperator } =
+const { mode, assertSyntheticMode, singleRunning, matchesLogPilot, createLogObservation, readLogItems, requireOperator, runningAnchorMode, step5Windows, step5Image } =
   require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 const { approvedGroup, exactGroup, readDpapiSecret, saladApi } = require('./salad-pilot-group.cjs')
 
@@ -22,6 +22,7 @@ const drainLimit = 600_000
 const attestationCallLimit = 5_000
 const approved = approvedGroup('step3')
 const fallback = 'MANUAL FALLBACK: Open the Salad portal, stop the exact container group, and verify its instances are gone.'
+const step5GroupName = /^slipupclipz-cloud-desktop-synthetic-step5-[0-9a-f]{6}$/
 const phases = new Set(['allocating', 'creating', 'deploying', 'failed', 'pending', 'running', 'stopped', 'stopping', 'succeeded'])
 const capabilityKeys = [
   'non_root', 'cgroup_v2_visible', 'cgroup_root_writable_by_probe',
@@ -66,12 +67,12 @@ function sanitizedLog(line, key) {
   } } }
 }
 
-function validate({ action, group, groupId, leaseId, maxMinutes }) {
-  if (!['run', 'emergency-stop'].includes(action) || !groupName.test(group ?? '') || !uuid.test(groupId ?? '') ||
+function validate({ action, group, groupId, leaseId, maxMinutes, profile }) {
+  if (!['run', 'emergency-stop'].includes(action) || !(profile === 'step5' ? step5GroupName : groupName).test(group ?? '') || !uuid.test(groupId ?? '') ||
       // Max 22 min from Start. The container's 900 s sleep begins only after the image download
       // (7-10 min live) and probe/enrollment, so Stop still precedes its (undocumented) exit path.
       // Download time is unbilled; the step 3 launcher keeps its own tighter 12 min limit.
-      !uuid.test(leaseId ?? '') || !Number.isInteger(maxMinutes) || maxMinutes < 5 || maxMinutes > 22) {
+      !uuid.test(leaseId ?? '') || !Number.isInteger(maxMinutes) || maxMinutes < 5 || maxMinutes > (profile === 'step5' ? step5Windows.hardCeilingMs / 60_000 : 22)) {
     throw Error('setup')
   }
 }
@@ -111,13 +112,14 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
   const evidence = { instance_id: null, machine_id: null, phases: [] }
   const run = action === 'run'
   const logMode = enrollmentMode === mode
-  const label = profile === 'step4' ? 'SALAD_STEP4' : 'SALAD_STEP3'
+  const step5 = profile === 'step5'
+  const label = step5 ? 'SALAD_STEP5' : profile === 'step4' ? 'SALAD_STEP4' : 'SALAD_STEP3'
   let revocation
   try {
-    validate({ action, group, groupId, leaseId, maxMinutes })
+    validate({ action, group, groupId, leaseId, maxMinutes, profile })
     if ((enrollmentMode !== undefined && enrollmentMode !== 'imds' && !logMode) ||
         (!logMode && logAttestation !== undefined) || connection.fallback !== undefined ||
-        !['step3', 'step4'].includes(profile) || (profile === 'step4' && run && !logMode)) throw Error('mode')
+        !['step3', 'step4', 'step5'].includes(profile) || ((profile === 'step4' || step5) && run && !logMode)) throw Error('mode')
     const log = logMode ? logConfig() : null
     const receiptFile = join(outDir, 'receipt.json')
     const evidenceFile = join(outDir, 'evidence.json')
@@ -133,7 +135,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       if (!createPublicKey(signingKey).export(encoding).equals(verifyingKey.export(encoding))) throw Error('key binding')
       sign = createRetirementSigner({
         privateKey: signingKey, now, verifyRetirement: () => retired,
-        verifyRevocation: binding => logMode || profile === 'step4'
+        verifyRevocation: binding => logMode || profile === 'step4' || step5
           ? !!revocation && binding.workerGeneration === revocation.workerGeneration
           : binding.workerGeneration === null,
       })
@@ -179,7 +181,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
     const logBinding = logMode ? Object.freeze({ organization: 'slipupclipz', project: 'default',
       groupId, leaseId, generationId: log.generationId, deadline }) : null
     const armBinding = logMode ? Object.freeze({ ...target, hourlyMicros: log.profile.hourlyMicros }) : null
-    const remainingRun = () => Math.min(target.deadline - now(), duration - (monotonic() - beganMonotonic))
+    let runningWindow
+    const remainingHard = () => Math.min(target.deadline - now(), duration - (monotonic() - beganMonotonic))
+    const remainingRun = () => runningWindow
+      ? Math.min(remainingHard(), runningWindow.runDeadline - now(),
+        runningWindow.runDeadline - runningWindow.at - (monotonic() - runningWindow.monotonicAt))
+      : remainingHard()
     const observedDrift = Error('attestation drift')
     const interrupt = new AbortController()
     let interruption
@@ -202,21 +209,25 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       let runStatus = 0
       let compromised = false
       if (run) {
-        if (logMode && await attestationCall(options => log.controller.reserve(logBinding, log.startupDeadline, options),
+        if (logMode && await attestationCall(options => step5
+          ? log.controller.reserveRunningAnchor(logBinding, options)
+          : log.controller.reserve(logBinding, log.startupDeadline, options),
           interrupt.signal, log.startupDeadline - now()) !== true) throw Error('reservation')
         stage = 'start'
         try {
+          const startCutoff = step5 ? log.setupDeadline : log?.startupDeadline
+          if (step5 && now() >= startCutoff) throw Error('setup window')
           if (logMode && (interrupt.signal.aborted ||
               await attestationCall(({ signal }) => log.authority.claimOneShotStart(armBinding, signal),
-                interrupt.signal, log.startupDeadline - now()) !== true ||
-              interrupt.signal.aborted || now() >= log.startupDeadline)) throw Error('watchdog')
+                interrupt.signal, startCutoff - now()) !== true ||
+              interrupt.signal.aborted || now() >= startCutoff)) throw Error('watchdog')
           // Let the single Start request settle before sending Stop, including on a signal.
           evidence.startRequestedAt = now()
           await request('POST', '/start', 202)
           stage = 'poll'
           reason = await (logMode ? observeAttestation() : observe())
         } catch (error) {
-          reason = logMode && error === observedDrift ? 'attestation-drift' : stage
+          reason = logMode && error === observedDrift ? 'attestation-drift' : step5 && stage === 'poll' && remainingRun() <= 0 ? 'deadline' : stage
           runStatus = httpStatus(error)
         }
         compromised = ['poll', 'attestation-drift'].includes(reason) && !interrupt.signal.aborted
@@ -298,7 +309,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       retired = true
       retiring = false
 
-      if (!sign || (profile === 'step4' && !logMode)) {
+      if (!sign || ((profile === 'step4' || step5) && !logMode)) {
         // Emergency stop without usable receipt keys: the group is verified deleted, but unsigned.
         output(sign ? 'RETIRED_WITHOUT_RECEIPT (group stopped, deleted and absent twice; revocation unconfirmed)'
           : 'RETIRED_WITHOUT_RECEIPT (group stopped, deleted and absent twice; receipt keys unavailable)')
@@ -373,36 +384,59 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
 
     async function observeAttestation() {
       const start = evidence.startRequestedAt
-      const startupRemaining = () => Math.min(log.startupDeadline - now(), remainingRun())
-      const observeLogs = createLogObservation({ group, leaseId, start, startupDeadline: log.startupDeadline, monotonic })
+      const startupRemaining = () => Math.min(remainingRun(), runningWindow
+        ? Math.min(runningWindow.attestationCutoff - now(), runningWindow.attestationCutoff - runningWindow.at -
+          (monotonic() - runningWindow.monotonicAt))
+        : log.startupDeadline - now())
+      let observeLogs = step5 ? null :
+        createLogObservation({ group, leaseId, start, startupDeadline: log.startupDeadline, monotonic })
       let nextLog = 0
       let seenInstance
       let seenMachine
       let bound
       let approvedKey
       let recordedExpiry
-      const drift = () => approvedKey ? observedDrift : Error('attestation drift')
+      const drift = () => approvedKey || (step5 && bound) ? observedDrift : Error('attestation drift')
       const within = ms => AbortSignal.any([interrupt.signal, AbortSignal.timeout(Math.max(1, Math.ceil(ms)))])
       const checkInventory = async signal => {
-        const snapshot = await poll(signal)
+        let snapshot
+        try { snapshot = await poll(signal) }
+        catch (error) { if (step5 && bound && error instanceof TargetMismatch) throw drift(); throw error }
+        const at = now()
+        const monotonicAt = monotonic()
         if (!matchesProfile(snapshot.record) || ['failed','succeeded','stopped'].includes(snapshot.record.current_state?.status) ||
             await attestationCall(({ signal }) => log.authority.supervisionIsCurrent(armBinding, signal), signal) !== true) {
-          throw Error('attestation drift')
+          throw step5 ? drift() : Error('attestation drift')
         }
-        const running = singleRunning(snapshot)
+        if (step5 && log.inventoryDrifted?.()) throw drift()
+        let running
+        try { running = singleRunning(snapshot) }
+        catch (error) { if (step5 && bound) throw drift(); throw error }
+        if (step5 && !bound && running) {
+          if (remainingHard() <= 0 || at >= deadline) return
+          const window = await attestationCall(options => log.controller.latchRunningAnchor(logBinding,
+            { start, at, monotonicAt, ...running }, options), signal, remainingHard())
+          if (!window) throw Error('running anchor')
+          runningWindow = Object.freeze({ ...window, at, monotonicAt })
+          evidence.runningAnchor = runningWindow
+          observeLogs = createLogObservation({ group, leaseId, start, startupDeadline: window.attestationCutoff,
+            monotonic, windowMode: runningAnchorMode })
+        }
         const instance = snapshot.instances[0]
-        if (instance) {
+        if (!step5 && instance) {
           const id = instance.instance_id ?? instance.id
           const machine = instance.machine_id
           if ((seenInstance && seenInstance !== id) || (seenMachine && seenMachine !== machine)) throw drift()
           seenInstance = id
           seenMachine ??= machine
-        } else if (seenInstance) throw drift()
+        } else if (!step5 && seenInstance) throw drift()
         if (bound && (running?.instanceId !== bound.instanceId || running.machineId !== bound.machineId)) {
           throw drift()
         }
         if (!bound && running) {
-          bound = Object.freeze({ ...logBinding, ...running })
+          bound = Object.freeze({ ...logBinding, ...running, ...(step5 && {
+            attestationCutoff: runningWindow.attestationCutoff, runDeadline: runningWindow.runDeadline,
+          }) })
           evidence.instance_id = running.instanceId
           evidence.machine_id = running.machineId
         }
@@ -421,9 +455,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         if (!approvedKey && startupRemaining() <= 0) return 'startup-deadline'
         const signal = within(approvedKey ? remainingRun() : startupRemaining())
         await checkInventory(signal)
+        if (step5 && remainingRun() <= 0) break
+        if (step5 && !approvedKey && startupRemaining() <= 0) return 'startup-deadline'
         if (bound && monotonic() >= nextLog) {
           const candidate = await checkLogs(signal)
           nextLog = monotonic() + logInterval
+          if (step5 && !approvedKey && startupRemaining() <= 0) return 'startup-deadline'
           if (candidate && !approvedKey) {
             const approvalBudget = Math.min(log.approvalTimeoutMs, startupRemaining() - 15_000)
             if (approvalBudget <= 0) return 'operator-approval'
@@ -434,9 +471,11 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
               if (monotonic() >= approvalEnds || startupRemaining() <= 0) throw Error('approval window')
             } catch { return 'operator-approval' }
             const confirm = within(startupRemaining())
-            await attestationCall(options => log.prepareGeneration(bound, options), confirm, startupRemaining())
+            const prepare = () => attestationCall(options => log.prepareGeneration(bound, options), confirm, startupRemaining())
+            if (!step5) await prepare()
             await checkInventory(confirm)
-            if (await checkLogs(confirm) !== candidate) throw Error('attestation drift')
+            if (await checkLogs(confirm) !== candidate) throw drift()
+            if (step5) await prepare()
             nextLog = monotonic() + logInterval
             confirm.throwIfAborted()
             if (startupRemaining() <= 0 || await attestationCall(options => log.controller.approve(
@@ -452,10 +491,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           if (state.certificateExists === true) {
             const expiry = state.certificateExpiresAt
             if (state.status !== 'consumed' || state.certificateRevoked !== false ||
-                !Number.isSafeInteger(expiry) || (recordedExpiry !== undefined && expiry !== recordedExpiry)) {
+                !Number.isSafeInteger(expiry) || (step5 && expiry > runningWindow.runDeadline) ||
+                (recordedExpiry !== undefined && expiry !== recordedExpiry)) {
               return 'attestation-drift'
             }
             recordedExpiry = expiry
+            if (step5 && log.inventoryDrifted?.()) return 'attestation-drift'
             if (now() >= recordedExpiry) return 'credential-expired'
           } else if (recordedExpiry !== undefined || state.certificateExists !== false ||
               state.certificateRevoked !== false || state.certificateExpiresAt !== null ||
@@ -466,6 +507,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         const delay = Math.min(pollInterval - (monotonic() - polledAt), boundary)
         if (delay > 0) await wait(Math.ceil(delay), undefined, { signal: interrupt.signal })
       }
+      if (step5 && log.inventoryDrifted?.()) return 'attestation-drift'
+      // T2 can require a verified result at the success boundary after the final inventory fence.
       return recordedExpiry !== undefined && !interrupt.signal.aborted ? 'captured' : 'deadline'
     }
 
@@ -473,9 +516,19 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       // Trusted composition supplies the existing watchdog authority and generation registrar,
       // plus the migration 010 controller store. Both run and emergency use the same binding.
       const { syntheticOnly, syntheticPolicy, target, generationId, startupDeadline, deadline,
-        controller, authority, prepareGeneration, prompt, approvalTimeoutMs = 30_000 } = logAttestation ?? {}
-      const approvalLimit = profile === 'step4' ? 120_000 : 30_000
+        controller, authority, prepareGeneration, prompt, approvalTimeoutMs = 30_000,
+        setupDeadline, workerCeiling, inventoryDrifted, step5ImageOverride } = logAttestation ?? {}
+      const approvalLimit = (profile === 'step4' || step5) ? 120_000 : 30_000
       assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target })
+      if (step5 && ((step5ImageOverride !== undefined && !connection.allowTestLoopback) ||
+          target.profile !== 'step5' || (target.image === step5Image && /:0{64}$/.test(step5Image)) ||
+          target.windowMode !== runningAnchorMode || startupDeadline !== deadline ||
+          !Number.isSafeInteger(setupDeadline) || setupDeadline !== deadline - step5Windows.hardCeilingMs + step5Windows.setupMs ||
+          !Number.isSafeInteger(workerCeiling) || target.environment?.SLIPUP_PILOT_STARTUP_DEADLINE_MS !== String(workerCeiling) ||
+          !Object.entries(approvedGroup(profile, undefined, step5ImageOverride))
+            .every(([key, value]) => isDeepStrictEqual(target[key], value)) ||
+          !['reserveRunningAnchor', 'latchRunningAnchor'].every(port => typeof controller?.[port] === 'function'))) throw Error('mode')
+      if (!step5 && (target.profile === 'step5' || target.windowMode === runningAnchorMode)) throw Error('mode')
       if (target.group !== group || target.id !== groupId || !uuid.test(generationId ?? '') ||
           (profile === 'step4' && (target.profile !== profile ||
             target.environment?.SLIPUP_PILOT_STARTUP_DEADLINE_MS !== String(startupDeadline) ||
@@ -488,7 +541,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           typeof prepareGeneration !== 'function' || (prompt !== undefined && typeof prompt !== 'function') ||
           !Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs < 1 || approvalTimeoutMs > approvalLimit) throw Error('mode')
       return { profile: structuredClone(target), generationId, startupDeadline, deadline,
-        controller, authority, prepareGeneration, prompt, approvalTimeoutMs }
+        controller, authority, prepareGeneration, prompt, approvalTimeoutMs, setupDeadline, inventoryDrifted }
     }
 
     async function observe() {
@@ -567,20 +620,20 @@ async function runCli(args, { readSecret = readDpapiSecret, run = supervise, out
     const profileIndex = options.indexOf('--profile')
     if (profileIndex >= 0) {
       const [, selected] = options.splice(profileIndex, 2)
-      if (selected !== 'step4') throw Error('usage')
+      if (!['step4', 'step5'].includes(selected)) throw Error('usage')
       profile = selected
     }
     const [modeFlag] = options
     const input = { action, group, groupId, leaseId, maxMinutes: Number(minutes) }
     if (options.length > 1 || (options.length === 1 && modeFlag !== '--log-attested-synthetic') ||
         !/^\d+$/.test(minutes) || flag !== '--watchdog-dpapi' || !record || !outDir) throw Error('usage')
+    if (profile !== 'step3') input.profile = profile
     validate(input)
-    if (profile === 'step4') input.profile = profile
-    if (profile === 'step4' && action === 'run' && !modeFlag) throw Error('usage')
+    if (profile !== 'step3' && action === 'run' && !modeFlag) throw Error('usage')
     const checkConfig = config => assertSyntheticMode({ enrollmentMode: mode, syntheticOnly: config?.syntheticOnly,
       syntheticPolicy: config?.syntheticPolicy, target: config?.target })
     if (modeFlag && !compose) checkConfig(logAttestation)
-    const readKey = file => profile === 'step4' && action === 'emergency-stop' ? readFile(file).catch(() => null) : readFile(file)
+    const readKey = file => profile !== 'step3' && action === 'emergency-stop' ? readFile(file).catch(() => null) : readFile(file)
     const [privateKey, publicKey] = await Promise.all([readKey(privateFile), readKey(publicFile)])
     const key = readSecret(record, 'salad-pilot-watchdog-member.dpapi')
     const invocation = { ...input, privateKey, publicKey, key, outDir, output }
@@ -595,7 +648,7 @@ async function runCli(args, { readSecret = readDpapiSecret, run = supervise, out
   } catch (error) {
     // Fixed enum only (attempt 3 diagnosis): never messages, paths, tokens or hashes.
     const reason = setupReasons.has(error?.setupReason) ? error.setupReason : 'OTHER'
-    output(`FAIL ${profile === 'step4' ? 'SALAD_STEP4' : 'SALAD_STEP3'} stage=setup http=0 reason=${reason}`)
+    output(`FAIL ${profile === 'step5' ? 'SALAD_STEP5' : profile === 'step4' ? 'SALAD_STEP4' : 'SALAD_STEP3'} stage=setup http=0 reason=${reason}`)
     return 1
   }
 }

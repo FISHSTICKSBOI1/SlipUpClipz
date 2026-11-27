@@ -1,13 +1,13 @@
 'use strict'
 
-// Usage: node salad-pilot-group.cjs create|read GROUP [PROBES_OR_RUN_PARAMS_JSON] --profile step2|step3|step4
+// Usage: node salad-pilot-group.cjs create|read GROUP [PROBES_OR_RUN_PARAMS_JSON] --profile step2|step3|step4|step5
 
 const { readFile } = require('node:fs/promises')
 const readline = require('node:readline')
 const {
   matchesSaladGroup, emptyStopped, groupName, uuid, gpu3090,
 } = require('../../netlify/lib/cloud-ai/provider/salad-shared.cjs')
-const { matchesLogPilot, step4Image, step4Environment, step4TokenNames, tokenValue, tokenHash } =
+const { matchesLogPilot, step5Image, runningAnchorMode, step5Admission, step4Image, step4Environment, step4TokenNames, tokenValue, tokenHash } =
   require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 
 const organization = 'slipupclipz'
@@ -32,6 +32,8 @@ profiles.step4 = {
   command: ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py; exec sleep 900'],
 }
 
+profiles.step5 = { ...profiles.step4, image: step5Image, windowMode: runningAnchorMode }
+
 function step3Probe(exitCode) {
   return {
     exec: { command: ['/bin/sh', '-c', `exit ${exitCode}`] },
@@ -39,7 +41,8 @@ function step3Probe(exitCode) {
   }
 }
 
-async function maskedPrompt(label) {
+async function maskedPrompt(label, { signal } = {}) {
+  signal?.throwIfAborted()
   const input = process.stdin
   if (!input.isTTY || !process.stderr.isTTY || input.isRaw) throw Error('terminal required')
   process.stderr.write(label)
@@ -51,6 +54,7 @@ async function maskedPrompt(label) {
       function finish(callback, result) {
         input.removeListener('keypress', onKey)
         input.removeListener('end', onEnd)
+        signal?.removeEventListener('abort', onEnd)
         callback(result)
       }
       function onEnd() { finish(reject, Error('prompt ended')) }
@@ -65,6 +69,7 @@ async function maskedPrompt(label) {
       }
       input.on('keypress', onKey)
       input.once('end', onEnd)
+      signal?.addEventListener('abort', onEnd, { once: true })
       input.resume()
     })
   } finally {
@@ -103,9 +108,10 @@ function exactGroup(record, group, id) {
     record.organization_name === organization && record.project_name === project
 }
 
-function approvedGroup(profile, probes) {
-  if (['step3', 'step4'].includes(profile) && probes === undefined) {
-    return { ...structuredClone(profiles[profile]), gpuClass: gpu3090 }
+function approvedGroup(profile, probes, step5ImageOverride) {
+  if (['step3', 'step4', 'step5'].includes(profile) && probes === undefined) {
+    return { ...structuredClone(profiles[profile]), gpuClass: gpu3090,
+      ...(profile === 'step5' && step5ImageOverride !== undefined && { image: step5ImageOverride }) }
   }
   if (profile !== 'step2') throw Error('Salad profile')
   const approved = { ...structuredClone(profiles.step2), gpuClass: gpu3090 }
@@ -124,24 +130,34 @@ function step4Target(params, tokenHashes, id) {
     environment: step4Environment(params), tokenHashes }
 }
 
-async function promptStep4Tokens(prompt = maskedPrompt, { hashesOnly = false } = {}) {
+function step5Target(params, tokenHashes, id, step5ImageOverride) {
+  return { ...step4Target(params, tokenHashes, id), ...approvedGroup('step5', undefined, step5ImageOverride), profile: 'step5' }
+}
+
+async function promptStep4Tokens(prompt = maskedPrompt, { hashesOnly = false, signal } = {}) {
   const tokens = {}
   for (const [name, label] of step4TokenNames.map((name, index) => [name, index ? 'secret' : 'ID'])) {
-    const value = await prompt('Pilot tunnel service token ' + label + ' (masked): ')
+    const value = await prompt('Pilot tunnel service token ' + label + ' (masked): ', ...(signal ? [{ signal }] : []))
     if (typeof value !== 'string' || !tokenValue.test(value)) throw Error('token')
     tokens[name] = hashesOnly ? tokenHash(value) : value
   }
   return tokens
 }
 
-async function manageGroup({ action, group, profile = 'step2', probes, reader, params, tokens, ...connection }) {
+async function manageGroup({ action, group, profile = 'step2', probes, reader, params, tokens, step5ImageOverride, now = Date.now, ...connection }) {
   if (!['create', 'read'].includes(action)) throw Error('Salad action')
-  const approved = approvedGroup(profile, probes)
+  if (profile === 'step5' && (!/^slipupclipz-cloud-desktop-synthetic-step5-[0-9a-f]{6}$/.test(group) ||
+      (step5ImageOverride !== undefined && !connection.allowTestLoopback))) throw Error('step5 target')
+  const approved = approvedGroup(profile, probes, step5ImageOverride)
+  if (profile === 'step5' && action === 'create' && approved.image === step5Image && /:0{64}$/.test(step5Image)) {
+    throw Error('Step 5 image pending')
+  }
   let expected
-  if (profile === 'step4') {
+  if (['step4', 'step5'].includes(profile)) {
     if (params?.group !== group || !step4TokenNames.every(name =>
       typeof tokens?.[name] === 'string' && tokenValue.test(tokens[name]))) throw Error('step4 params')
-    expected = step4Target(params, Object.fromEntries(step4TokenNames.map(name => [name, tokenHash(tokens[name])])))
+    const hashes = Object.fromEntries(step4TokenNames.map(name => [name, tokenHash(tokens[name])]))
+    expected = profile === 'step5' ? step5Target(params, hashes, undefined, step5ImageOverride) : step4Target(params, hashes)
   }
   const request = saladApi({ ...connection, group })
   if (action === 'create') {
@@ -160,6 +176,7 @@ async function manageGroup({ action, group, profile = 'step2', probes, reader, p
     if (expected) body.container.environment_variables = {
       ...expected.environment, ...Object.fromEntries(step4TokenNames.map(name => [name, tokens[name]])),
     }
+    if (profile === 'step5') step5Admission(params, now())
     await request('POST', null, 201, body)
   }
   const record = await request('GET', '', 200)
@@ -209,10 +226,10 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
     // Optional: the saved Salad management record instead of the masked prompt (exact file name enforced).
     const managementIndex = options.indexOf('--management-dpapi')
     const [, managementRecord] = managementIndex >= 0 ? options.splice(managementIndex, 2) : []
-    if ((managementIndex >= 0 && !managementRecord) || (dpapi && !readerRecord) || !['step2', 'step3', 'step4'].includes(profile) ||
+    if ((managementIndex >= 0 && !managementRecord) || (dpapi && !readerRecord) || !['step2', 'step3', 'step4', 'step5'].includes(profile) ||
         options.length !== (profile === 'step3' ? 0 : 1)) throw Error('usage')
     const probes = profile === 'step2' ? JSON.parse(await readFile(options[0], 'utf8')) : undefined
-    const params = profile === 'step4' ? JSON.parse(await readFile(options[0], 'utf8')) : undefined
+    const params = ['step4', 'step5'].includes(profile) ? JSON.parse(await readFile(options[0], 'utf8')) : undefined
     approvedGroup(profile, probes)
     if (params) {
       if (params.group !== group) throw Error('step4 group')
@@ -223,7 +240,7 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
     const reader = action !== 'create' ? undefined : dpapi ? readReader(readerRecord) : {
       username: await prompt('GHCR reader username: '), password: await prompt('GHCR read-only token: '),
     }
-    const tokens = profile === 'step4' ? await promptStep4Tokens(prompt) : undefined
+    const tokens = params ? await promptStep4Tokens(prompt) : undefined
     const id = await run({ action, group, profile, probes, key, reader, ...(params && { params, tokens }) })
     if (typeof id === 'string' && uuid.test(id)) output('GROUP_ID ' + id)
   } catch (error) {
@@ -238,4 +255,4 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
 if (require.main === module) runCli(process.argv.slice(2)).then(code => { process.exitCode = code })
 
 module.exports = { manageGroup, runCli, maskedPrompt, saladApi, exactGroup, image, readDpapiSecret, approvedGroup,
-  step4Target, promptStep4Tokens }
+  step4Target, step5Target, promptStep4Tokens }

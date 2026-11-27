@@ -2,7 +2,7 @@
 
 const { createHash, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto')
 const { error } = require('./protocol.cjs')
-const { mode, assertSyntheticMode, singleRunning, matchesLogPilot, step4Image } = require('./log-attestation.cjs')
+const { mode, assertSyntheticMode, singleRunning, matchesLogPilot, step4Image, runningAnchorMode } = require('./log-attestation.cjs')
 
 const audience = 'urn:slipupclipz:cloud-ai:pilot-enrollment'
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -60,8 +60,12 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
     throw error('pilot_enrollment_configuration')
   }
   // Leave room for an issuer clock ahead of the worker's 600 s validation bound.
+  const step5 = enrollmentMode === mode && logAttestation.target.profile === 'step5' &&
+    logAttestation.target.windowMode === runningAnchorMode
+  const { attestationCutoff = 0, runDeadline = 0 } = step5 ? logAttestation : {}
+  const enrollmentDeadline = step5 ? Math.min(binding.deadline, attestationCutoff, runDeadline) : binding.deadline
   const credentialLifetime = enrollmentMode === mode &&
-    (logAttestation.target.profile === 'step4' || logAttestation.target.image === step4Image)
+    (step5 || logAttestation.target.profile === 'step4' || logAttestation.target.image === step4Image)
     ? maxCredentialLifetime - 60_000 : maxCredentialLifetime
   const target = Object.freeze({ organization: binding.organization, project: binding.project,
     groupId: binding.groupId, instanceId: binding.instanceId, leaseId: binding.leaseId,
@@ -70,7 +74,7 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
   return async ({ evidence, nonce, publicKey, signature } = {}, signal) => {
     try {
       const at = now()
-      if (signal?.aborted || !Number.isSafeInteger(at) || at >= target.deadline ||
+      if (signal?.aborted || !Number.isSafeInteger(at) || at >= enrollmentDeadline ||
           typeof evidence !== 'string' || !/^[A-Za-z0-9._-]{1,4096}$/.test(evidence) ||
           typeof nonce !== 'string' || !/^[a-f0-9]{64}$/.test(nonce) ||
           typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) throw denied()
@@ -91,12 +95,12 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
           !Number.isSafeInteger(identity.issuedAt) || !Number.isSafeInteger(identity.expiresAt) ||
           !Number.isSafeInteger(observedAt) || identity.issuedAt > observedAt ||
           observedAt - identity.issuedAt > challengeLifetime || identity.expiresAt <= observedAt ||
-          observedAt >= target.deadline || signal?.aborted) throw denied()
+          observedAt >= enrollmentDeadline || signal?.aborted) throw denied()
 
       const inventoryContext = enrollmentMode === mode ? { signal, identity } : { signal }
       if (await verifyInventory(target, inventoryContext) !== true || signal?.aborted) throw denied()
       const consumeAt = now()
-      const latest = Math.min(identity.expiresAt, target.deadline, identity.issuedAt + challengeLifetime)
+      const latest = Math.min(identity.expiresAt, enrollmentDeadline, identity.issuedAt + challengeLifetime)
       if (!Number.isSafeInteger(consumeAt) || consumeAt < observedAt || consumeAt >= latest) throw denied()
 
       // The store must atomically check the server-issued nonce and its issue/expiry times,
@@ -108,7 +112,7 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
       const issueAt = now()
       if (claimed !== true || signal?.aborted || !Number.isSafeInteger(issueAt) || issueAt < consumeAt || issueAt >= latest ||
           issueAt - identity.issuedAt > challengeLifetime) throw denied()
-      const expiresAt = Math.min(issueAt + credentialLifetime, target.deadline)
+      const expiresAt = Math.min(issueAt + credentialLifetime, step5 ? runDeadline : target.deadline)
       // The issuer must persist/fence the generation and scope certificate, frame key,
       // and Access service identity to this grant before delivery to the enrolled key.
       const result = await issue(Object.freeze({ binding: target, publicKey: key,

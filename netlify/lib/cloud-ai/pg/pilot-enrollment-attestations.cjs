@@ -3,6 +3,8 @@
 const { randomBytes } = require('node:crypto')
 const { uuid } = require('../provider/salad-shared.cjs')
 
+const { step5Windows } = require('../provider/log-attestation.cjs')
+
 const sha = /^[a-f0-9]{64}$/
 const machine = /^[A-Za-z0-9_-]{1,80}$/
 const deny = () => Error('log_attestation_denied')
@@ -40,6 +42,21 @@ function createPilotLogAttestationController(transaction) {
       const { rows: [row] } = await transact(db => db.query(
         'SELECT cloud_ai.reserve_pilot_log_enrollment($1,$2,$3,$4,$5) AS ok', [...runIds(binding),startupDeadline]), options)
       return row?.ok === true
+    },
+    async reserveRunningAnchor(binding, options) {
+      const { rows: [row] } = await transact(db => db.query(
+        'SELECT cloud_ai.reserve_pilot_running_anchor($1,$2,$3,$4) AS ok', runIds(binding)), options)
+      return row?.ok === true
+    },
+    async latchRunningAnchor(binding, { start, at, monotonicAt, instanceId, machineId }, options) {
+      if (!uuid.test(instanceId ?? '') || !machine.test(machineId ?? '') ||
+          !Number.isSafeInteger(start) || !Number.isSafeInteger(at) ||
+          !Number.isFinite(monotonicAt) || monotonicAt < 0) throw deny()
+      const { rows: [row] } = await transact(db => db.query(
+        'SELECT * FROM cloud_ai.latch_pilot_running_anchor($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)',
+        [...runIds(binding), start, at, monotonicAt, instanceId, machineId,
+          step5Windows.attestationMs, step5Windows.runTailMs]), options)
+      return row ? { attestationCutoff: Number(row.attestation_cutoff), runDeadline: Number(row.run_deadline) } : null
     },
     async approve({ binding, keySha256 }, options) {
       const ids = attestationIds(binding, keySha256)

@@ -17,8 +17,8 @@ const { createWorkerEnrollmentListener, createWorkerTlsServer } = require('../..
 const { createPilotEnrollmentRoute } = require('../../netlify/lib/cloud-ai/provider/pilot-enrollment-route.cjs')
 const { createSaladPilotAuthority } = require('../../netlify/lib/cloud-ai/provider/salad-authority.cjs')
 const { createSyntheticPilotPolicy } = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
-const { step4Environment } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
-const { step4Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
+const { step4Environment, step5Admission, step5Windows, matchesLogPilot, singleRunning } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
+const { step4Target, step5Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
 const { runCli: supervisorCli, createSaladEnrollmentInventory, setupFailure } = require('./salad-step3-supervisor.cjs')
 
 /**
@@ -240,11 +240,27 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
     }]))
     const arm = { group: target.group, groupId: binding.groupId, leaseId: binding.leaseId,
       image: target.image, deadline: binding.deadline, hourlyMicros: target.hourlyMicros }
+    const step5 = target.profile === 'step5'
+    let activeBinding
+    let drifted = false
     const options = { tls, binding: { ...binding, instanceId: binding.generationId }, target, syntheticOnly: true,
       syntheticPolicy, workers, secretRef, signCertificate, consume: createPilotPermitConsumer(enrollerTransaction),
       async readInventory(options) {
         if (!await authority.supervisionIsCurrent(arm, options.signal)) throw Error('guard')
-        return await readInventory(options)
+        if (!step5 || !activeBinding) return await readInventory(options)
+        if (drifted) throw Error('attestation drift')
+        try {
+          const snapshot = await readInventory(options)
+          const running = singleRunning(snapshot)
+          if (!matchesLogPilot(snapshot.record, target, binding.leaseId) ||
+              running?.instanceId !== activeBinding.instanceId || running.machineId !== activeBinding.machineId) {
+            throw Error('attestation drift')
+          }
+          return snapshot
+        } catch (error) {
+          drifted = true
+          throw error
+        }
       },
       reader: { readAttestation: async () => null, releaseChallenge: async () => null } }
     const enrollment = createWorkerEnrollmentListener(options)
@@ -263,13 +279,14 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
       repository: { apply() { throw Error('enrollment rehearsal only') } }, verifyTermination: async () => false })
     await listen(onReady => worker.listen(workerPort, host, onReady))
     cleanup.push(() => close(worker))
-    return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop,
+    return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop, inventoryDrifted: () => drifted,
       async prepareGeneration(current, { signal, timeoutMs } = {}) {
         if (activeRoute || !['organization', 'project', 'groupId', 'leaseId', 'generationId', 'deadline']
           .every(field => current[field] === binding[field])) throw Error('generation binding')
         await workers.register({ generationId: binding.generationId, workerId: randomUUID(),
           podId: current.instanceId, bootId: randomUUID() }, { signal, timeoutMs })
         signal?.throwIfAborted()
+        activeBinding = current
         activeRoute = createPilotEnrollmentRoute({ ...options, binding: current, reader: {
           readAttestation: reader.readAttestation,
           async releaseChallenge(input, options) {
@@ -291,17 +308,24 @@ function listen(start) {
   })
 }
 
-function prepare(root, tlsDirectory, enrollHost, workerHost, minutes) {
+function prepare(root, tlsDirectory, enrollHost, workerHost, minutes, profile) {
   // Live step 3 runs spent 7-10 min downloading the image (unbilled) before the container started,
   // so the enrollment window must cover the download. Up to 18 min; deadline = startup + 2 min.
-  if (!Number.isInteger(minutes) || minutes < 3 || minutes > 18) throw Error('startup minutes')
+  const step5 = profile === 'step5'
+  if (!step5 && (!Number.isInteger(minutes) || minutes < 3 || minutes > 18)) throw Error('startup minutes')
   const tlsDir = realpathSync(tlsDirectory)
   const now = Date.now()
-  const params = { group: 'slipupclipz-cloud-desktop-synthetic-step4-' + randomBytes(3).toString('hex'), leaseId: randomUUID(),
+  const params = { group: 'slipupclipz-cloud-desktop-synthetic-' + profile + '-' + randomBytes(3).toString('hex'), leaseId: randomUUID(),
     generationId: randomUUID(), startupDeadline: now + minutes * 60_000,
     // The worker credential has a ten-minute validity cap and whole-second expiry.
     deadline: Math.floor(now / 1000) * 1000 + (minutes + 2) * 60_000,
     enrollHost, workerHost, tlsDir, caPem: readFileSync(join(tlsDir, 'ca.pem'), 'utf8') }
+  if (step5) {
+    params.preparedAt = now
+    params.admissionExpiresAt = now + step5Windows.admissionMs
+    params.startupDeadline = now + step5Windows.workerCeilingMs
+    delete params.deadline
+  }
   step4Environment(params)
   pilotTls(tlsDir, params.caPem)
   mkdirSync(root, { mode: 0o700 })
@@ -311,19 +335,33 @@ function prepare(root, tlsDirectory, enrollHost, workerHost, minutes) {
   writeFileSync(join(root, 'params.json'), JSON.stringify(params) + '\n', { flag: 'wx' })
 }
 
-async function runCli(args) {
+async function runCli(args, { profile = 'step4' } = {}) {
+  const step5 = profile === 'step5'
+  const label = step5 ? 'SALAD_STEP5' : 'SALAD_STEP4'
   const [action, directory, ...rest] = args
   const root = resolve(directory)
   if (action === 'prepare') {
     const [tlsDir, enrollHost, workerHost, minutes] = rest
-    prepare(root, tlsDir, enrollHost, workerHost, Number(minutes))
-    console.log('PASS SALAD_STEP4_PREPARE')
+    prepare(root, tlsDir, enrollHost, workerHost, Number(minutes), profile)
+    console.log(`PASS ${label}_PREPARE`)
     return 0
   }
 
   const params = JSON.parse(readFileSync(join(root, 'params.json'), 'utf8'))
-  if (!groupName.test(params.group)) throw Error('group')
+  if (!(step5 ? /^slipupclipz-cloud-desktop-synthetic-step5-[0-9a-f]{6}$/ : groupName).test(params.group)) throw Error('group')
   step4Environment(params)
+  const admissionFile = join(root, 'run-admission.json')
+  if (step5 && action === 'admit') {
+    const admission = step5Admission(params, Date.now())
+    writeFileSync(admissionFile, JSON.stringify(admission) + '\n', { flag: 'wx', mode: 0o600 })
+    return 0
+  }
+  if (step5 && action !== 'run') throw Error('action')
+  const admission = step5 ? JSON.parse(readFileSync(admissionFile, 'utf8')) : null
+  if (step5 && admission.deadline !== step5Admission(params, admission.admittedAt).deadline) throw Error('run binding')
+  const deadline = step5 ? admission.deadline : params.deadline
+  const startupDeadline = step5 ? deadline : params.startupDeadline
+  const setupDeadline = step5 ? admission.admittedAt + step5Windows.setupMs : startupDeadline
   const emergency = join(root, 'emergency-requested')
   const guard = join(root, 'guard-heartbeat')
   const pgBin = join(process.env.ProgramFiles, 'PostgreSQL', '17', 'bin')
@@ -336,7 +374,7 @@ async function runCli(args) {
   // never covers Start, supervision or host cleanup (Codex review P1/P2).
   async function compose(invocation, execute) {
     const stopBeat = action === 'run'
-      ? startSetupHeartbeat(invocation.outDir, { until: params.startupDeadline }) : () => {}
+      ? startSetupHeartbeat(invocation.outDir, { until: setupDeadline }) : () => {}
     try { return await composeSteps(invocation, execute, stopBeat) }
     finally { stopBeat() }
   }
@@ -344,30 +382,33 @@ async function runCli(args) {
     const live = action === 'run'
     if (live && existsSync(emergency)) throw setupFailure('EMERGENCY', Error('emergency'))
     if (live && (params.group !== invocation.group || params.leaseId !== invocation.leaseId ||
-        params.startupDeadline <= Date.now())) throw setupFailure('RUN_BINDING', Error('run binding'))
+        setupDeadline <= Date.now())) throw setupFailure('RUN_BINDING', Error('run binding'))
     let hashes = {}
     if (live) {
-      try { hashes = await promptStep4Tokens(undefined, { hashesOnly: true }) }
+      try { hashes = await promptStep4Tokens(undefined, { hashesOnly: true,
+        ...(step5 && { signal: AbortSignal.timeout(Math.max(1, setupDeadline - Date.now())) }) }) }
       catch (error) { throw setupFailure('TOKEN_INPUT', error) }
       // Skip host boot if the guard fired while the operator was typing. The setup beat keeps the guard's
       // no-heartbeat rule from bounding the prompts, so the startup deadline bounds them instead.
       if (existsSync(emergency)) throw setupFailure('EMERGENCY', Error('emergency'))
-      if (params.startupDeadline <= Date.now()) throw setupFailure('RUN_BINDING', Error('startup deadline'))
+      if (setupDeadline <= Date.now()) throw setupFailure('RUN_BINDING', Error('startup deadline'))
     }
     const groupId = invocation?.groupId ?? params.leaseId
     let target, syntheticPolicy, binding, tls
     try {
-      target = { ...step4Target(params, hashes, groupId), hourlyMicros: 200_000 }
+      target = { ...(step5 ? step5Target(params, hashes, groupId) : step4Target(params, hashes, groupId)), hourlyMicros: 200_000 }
       // The enrollment-only host exposes no jobs or media. The policy requires a fixture entry.
       const fixtureHash = '0'.repeat(64)
       syntheticPolicy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', target,
         fixtures: [{ owner: 'pilot_' + fixtureHash, referenceSha256: fixtureHash, promptDigest: fixtureHash }] })
       binding = { organization: target.organization, project: target.project, groupId, leaseId: params.leaseId,
-        generationId: params.generationId, deadline: params.deadline }
+        generationId: params.generationId, deadline }
     } catch (error) { throw setupFailure('SUPERVISOR_CONFIG', error) }
     try { tls = pilotTls(params.tlsDir, params.caPem) } catch (error) { throw setupFailure('CONTROL_HOST', error) }
-    const armIsCurrent = async () => {
-      if (!live || existsSync(emergency)) return false
+    const armIsCurrent = async armedBinding => {
+      if (!live || existsSync(emergency) || (step5 && Date.now() >= deadline)) return false
+      if (step5 && (armedBinding.deadline !== deadline ||
+          readFileSync(join(root, 'guard-armed-deadline'), 'utf8') !== String(deadline))) return false
       const age = Date.now() - statSync(guard).mtimeMs
       return age >= 0 && age < 30_000
     }
@@ -383,13 +424,14 @@ async function runCli(args) {
     let controlHost, monitor, failed = false
     try {
       try {
-        controlHost = await startControlHost({ root, pgBin, tls, target, binding, startupDeadline: params.startupDeadline,
+        controlHost = await startControlHost({ root, pgBin, tls, target, binding, startupDeadline,
           syntheticPolicy, readInventory, armIsCurrent, watchdogPublicKey,
           signCertificate: certificateSigner({ root, openssl, tls }) })
       } catch (error) { throw setupFailure(shutdown.signal.aborted ? 'INTERRUPTED' : 'CONTROL_HOST', error) }
       if (shutdown.signal.aborted) throw setupFailure('INTERRUPTED', Error('interrupted'))
       if (live && existsSync(emergency)) throw setupFailure('EMERGENCY', Error('emergency'))
-      console.log('PASS SALAD_STEP4_CONTROL_HOST_READY')
+      if (step5 && Date.now() >= setupDeadline) throw setupFailure('RUN_BINDING', Error('setup deadline'))
+      console.log(`PASS ${label}_CONTROL_HOST_READY`)
       if (live) monitor = setInterval(() => {
         if (existsSync(emergency)) process.emit('SIGTERM')
       }, 1000)
@@ -397,7 +439,8 @@ async function runCli(args) {
       // guard's 90 s staleness covers that gap). From here a dead or hung supervisor goes stale.
       if (live) stopBeat()
       if (live) return await execute({ syntheticOnly: true, syntheticPolicy, target,
-        generationId: binding.generationId, startupDeadline: params.startupDeadline, deadline: params.deadline,
+        generationId: binding.generationId, startupDeadline, deadline,
+        ...(step5 && { setupDeadline, workerCeiling: params.startupDeadline, inventoryDrifted: controlHost.inventoryDrifted }),
         controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration,
         approvalTimeoutMs: 120_000 })
       await once(shutdown.signal, 'abort')
@@ -418,6 +461,10 @@ async function runCli(args) {
   }
   if (action === 'control-host') return await compose()
   if (action !== 'run') throw Error('action')
+  if (step5) {
+    const profileFlag = rest.indexOf('--profile')
+    if (profileFlag < 0 || rest[profileFlag + 1] !== 'step5') throw Error('profile')
+  }
   return await supervisorCli(rest, { compose })
 }
 
@@ -428,4 +475,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { startControlHost, certificateSigner, pilotTls, startSetupHeartbeat }
+module.exports = { startControlHost, certificateSigner, pilotTls, startSetupHeartbeat, runCli }

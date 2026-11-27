@@ -1,0 +1,154 @@
+﻿# Run with powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File <this> -Phase <phase>.
+# Prepare expects the pilot ca.pem, ca.key, server.pem and server.key in -TlsDirectory.
+param(
+    [Parameter(Mandatory)][ValidateSet('Prepare','Create','Run','Emergency','Guard')][string]$Phase,
+    [string]$TlsDirectory,
+    [string]$EnrollHost = 'cloud-ai-pilot-enroll.slipupclipz.com',
+    [string]$WorkerHost = 'cloud-ai-pilot.slipupclipz.com',
+    [string]$OpenSsl = 'openssl.exe'
+)
+$ErrorActionPreference = 'Stop'
+$dev = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'SlipUpClipzDev')
+$pilot = [IO.Path]::Combine($dev, 'cloud-ai-pilot-control')
+$run = [IO.Path]::Combine($pilot, 'step5')
+$paramsFile = [IO.Path]::Combine($run, 'params.json')
+$guardBeat = [IO.Path]::Combine($run, 'guard-heartbeat')
+$watchdog = [IO.Path]::Combine($dev, 'salad-pilot-watchdog-member.dpapi')
+$supervisor = [IO.Path]::Combine($PSScriptRoot, 'salad-step3-supervisor.cjs')
+$controlHost = [IO.Path]::Combine($PSScriptRoot, 'pilot-step5-control-host.cjs')
+$windowModule = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..', 'netlify', 'lib', 'cloud-ai', 'provider', 'log-attestation.cjs'))
+$groupTool = [IO.Path]::Combine($PSScriptRoot, 'salad-pilot-group.cjs')
+$code = 1
+
+function Assert-PrivateDirectory([string]$Path) {
+    # .NET instead of Get-Acl: the Security module failed to autoload in the operator console (HANDOFF).
+    $directory = Get-Item -LiteralPath $Path
+    $acl = ([IO.DirectoryInfo]::new($directory.FullName)).GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (!$directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
+            Where-Object { $_.IdentityReference.Value -ne $sid }).Length) { throw 'pilot ACL' }
+}
+function Test-GuardDeadline([long]$NowMs, [long]$GuardAtMs, [long]$ElapsedMs, [long]$BudgetMs) {
+    return $NowMs -ge $GuardAtMs -or $ElapsedMs -ge $BudgetMs
+}
+function Read-Params {
+    $p = [IO.File]::ReadAllText($paramsFile) | ConvertFrom-Json
+    if ($p.group -cnotmatch '^slipupclipz-cloud-desktop-synthetic-step5-[0-9a-f]{6}$' -or
+        $p.leaseId -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'params' }
+    return $p
+}
+function Get-GroupId {
+    $groupId = [IO.File]::ReadAllText([IO.Path]::Combine($run, 'group-id.txt')).Trim()
+    if ($groupId -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'group id' }
+    return $groupId
+}
+function Invoke-Supervisor([string]$Action, [string]$OutDir) {
+    $p = Read-Params
+    $groupId = Get-GroupId
+    if ($Action -eq 'run') { [void][IO.Directory]::CreateDirectory($OutDir) }
+    $arguments = @($Action,$p.group,$groupId,$p.leaseId,[string]$MaxMinutes,
+        ([IO.Path]::Combine($run, 'retirement-private.pem')),([IO.Path]::Combine($run, 'retirement-public.pem')),
+        $OutDir,'--watchdog-dpapi',$watchdog,'--profile','step5')
+    if ($Action -eq 'run') {
+        Assert-PrivateDirectory $p.tlsDir
+        $exe = (Get-Command $OpenSsl -CommandType Application | Select-Object -First 1).Source
+        & node $controlHost run $run $exe @arguments '--log-attested-synthetic' | Out-Host
+    } else {
+        & node $supervisor @arguments | Out-Host
+    }
+    return [int]$LASTEXITCODE
+}
+function Invoke-Emergency([string]$OutDir) {
+    try { [IO.File]::WriteAllText([IO.Path]::Combine($run, 'emergency-requested'), 'emergency') }
+    catch { Write-Host 'ALERT SALAD_STEP5_EMERGENCY_SIGNAL_UNAVAILABLE' }
+    return (Invoke-Supervisor 'emergency-stop' $OutDir)
+}
+
+try {
+    Assert-PrivateDirectory $pilot
+    if ($Phase -ne 'Prepare') { Assert-PrivateDirectory $run }
+    $MaxMinutes = & node -e 'process.stdout.write(String(require(process.argv[1]).step5Windows.hardCeilingMs / 60000))' $windowModule
+    if ($LASTEXITCODE -ne 0 -or !$MaxMinutes) { throw 'window configuration' }
+    switch ($Phase) {
+        'Prepare' {
+            if (!$TlsDirectory) { throw 'pilot TLS directory' }
+            Assert-PrivateDirectory $TlsDirectory
+            & node $controlHost prepare $run $TlsDirectory $EnrollHost $WorkerHost | Out-Host
+            $code = [int]$LASTEXITCODE
+        }
+        'Create' {
+            $p = Read-Params
+            $groupFile = [IO.Path]::Combine($run, 'group-id.txt')
+            if ([IO.File]::Exists($groupFile) -or [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $p.admissionExpiresAt) {
+                throw 'create window'
+            }
+            # Saved DPAPI records for the Salad management key and GHCR reader; only the two fresh
+            # Access service-token values are typed at masked prompts.
+            $out = & node $groupTool create $p.group $paramsFile '--profile' 'step5' '--reader-dpapi' `
+                ([IO.Path]::Combine($dev, 'ghcr-salad-pilot-reader.dpapi')) '--management-dpapi' `
+                ([IO.Path]::Combine($dev, 'salad-pilot-api-key.dpapi'))
+            $code = [int]$LASTEXITCODE
+            $out | Out-Host
+            $id = @($out | Where-Object { $_ -cmatch '^GROUP_ID [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' }) |
+                Select-Object -First 1
+            if ($id) { [IO.File]::WriteAllText($groupFile, $id.Substring(9)) }
+        }
+        'Run' {
+            $p = Read-Params
+            $null = Get-GroupId
+            # The CreateNew admission record fixes H before the guard or supervisor can start.
+            & node $controlHost admit $run | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw 'run admission' }
+            $guard = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
+                '-NoProfile','-ExecutionPolicy','RemoteSigned','-File',('"' + $PSCommandPath + '"'), '-Phase','Guard')
+            for ($check = 0; $check -lt 50 -and ![IO.File]::Exists($guardBeat); $check++) {
+                if ($guard.HasExited) { throw 'guard startup' }
+                Start-Sleep -Milliseconds 200
+            }
+            if (!$guard.HasExited -and [IO.File]::Exists($guardBeat)) {
+                Write-Host 'GUARD armed'
+                $code = Invoke-Supervisor 'run' ([IO.Path]::Combine($run, 'run'))
+                if ($code -eq 0) {
+                    Stop-Process -Id $guard.Id -ErrorAction SilentlyContinue
+                    Write-Host 'GUARD disarmed'
+                } else { Write-Host 'GUARD left armed' }
+            } else { throw 'guard startup' }
+        }
+        'Emergency' { $code = Invoke-Emergency ([IO.Path]::Combine($run, 'emergency')) }
+        'Guard' {
+            $armedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $admission = [IO.File]::ReadAllText([IO.Path]::Combine($run, 'run-admission.json')) | ConvertFrom-Json
+            $guardAtMs = [long]$admission.deadline
+            $budgetMs = $guardAtMs - $armedAt
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $beatFile = [IO.Path]::Combine($run, 'run', 'heartbeat')
+            $why = 'deadline'
+            [IO.File]::WriteAllText([IO.Path]::Combine($run, 'guard-armed-deadline'), [string]$guardAtMs)
+            while ($true) {
+                $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                # The absolute backstop wins even with a fresh heartbeat or a backwards wall-clock adjustment.
+                if (Test-GuardDeadline $nowMs $guardAtMs $clock.ElapsedMilliseconds $budgetMs) { break }
+                if ([IO.File]::Exists($beatFile)) {
+                    $beat = 0L
+                    if ([long]::TryParse([IO.File]::ReadAllText($beatFile).Trim(), [ref]$beat) -and ($nowMs - $beat) -gt 90000) {
+                        $why = 'stale-heartbeat'
+                        break
+                    }
+                } elseif (($nowMs - $armedAt) -gt 180000) {
+                    $why = 'no-heartbeat'
+                    break
+                }
+                [IO.File]::WriteAllText($guardBeat, 'armed')
+                Start-Sleep -Milliseconds ([int][Math]::Max(1, [Math]::Min(10000, $budgetMs - $clock.ElapsedMilliseconds)))
+            }
+            $code = Invoke-Emergency ([IO.Path]::Combine($run, 'guard'))
+            [IO.File]::WriteAllText([IO.Path]::Combine($run, 'guard-result.txt'), ('guard reason {0} exit {1}' -f $why,$code))
+        }
+    }
+} catch {
+    $code = 1
+    Write-Host 'FAIL SALAD_STEP5_LAUNCHER'
+}
+Write-Host ('SALAD_STEP5_PHASE {0} exit={1}' -f $Phase,$code)
+exit $code

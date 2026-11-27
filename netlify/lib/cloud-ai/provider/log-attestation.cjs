@@ -15,6 +15,23 @@ const invalid = () => Error('log_attestation_denied')
 // Step 4 runs slim v3 (enrollment layer from repo: retry, check codes, 540 s ceiling client), derived by derive_salad_enrollment_slim_oci.py from v4
 // (sha256:87da91fe..., kept as the full AI image). Live attempt 2 hit the startup deadline while the 7.5 GB v4 pulled.
 const step4Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:60b531002fb6f860a72dd1be9aef7160d727e2de9a8c2bbedbe4120bb2c41372'
+// T3 replaces this sentinel with the reviewed Step 5 image digest.
+const STEP5_IMAGE_DIGEST_PLACEHOLDER = '0'.repeat(64)
+const step5Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + STEP5_IMAGE_DIGEST_PLACEHOLDER
+const runningAnchorMode = 'running-anchor'
+const step5Windows = Object.freeze({
+  admissionMs: 30 * 60_000, hardCeilingMs: 25 * 60_000, attestationMs: 5 * 60_000,
+  runTailMs: 2 * 60_000, workerCeilingMs: 55 * 60_000, setupMs: 3 * 60_000,
+})
+
+function step5Admission(params, at) {
+  if (!Number.isSafeInteger(at) || !Number.isSafeInteger(params?.preparedAt) ||
+      params.admissionExpiresAt !== params.preparedAt + step5Windows.admissionMs ||
+      params.startupDeadline !== params.preparedAt + step5Windows.workerCeilingMs ||
+      at < params.preparedAt || at >= params.admissionExpiresAt) throw invalid()
+  return { admittedAt: at, deadline: at + step5Windows.hardCeilingMs }
+}
+
 const step4TokenNames = Object.freeze(['TUNNEL_SERVICE_TOKEN_ID', 'TUNNEL_SERVICE_TOKEN_SECRET'])
 const tokenValue = /^[\x21-\x7e]{1,512}$/
 const hostname = /^(?=.{1,63}\.slipupclipz\.com$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.slipupclipz\.com$/
@@ -67,7 +84,9 @@ function matchesLogPilot(record, target, leaseId) {
     record.organization_name === target.organization && record.project_name === target.project &&
     target.gpuClass === gpu3090 && Array.isArray(target.command) && target.command.length > 0 &&
     ['startup_probe', 'readiness_probe', 'liveness_probe'].every(name => target[name]?.exec?.command?.length) &&
-    (target.profile === 'step4' || target.image === step4Image
+    (target.profile === 'step5'
+      ? target.windowMode === runningAnchorMode && matchesStep4Environment(env, target, leaseId)
+      : target.profile === 'step4' || target.image === step4Image
       ? target.image === step4Image && matchesStep4Environment(env, target, leaseId) :
       isDeepStrictEqual(env, { SLIPUP_PILOT_LEASE: leaseId })) &&
     matchesSaladGroup({ ...record, container: { ...record.container, environment_variables: {} } }, target)
@@ -91,7 +110,7 @@ function textAttestation(value) {
   } catch { return false }
 }
 
-function createLogObservation({ group, leaseId, start, startupDeadline, monotonic }) {
+function createLogObservation({ group, leaseId, start, startupDeadline, monotonic, windowMode }) {
   let first
   return (items, running) => {
     const events = new Map()
@@ -110,12 +129,15 @@ function createLogObservation({ group, leaseId, start, startupDeadline, monotoni
           labels.instance_id !== running.instanceId || labels.machine_id !== running.machineId) throw invalid()
       const time = timestamp(item.time)
       const received = timestamp(item.receive_time)
-      if (time < BigInt(start) * 1_000_000n || time > BigInt(startupDeadline) * 1_000_000n || received < time) throw invalid()
+      if (time < BigInt(start) * 1_000_000n || time > BigInt(startupDeadline) * 1_000_000n || received < time ||
+          (windowMode === runningAnchorMode && received > BigInt(startupDeadline) * 1_000_000n)) throw invalid()
       const hash = createHash('sha256').update(JSON.stringify([keySha256, payload.lease, payload.v])).digest('hex')
       const id = JSON.stringify([String(time), String(received), Object.entries(labels).sort(), hash])
       events.set(id, keySha256)
     }
-    if (events.size > 1 || (first && !events.has(first.id))) throw invalid()
+    if (windowMode === runningAnchorMode) {
+      if (new Set(events.values()).size > 1 || (first && !events.has(first.id))) throw invalid()
+    } else if (events.size > 1 || (first && !events.has(first.id))) throw invalid()
     if (events.size === 0) return null
     const [[id, keySha256]] = events
     first ??= { id, at: monotonic() }
@@ -184,4 +206,4 @@ async function requireOperator({ binding, group, keySha256, output, prompt = ter
 }
 
 module.exports = { mode, assertSyntheticMode, singleRunning, matchesLogPilot, createLogObservation, readLogItems,
-  requireOperator, step4Image, step4Environment, step4TokenNames, tokenValue, tokenHash }
+  requireOperator, runningAnchorMode, step5Windows, step5Admission, step5Image, step4Image, step4Environment, step4TokenNames, tokenValue, tokenHash }

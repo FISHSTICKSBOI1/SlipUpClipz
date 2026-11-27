@@ -1,6 +1,7 @@
 'use strict'
 
 const { createHash, createPublicKey, X509Certificate } = require('node:crypto')
+const { matchesLogPilot, singleRunning, runningAnchorMode } = require('./log-attestation.cjs')
 const { createPilotEnrollment } = require('./pilot-enrollment.cjs')
 
 const PATH = '/internal/cloud-ai/pilot/enrollment/'
@@ -30,9 +31,19 @@ function createPilotEnrollmentRoute({binding, reader, readInventory, target, syn
     throw Error('pilot_enrollment_configuration')
   }
   const {organization, project, groupId, instanceId, leaseId, generationId, deadline} = binding
+  const step5 = target?.profile === 'step5' && target.windowMode === runningAnchorMode
+  const { attestationCutoff = 0, runDeadline = 0 } = step5 ? binding : {}
+  const enrollmentDeadline = step5 ? Math.min(deadline, attestationCutoff, runDeadline) : deadline
+  async function checkPair(signal) {
+    const snapshot = await readInventory({signal})
+    const running = singleRunning(snapshot)
+    if (!matchesLogPilot(snapshot.record, target, leaseId) || running?.instanceId !== instanceId ||
+        running.machineId !== binding.machineId || now() >= enrollmentDeadline) throw Error()
+    signal.throwIfAborted()
+  }
   const proofBinding = Object.freeze({organization, project, groupId, instanceId, leaseId, generationId, deadline})
   const complete = createPilotEnrollment({binding:proofBinding, consume, now, enrollmentMode:MODE,
-    logAttestation:{syntheticPolicy, syntheticOnly, target, readInventory,
+    logAttestation:{syntheticPolicy, syntheticOnly, target, readInventory, attestationCutoff, runDeadline,
       readAttestation:(input, options) => reader.readAttestation(input, options)},
     async issue(grant, {signal}) {
       // The signer receives only the public key and its absolute validity ceiling.
@@ -48,6 +59,7 @@ function createPilotEnrollmentRoute({binding, reader, readInventory, target, syn
       if (Buffer.byteLength(JSON.stringify(result)) > MAX_REPLY) throw Error()
       signal.throwIfAborted()
       // The pilot registry calls migration 011's register_worker_certificate.
+      if (step5) await checkPair(signal)
       await workers.enroll({generationId, certificate, secretRef, expiresAt}, {signal})
       return result
     },
@@ -103,10 +115,11 @@ function createPilotEnrollmentRoute({binding, reader, readInventory, target, syn
         return
       }
       requests.set(keySha256, attempts + 1)
-      if (at >= deadline || abort.signal.aborted) throw Error()
+      if (at >= enrollmentDeadline || abort.signal.aborted) throw Error()
       if (challenge) {
         const permit = await reader.releaseChallenge({binding:proofBinding, keySha256}, {signal:abort.signal})
-        if (!permit || !uuid.test(permit.evidence) || !noncePattern.test(permit.nonce) || now() >= deadline) throw Error()
+        if (!permit || !uuid.test(permit.evidence) || !noncePattern.test(permit.nonce) || now() >= enrollmentDeadline) throw Error()
+        if (step5) await checkPair(abort.signal)
         if (!abort.signal.aborted) reply(200, {nonce:permit.nonce, attestationId:permit.evidence, binding:proofBinding})
       } else {
         reply(200, await complete(input, abort.signal))

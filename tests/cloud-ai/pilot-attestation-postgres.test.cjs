@@ -19,7 +19,7 @@ const bin = process.env.SLIPUP_CLOUD_TEST_PG_BIN
 const hash = value => createHash('sha256').update(value).digest('hex')
 
 test('disposable PostgreSQL gates synthetic permits, consumes once, and fences issued generations',
-  { skip: bin === undefined, timeout: 90_000 }, async () => {
+  { skip: bin === undefined, timeout: 90_000 }, async t => {
     const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
     const { pilotMigrationFiles } = require('../../netlify/lib/cloud-ai/pg/migrate.cjs')
     const root = mkdtempSync(join(realpathSync(tmpdir()), 'slipup-log-attestation-test-'))
@@ -79,7 +79,8 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
         BEGIN; SET LOCAL ROLE cloud_ai_migrator;
         CREATE TABLE cloud_ai.pilot_migration_history (version text PRIMARY KEY, sha256 text NOT NULL)`)
       const migrations = pilotMigrationFiles()
-      assert.match(migrations.at(-1).version, /011_pilot_enrollment_hardening\.sql$/)
+      assert.match(migrations.at(-2).version, /011_pilot_enrollment_hardening\.sql$/)
+      assert.match(migrations.at(-1).version, /012_pilot_running_anchor\.sql$/)
       for (const { version, sql, checksum } of migrations) {
         assert.equal(checksum, hash(sql))
         await setup.query(sql)
@@ -271,6 +272,73 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
       assert.equal(await consume({ binding: legacy, keySha256, nonceSha256: hash(legacyNonce),
         evidenceSha256: hash('legacy identity proof'), validUntil: Date.now() + 30_000 }), true)
       assert.ok(await workers.lookup(await insertCertificate(legacy.deadline, wrongCert, legacy.generationId)))
+      await t.test('Step 5 anchor is one-shot and serialized with close, with DB permit and certificate bounds', async () => {
+        const windows = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs').step5Windows
+        async function reserve() {
+          const run = await activate()
+          run.deadline = Date.now() + windows.hardCeilingMs
+          await setup.query('UPDATE cloud_ai.shared_gpu SET state=$1', [{ spent: {}, disabled: false,
+            lease: { id: run.leaseId, phase: 'initializing', deadline: run.deadline, startupDeadline: run.deadline },
+            saladPilot: { consumed: false, binding: run } }])
+          assert.equal(await control.reserveRunningAnchor(run), true)
+          return run
+        }
+        const claim = () => setup.query("UPDATE cloud_ai.shared_gpu SET state=jsonb_set(state,'{saladPilot,consumed}','true')")
+        const sight = run => ({ start: Date.now() - 1_000, at: Date.now(), monotonicAt: 12345.67,
+          instanceId: run.instanceId, machineId: run.machineId })
+        const run = await reserve()
+        const cert = certificate('anchored')
+        const approval = { binding: run, keySha256: keyDigest(cert) }
+        assert.equal(await control.latchRunningAnchor(run, sight(run)), null)
+        await claim()
+        await register(run)
+        assert.equal(await control.approve(approval), false)
+        const observed = sight(run)
+        const attempts = await Promise.all([control.latchRunningAnchor(run, observed),
+          control.latchRunningAnchor(run, { ...observed, machineId: 'other-machine' })])
+        assert.equal(attempts.filter(Boolean).length, 1)
+        const { attestationCutoff, runDeadline } = attempts.find(Boolean)
+        assert.equal(attestationCutoff, observed.at + windows.attestationMs)
+        assert.equal(runDeadline, Math.floor((attestationCutoff + windows.runTailMs) / 1000) * 1000)
+        const winningMachine = attempts[0] ? run.machineId : 'other-machine'
+        const { rows: [anchor] } = await setup.query(`SELECT start_requested_at,running_at,running_monotonic,
+          running_instance,running_machine FROM cloud_ai.pilot_log_enrollment_runs WHERE lease_id=$1`, [run.leaseId])
+        assert.deepEqual(anchor, { start_requested_at: String(observed.start), running_at: String(observed.at),
+          running_monotonic: observed.monotonicAt, running_instance: run.instanceId, running_machine: winningMachine })
+        assert.equal(await control.approve({ ...approval, binding: { ...run, machineId: 'wrong-machine' } }), false)
+        approval.binding = { ...run, machineId: winningMachine }
+        // Move A near the current time in the disposable DB to exercise permit clamping without a five-minute wait.
+        const cutoff = Date.now() + 20_000
+        await setup.query('UPDATE cloud_ai.pilot_log_enrollment_runs SET attestation_cutoff=$1 WHERE lease_id=$2',
+          [cutoff, run.leaseId])
+        assert.equal(await control.approve(approval), true)
+        const permit = await reader.readAttestation(approval)
+        assert.equal(permit.expiresAt, cutoff)
+        const { rows: [storedPermit] } = await setup.query(
+          'SELECT expires_at FROM cloud_ai.pilot_enrollment_permits WHERE lease_id=$1', [run.leaseId])
+        assert.equal(storedPermit.expires_at.getTime(), cutoff)
+        const { evidence, nonce } = await reader.releaseChallenge(approval)
+        const redeem = { ...approval, nonceSha256: hash(nonce), evidenceSha256: hash(evidence), validUntil: cutoff }
+        assert.equal(await consume(redeem), true)
+        await assert.rejects(insertCertificate(runDeadline + 1, cert, run.generationId), /pilot log certificate denied/)
+        // Isolate the A fence while the already-issued, consumed permit still has time left.
+        await setup.query('UPDATE cloud_ai.pilot_log_enrollment_runs SET attestation_cutoff=$1 WHERE lease_id=$2',
+          [Date.now() - 1, run.leaseId])
+        assert.equal(await consume(redeem), false)
+        assert.equal(await control.approve(approval), false)
+        await assert.rejects(insertCertificate(runDeadline, cert, run.generationId), /pilot log certificate denied/)
+        await setup.query('UPDATE cloud_ai.pilot_log_enrollment_runs SET attestation_cutoff=$1 WHERE lease_id=$2',
+          [cutoff, run.leaseId])
+        assert.equal(await insertCertificate(runDeadline, cert, run.generationId), hash(cert.raw))
+
+        const racing = await reserve()
+        await claim()
+        await Promise.all([control.close(racing, false), control.latchRunningAnchor(racing, sight(racing))])
+        assert.equal(await control.latchRunningAnchor(racing, sight(racing)), null)
+        const { rows: [closed] } = await setup.query(
+          'SELECT closed_at FROM cloud_ai.pilot_log_enrollment_runs WHERE lease_id=$1', [racing.leaseId])
+        assert.ok(closed.closed_at)
+      })
     } finally {
       await Promise.allSettled(clients.map(client => client.end()))
       // Match shared-gpu-postgres.test.cjs: a fast stop and retried removal so Windows file locks
