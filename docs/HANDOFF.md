@@ -801,3 +801,32 @@ The building blocks are done, but the **control-host composition** for a live ru
   Operator workaround without code changes: have both token values ready and paste each as a single line within about 1 min of `GUARD armed`.
 - **Codex usage:** one medium-effort read-only diagnosis; the owner reported 13% weekly remaining before it.
 - **Next exact action:** owner decision on the fix above, then one review round. No GPU run without approval.
+
+## Fix for the attempt 3 setup-heartbeat failure (2026-11-26, owner-approved; no GPU run)
+
+- **Change (Claude):** `6a2b49e4`, plus Codex review corrections in `2da2531e`.
+  - **Setup heartbeat:** during live setup, the control host writes `run/heartbeat` itself, in the supervisor's ms format, through the token prompts and host boot. The guard's existing **90 s stale** rule then watches setup instead of the 180 s first-heartbeat rule.
+    - It **stops at the startup deadline**, so a stalled prompt or boot goes stale and the guard retires the group.
+    - It is **stopped before the supervisor takes over**, so it never covers Start, supervision or host cleanup. The supervisor's own beat follows its remote preflight, well inside 90 s.
+    - It refuses to write through a hard link or non-regular file.
+  - **Rechecks:** the emergency marker and startup deadline are rechecked right after token input, so a guard that fired during typing skips host boot.
+  - **Reason codes:** setup failures print `FAIL SALAD_STEP4 stage=setup http=0 reason=<enum>` (`TOKEN_INPUT | EMERGENCY | INTERRUPTED | RUN_BINDING | SALAD_CONFIG | CONTROL_HOST | SUPERVISOR_CONFIG | OTHER`). The line never carries messages, paths, tokens or hashes.
+  - **Cleanup:** a failure in `controlHost.stop()` no longer masks the original reason.
+  - **Unchanged:** guard thresholds, startup and run windows, the 30 s fingerprint approval, certificate revocation, and the retirement paths.
+- **Codex review (one round, medium, read-only):**
+  - **P1 (beat ran past hand-off) and P2 (no deadline cap): fixed.**
+  - **P3 link-write: fixed.**
+  - **P3 rollback masking inside `startControlHost`:** left as is. It is still reported as `reason=CONTROL_HOST`.
+  - **P3 test gaps:** partly covered by the deadline-cap and link tests. Live hand-off is covered by code structure, not by an end-to-end test.
+  - Codex reported no path for secrets to leak.
+- **Tests (Claude):** new `tests/cloud-ai/step4-setup-heartbeat.test.cjs`, 7 tests:
+  - beat format and interval
+  - stop at the deadline
+  - link refusal
+  - swallowed write errors
+  - real-file parse
+  - setup-reason tagging
+  - a sanitized failure line with hostile error text
+  
+  Full `npm run test:cloud` with PostgreSQL 17 and OpenSSL: **277/277, 0 skipped**.
+- **Next exact action:** owner approval for step 4 attempt 4 with the slim image and the same labeled-window sequence. Revoke the attempt 3 Access token and mint a fresh one for it.
