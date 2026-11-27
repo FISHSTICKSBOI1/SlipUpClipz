@@ -1313,3 +1313,38 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Tests (Claude-run):** full `npm run test:cloud` with PostgreSQL 17, OpenSSL and `SLIPUP_TEST_PYTHON` = 3.11: **334/334, 0 skipped**, including the label-less real-mTLS loopback e2e. Codex's sandbox could not run Python 3.11, so Claude ran it.
 - **Deferred:** the Create timeout handling.
 - **Next exact action:** owner approval for step 5 attempt 2 with the same image and windows. The first-digest pending should not recur, because v5 is already validated by Salad.
+
+## Step 5 attempt 2: false compromise alert from Salad log timestamp skew (2026-11-27)
+
+- **Pre-checks:**
+  - Fresh connector at 01:03:58; Access token PASS.
+  - Prepare: 01:05:32 (admission until 01:35:32).
+  - **Create printed `GROUP_ID` this time**; the group was stopped about 30 s after Create (v5 already validated).
+  - Claude's full configuration check passed before Start.
+- **Timeline** (evidence + worker Salad logs; instance `34637ca4…`, machine `dee84a34…`):
+
+  | Time | Event |
+  |---|---|
+  | 01:06:48 | Run admission; H = 01:31:48 |
+  | 01:07:14 | Start |
+  | 01:07:30 → 01:28:31 | deploying: **a 21 min download** (attempt 1 took 15) |
+  | **01:28:31** | first `running`; **R latched correctly** (`runningAnchor` in evidence). R + 5 min > H, so **A = D = H = 01:31:48**, leaving only 3.3 min |
+  | **01:28:32** | `reason=poll`, then `ALERT ATTESTATION_COMPROMISED`, `FAIL SALAD_STEP5 stage=poll http=0`; stopped 01:28:33; retired 01:28:54 |
+- **Root cause (Claude, verified against the raw records):**
+  - Salad stamped all four worker records with a `receive_time` **before** their event `time`, by 0.6–1.1 s. **The fingerprint event:** time `09:28:30.686572Z`, receive_time `09:28:29.5658304Z`, so **−1121 ms**. The GPU node's clock ran ahead of Salad's log collector.
+  - `createLogObservation` (`log-attestation.cjs:132`) requires `receive_time >= time` and threw `log_attestation_denied`.
+  - Before approval this is not mapped to drift, so it surfaced as the generic `poll` stage. `poll` counts as compromised, hence the ALERT.
+  - **Not** an API timeout (http=0), **not** a DB error, and **not** an anchor problem (the latch succeeded). **Not** a real attestation inconsistency either: one instance and machine, one fingerprint, the correct lease.
+  - In step 4 attempts 6–7 and step 5 attempt 1, receive_time was about 1 s **after** time, so this check never fired before.
+- **Second finding:** the download took **21 min against H = 25 min**, leaving only 3.3 min for evidence, approval, enrollment and the job (attempt 1 needed about 3 min from R to `generated`). A slower pull could leave no window at all.
+- **Cleanup:**
+  - Group **404** (Claude-confirmed); only the three older groups remain.
+  - The guard fired `stale-heartbeat` after the supervisor exited, then exited; no leftover processes.
+  - No `REVOCATION_UNCONFIRMED`. No enrollment occurred and no result was stored (`step5-media` empty).
+  - Archived to `step5-attempt2/`; private PEM deleted.
+  - **Cost:** about 2 s Running, effectively $0.00 (download unbilled).
+- **Proposed fixes (owner decisions; Codex to implement):**
+  1. **Bounded skew tolerance** in `createLogObservation`: accept `receive_time >= time − K` with a small fixed K (for example 5 s) instead of strict ordering. Every other check stays unchanged: event time in [S, A], receive_time no later than A, labels, lease, one fingerprint, completeness. This applies to step 4 and step 5. It is a bounded relaxation of a timestamp sanity check, not of identity, freshness or approval.
+  2. **Classification:** a log-evidence rejection before approval is a non-compromise attestation failure (FAIL without the ALERT), while real drift keeps the ALERT. Optional, owner's call.
+  3. **Raise H** from 25 to about 35 min so a 15–21+ min unbilled pull still leaves the 5 + 2 min window. This only lengthens the unbilled pull budget; billing starts at Running and A/D stay anchored at R.
+- **Next exact action:** the owner decides on 1–3. No image rebuild is needed; these are control-host changes.
