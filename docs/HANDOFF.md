@@ -1362,3 +1362,80 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Tests (Claude-run):** full `npm run test:cloud` with PostgreSQL 17, OpenSSL and Python 3.11: **338/338, 0 skipped**. These include the −1121 ms skew being accepted, −5001 ms being rejected, the result proof with skew, pre-approval rejection without an ALERT, and post-approval and inventory drift still raising the ALERT.
 - **Image:** control-host only, so image v5 stays valid and nothing was rebuilt.
 - **Next exact action:** owner approval for step 5 attempt 3.
+
+## Step 5 attempt 3: generation succeeded; the result proof was REJECTED (cross-clock check) (2026-11-27, 01:45–02:01)
+
+- **Pre-checks:**
+  - Fresh connector at 01:41:45; Access token PASS.
+  - Prepare: 01:42:45.
+  - Create printed `GROUP_ID`; stopped at 01:43:17.
+  - Claude's full configuration check passed.
+- **Timeline** (evidence + worker Salad logs; instance `a55e497f…`, machine `c64f8449…` throughout):
+
+  | Time | Event |
+  |---|---|
+  | 01:45:01 | Admission; **H = 02:20:01** (35 min) |
+  | 01:45:29 | Start |
+  | 01:45:46 → 01:53:46 | deploying: an **8 min download** (attempt 1 took 15, attempt 2 took 21) |
+  | **01:53:46** | R; A = 01:58:46; D = 02:00:46 |
+  | 01:53:33 | `forwarders_ready` and the fingerprint |
+  | 01:54:56 / 01:54:58 | **`enrolled`** / **`mtls_accepted` TLSv1.3** |
+  | 01:55:00 | **`assigned`** |
+  | 01:55:29 | **`generated` gen_seconds=27.599, duration_s=1.44** |
+  | **01:55:35** | **`job_failed code=upload_failed`** |
+  | 02:00:46 | Supervisor: `FAIL SALAD_STEP5 stage=no-verified-result http=0` (no ALERT); stopped 02:00:47; retired 02:01:10 |
+- **What changed since attempt 2:**
+  - the skew fix worked: evidence was accepted with receive_time **+3.5 to +5.4 s** after the event time;
+  - the operator approval and enrollment worked;
+  - the result was **rejected** about 6 s after generation (once the `generated` line became visible in Salad), instead of staying pending until D, so the stream-label fix worked.
+- **Root cause (Claude, from the code and this evidence; the exact branch is NOT confirmed):**
+  - `processExit` (`netlify/lib/cloud-ai/provider/step5-job.cjs`) `throw denied()`s on several checks. The route returns an error, the worker raises `ValueError('status')`, and that becomes `upload_failed`.
+  - The two checks consistent with this evidence both compare a **Salad clock with the Windows control-host clock**:
+    - (a) `status.gen_seconds*1000 > generatedAt − referenceAt + 1000`: `generatedAt` is the Salad **event** time, `referenceAt` the **control host** time, with only **1 s** of tolerance (owner decision). If the node event clock is about 1 s or more behind the host clock, this fails for an honest 27.6 s generation.
+    - (b) `receivedAt > end`: Salad **receive** time compared with the control host's `now()`. If the collector clock is ahead of the host, this fails.
+  - Live evidence shows Salad's node and collector clocks differ by **−1.1 s (attempt 2) to +5.4 s (attempt 3)**, so 1 s cross-clock tolerances are not reliable.
+  - The denial reason is not logged, so which branch fired cannot be distinguished.
+- **Retirement and cleanup (Claude-verified):**
+  - Group **404**; only the three older groups remain.
+  - No `ALERT` or `REVOCATION_UNCONFIRMED`, so the closing invalidation was confirmed. The credential was issued at about 01:54:56 and capped at D = 02:00:46.
+  - Receipt `workerGeneration=null`; no result stored (`step5-media` empty).
+  - The guard fired `stale-heartbeat` after the supervisor exited, then exited. No leftover guard, control-host or PostgreSQL processes.
+  - **The Cloudflare connector was stopped** (no `cloudflared` running).
+  - Archived to `step5-attempt3/` (container log and transcript); **no `retirement-private.pem` remains** anywhere under `cloud-ai-pilot-control`.
+- **Cost:** about 7.0 min Running, roughly $0.023. Step 5 total so far: attempt 1 (about 7 min) + attempt 2 (about 0) + attempt 3 (about 7 min) = **about $0.05**.
+
+## RESUME HERE (state as of 2026-11-27 02:05; owner returns in about 10 h)
+
+**Nothing is running:** no Salad group except the three older stopped ones, no connector, no guard, and no control host. No GPU run may start without owner approval. No Codex work was spent after attempt 3.
+
+**Proven live so far:**
+- step 4 enrollment and mTLS (attempt 7);
+- step 5: running-anchored windows; 8–21 min pulls inside H = 35 min; log evidence with the skew tolerance; operator approval; enrollment and mTLS; job assignment; the pinned reference download; **Qwen generation on the RTX 3090 (about 27.6 s including model load, 1.4–1.9 s of synthetic audio)**.
+
+**Remaining blocker:** the step 5 result proof (`processExit`) uses cross-clock comparisons with tolerances of 1 s or less.
+
+**Exact next steps:**
+1. **Owner decision:** fix `processExit` so that no check compares a Salad clock against the control-host clock with a 1 s or tighter tolerance. Proposed (Codex, low/medium effort, control host only, no image rebuild):
+   - **Generation-time check:** compare `gen_seconds` within **one clock domain**, using the worker's own `assigned` and `generated` Salad event times (both on the node clock). That means requiring `generated.time − assigned.time ≥ gen_seconds − 1 s`, instead of mixing in the host's `referenceAt`; or else apply the same bounded 5 s skew constant.
+   - **`receivedAt > end`:** apply the existing 5 s `logReceiveSkewMs`, or drop it in favour of `receivedAt < D` with the skew constant.
+   - **Diagnostics:** add a **fixed-enum denial reason** returned to the worker and logged, for example `exit_time_order`, `exit_receive_late`, `exit_gen_time`, `exit_labels`, `exit_duration`, so the next failure is self-explaining.
+   - **Tests:** with live-shaped skews of −1.1 s and +5.4 s, and the attempt 3 values (assigned 01:55:00, generated 01:55:29, gen 27.599 s).
+   - The owner kept the 1 s tolerance earlier; the attempt 3 evidence suggests revisiting it.
+2. Claude reviews it and runs the full suite: `npm run test:cloud` with `SLIPUP_CLOUD_TEST_PG_BIN="C:\Program Files\PostgreSQL\17\bin"`, `CLOUD_AI_TEST_OPENSSL="C:\Program Files\Git\usr\bin\openssl.exe"` and **`SLIPUP_TEST_PYTHON` = Python 3.11** (`py -3.11`). The last result was 338/338, 0 skipped.
+3. Step 5 attempt 4, with owner approval, using the same procedure:
+   1. fresh connector (start it at most about 7 min before Run, since H is 35 min and the connector lasts 45);
+   2. revoke and remint the Access token;
+   3. token check (502/403);
+   4. Prepare (`Invoke-SaladStep5.ps1 -Phase Prepare -TlsDirectory …\step4-tls`);
+   5. Create, with Claude watching Salad by name. If `GROUP_ID` is missing, record it from an exact-name read; the Create timeout fix is still deferred;
+   6. Claude's full configuration check;
+   7. Run with approval.
+   
+   Success means PASS with `verified-result`, plus the worker lines `assigned`/`generated`/`uploaded` and the stored `step5-media` result and receipt.
+
+**Key paths and state:**
+- Step 5 image v5: `sha256:7f9cb21c7549135ed83423fde12dc2b8a21d89a9616ed335b4bf55c999e68fd5` (pushed, private, pinned).
+- The pilot TLS in `%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step4-tls` is valid until Dec 3.
+- Window wrappers live in Claude's session scratchpad and will need recreating in a new session: `Step1-Connector.ps1`, `Test-PilotAccessToken.ps1`, `Step5-Create.ps1`, `Step5-Run.ps1`. Each sets a window title and calls the repo launchers; the token check writes non-secret results to a file.
+- **Deferred:** Create-timeout handling; bracketed-paste handling in the masked prompt; the optional server-side mTLS acknowledgement; and removing the Codex sandbox leftovers in the main `SlipUpClipz` checkout (`.codex-step4-approval-snapshot\`, `step4-work-*` and similar work-copy folders, and the `.patch` files), on the owner's go-ahead.
+- **Codex usage:** a large share was used on step 5 (design, adversarial review, T1, T2, T3, plus three fix tasks); the current allowance is not visible to Claude, so the owner should check it before the next task.

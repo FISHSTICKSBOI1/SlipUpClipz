@@ -1,0 +1,9 @@
+1:53:33 AM rcv-time 3874ms inst=a55e497f mach=c64f8449 {"independent_execution_fencing_verified":false,"instance_compute_inventory_available":true,"non_root":true,"purpose":"host_preflight_only","cgroup_root_writable_by_probe
+1:53:33 AM rcv-time 3870ms inst=a55e497f mach=c64f8449 {"salad_identity":{"error":"imds_fetch_failed_http_500"}}
+1:53:33 AM rcv-time 5377ms inst=a55e497f mach=c64f8449 {"rehearsal":"forwarders_ready"}
+1:53:33 AM rcv-time 5371ms inst=a55e497f mach=c64f8449 {"lease":"0fd4e068-019a-405d-8ef5-a6e9a13483f7","slipup_enrollment_key":"<long>","v":1}
+1:54:56 AM rcv-time 4035ms inst=a55e497f mach=c64f8449 {"rehearsal":"enrolled"}
+1:54:58 AM rcv-time 4963ms inst=a55e497f mach=c64f8449 {"rehearsal":"mtls_accepted","tls":"TLSv1.3"}
+1:55:00 AM rcv-time 4645ms inst=a55e497f mach=c64f8449 {"rehearsal":"assigned"}
+1:55:29 AM rcv-time 5373ms inst=a55e497f mach=c64f8449 {"rehearsal":"generated","duration_s":1.44,"gen_seconds":27.599}
+1:55:35 AM rcv-time 3486ms inst=a55e497f mach=c64f8449 {"code":"upload_failed","rehearsal":"job_failed"}
