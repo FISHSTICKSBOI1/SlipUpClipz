@@ -1127,3 +1127,33 @@ The building blocks are done, but the **control-host composition** for a live ru
   - `-Phase Push` → `slim-v3-oci`.
 - **Full `npm run test:cloud`** with PostgreSQL 17 and OpenSSL, with the v3 pin: **305/305, 0 skipped**.
 - **Next exact action:** owner approval for live attempt 7. Success must be confirmed from the worker's `enrolled`/`mtls_accepted` log lines, not only from PASS.
+
+## Step 4 live rehearsal, attempt 7 (slim v3): **PASS: live enrollment and mTLS proven** (2026-11-26)
+
+- **Pre-checks:**
+  - Connector from 22:30; fresh Access token PASS (502 with it, 403 without).
+  - Prepare: 22:31:39.
+  - Create: stopped and matched about 27 s after Create.
+- **Run:**
+  - Start at 22:34:05; first instance 22:34:22; running 22:35:37.
+  - The operator approval succeeded.
+  - The supervisor ended with `reason=credential-expired` (natural expiry of the 540 s credential); stopped 22:46:32; retired 22:46:53.
+  - Printed `PASS SALAD_STEP4_LOG_ATTESTED_SYNTHETIC`, `GUARD disarmed`, `Run exit=0`.
+- **Independent verification (Claude, from the worker's own Salad log lines; the same instance `ae3e2830…` and machine `c9f6eabf…` on every line):**
+  - 22:35:33 `forwarders_ready` and the fingerprint.
+  - **22:37:15 `{"rehearsal":"enrolled"}`**: the worker received the issued certificate and validated generation, expiry (within its 600 s bound) and PEMs.
+  - **22:37:16 `{"rehearsal":"mtls_accepted","tls":"TLSv1.3"}`**: a completed mutual-TLS handshake through the Cloudflare tunnel to the worker listener, which requires a verified client certificate.
+  - That is authenticated transport at handshake level. **No application request is sent in step 4**; that is step 5.
+  - The supervisor recorded the certificate's expiry and observed it at the next poll after about 22:46:15, matching issuance at about 22:37:15 + 540 s.
+  - No compromise alert and no `REVOCATION_UNCONFIRMED`, so closing invalidation of the generation was confirmed. The credential had already expired naturally.
+  - Receipt `workerGeneration=null`, the lifecycle worker field, which is separate from certificate registration.
+  - **Group 404** confirmed independently; only the three older stopped groups remain.
+  - The guard was disarmed by the launcher (no `emergency-requested` or `guard-result.txt`). No leftover guard, control-host or PostgreSQL processes.
+  - Archived to `step4-attempt7/` with the container log and transcript; private PEM deleted.
+- **GPU cost:**
+  - This run: **10.9 min Running = about $0.036** at $0.200/h (12.2 min from instance appearance to stop, about $0.041, if deploying time were billed; Salad bills Running only).
+  - Session live attempts 4–7 combined: about 27 min Running, **about $0.09**. Attempts 1–3 never ran.
+  - The owner should confirm against the Salad balance.
+- **Milestone:** worker enrollment via log attestation with mandatory operator approval, a short-lived credential and a live mTLS handshake through Access is **proven live for the synthetic pilot**. The production gates (IMDS identity, isolation, GPU-memory cleanup) are unchanged.
+- **Next milestone prepared:** `docs/CLOUD_AI_STEP5_SYNTHETIC_GENERATION_PLAN.md` covers end-to-end synthetic voice generation: reused components, Codex work items, owner decisions A–C, and the sequence. The main decision is the startup window for the 7.6 GB model image.
+- **Next exact action:** the owner decides plan items A–C. No implementation, build or GPU run until then.
