@@ -1490,3 +1490,20 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Next exact action:** owner approval for step 5 attempt 4 (image v5, the procedure in RESUME HERE).
   - **Optional:** start the Windows Time service first to narrow cross-clock margins.
   - **Success** means PASS `verified-result`, the worker's `uploaded` line, and `step5-media/result.wav` + `receipt.json` saved locally for listening.
+
+## Step 5 attempt 4: stopped at preflight before Start (2026-11-27 15:14; $0)
+
+- **Access token:** three STEP 2 checks returned **401 with the token** (the credentials were not recognised, so likely a revoked or stale pair). The owner created a brand-new token and updated the policy. The first connector had expired (13:36), so a fresh one ran from 15:11:26.
+- **New-token check:** `PASS` (502 with it, 403 without); id 39 and secret 54 characters, matching Cloudflare's current `cfast_` secret format.
+- **Prepare and Create:** Prepare at 15:13:06; Create; stopped at once. Claude's full configuration check passed at 15:14:05: exact group, stopped/0, v5 image and `--step5` command, deep profile match, RTX 3090, all 7 env names with the non-secret values equal, and both token values well-formed.
+- **Run:** `GUARD armed`, masked prompts, `PASS SALAD_STEP5_CONTROL_HOST_READY`, `PHASE stopped instances=0`, then **`FAIL SALAD_STEP5 stage=preflight http=0`** at about 15:14:51. **Start was never sent.**
+- **Likely cause** (not directly provable; the group and its env are now deleted):
+  - Preflight's only check not covered by Claude's configuration check is the **typed token hashes versus the group's stored token values**.
+  - So the Access token typed in **Run** almost certainly differed from the one typed in **Create**, for example the old token in one window and the new token in the other.
+  - Group-age and window checks are ruled out: same timing as earlier passing attempts, and `PHASE stopped instances=0` shows the inventory was fine.
+- **Cleanup:**
+  - The guard fired `stale-heartbeat`, ran the emergency stop, and the group is **404** (Claude-confirmed). Only the three older groups remain.
+  - No enrollment, credential or result.
+  - Archived to `step5-attempt4-preflight/`; private PEM deleted.
+  - **Cost $0.**
+- **Next exact action:** owner approval for attempt 5 with the same procedure. Restart the connector so Run starts within about 7 min of it, and type the **same new token** in all three windows (STEP 2, Create and Run).
