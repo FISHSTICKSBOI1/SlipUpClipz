@@ -88,6 +88,10 @@ def main():
             if error.phase is not None:
                 fields = {'phase': error.phase, 'outcome': error.outcome,
                           'transient_failures': error.transient_failures}
+            if error.check is not None:
+                fields['check'] = error.check
+            if error.skew_bucket_s is not None:
+                fields['skew_bucket_s'] = error.skew_bucket_s
             line('enrollment_failed', code=str(error), **fields)
             return 4
         line('enrolled')

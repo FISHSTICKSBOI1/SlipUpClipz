@@ -161,6 +161,10 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
       assert.equal(challenge.evidence, record.attestationId)
       assert.deepEqual(record.binding, binding)
       assert.equal(record.expiresAt - record.issuedAt, 60_000)
+      const unissued = { status: 'active', expiresAt: record.expiresAt, issued: false,
+        certificateExists: false, certificateExpiresAt: null, certificateRevoked: false }
+      assert.deepEqual(await control.enrollmentState(binding), unissued)
+      assert.equal(await control.enrollmentState({ ...binding, machineId: 'other-machine' }), null)
       const redemption = { ...signed, nonceSha256: hash(challenge.nonce),
         evidenceSha256: hash(challenge.evidence), validUntil: record.expiresAt }
       const pin = hash(approvedCert.raw)
@@ -176,10 +180,13 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
       assert.equal(await consume({ ...redemption, evidenceSha256: hash(randomUUID()) }), false)
       assert.deepEqual((await Promise.all([consume(redemption), consume(redemption)])).sort(), [false,true])
       assert.equal(await reader.releaseChallenge(signed), null)
+      assert.deepEqual(await control.enrollmentState(binding), { ...unissued, status: 'consumed' })
       await assert.rejects(insertCertificate(binding.deadline + 1), /pilot log certificate denied/)
       await assert.rejects(insertCertificate(binding.deadline, wrongCert), /pilot log certificate denied/)
       assert.equal(await insertCertificate(binding.deadline), pin)
-      assert.equal((await control.enrollmentState(binding)).issued, true)
+      const issued = { ...unissued, status: 'consumed', issued: true, certificateExists: true,
+        certificateExpiresAt: binding.deadline }
+      assert.deepEqual(await control.enrollmentState(binding), issued)
       const credential = await workers.lookup(pin)
       assert.ok(credential)
       const launch = { jobId: randomUUID(), executionId: randomUUID(), workerId: credential.id, epoch: randomUUID(),
@@ -195,6 +202,13 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
         assert.equal(await launcher.authorizeLaunch(launch), false)
       }
       await setup.query("UPDATE cloud_ai.pilot_enrollment_attestations SET status='consumed' WHERE lease_id=$1", [binding.leaseId])
+      const expiredAt = Date.now() - 1000
+      await setup.query('UPDATE cloud_ai.worker_certificates SET enrolled_at=$1, expires_at=$2 WHERE pin=$3',
+        [new Date(expiredAt - 1000), new Date(expiredAt), pin])
+      const expiredState = { ...issued, issued: false, certificateExpiresAt: expiredAt }
+      assert.deepEqual(await control.enrollmentState(binding), expiredState)
+      await setup.query('UPDATE cloud_ai.worker_certificates SET revoked_at=clock_timestamp() WHERE pin=$1', [pin])
+      assert.deepEqual(await control.enrollmentState(binding), { ...expiredState, certificateRevoked: true })
       await setup.query('UPDATE cloud_ai.pilot_log_enrollment_runs SET closed_at=clock_timestamp() WHERE lease_id=$1',
         [binding.leaseId])
       assert.equal((await enroller.query('SELECT invalidated_at FROM cloud_ai.worker_generations WHERE generation_id=$1',

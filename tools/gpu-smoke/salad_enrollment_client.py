@@ -27,12 +27,14 @@ _PEM_HEADER = ('-----BEGIN CERTIFICATE-----\n', '-----BEGIN CERTIFICATE-----\r\n
 
 
 class EnrollmentError(Exception):
-    """Carry a fixed code and optional transport diagnostics."""
+    """Carry a fixed code and optional bounded diagnostics."""
 
-    def __init__(self, code, *, phase=None, outcome=None):
+    def __init__(self, code, *, phase=None, outcome=None, check=None, skew_bucket_s=None):
         super().__init__(code)
         self.phase = phase
         self.outcome = outcome
+        self.check = check
+        self.skew_bucket_s = skew_bucket_s
         self.transient_failures = 0
 
 
@@ -104,7 +106,7 @@ def _post(target, context, operation, payload, deadline):
     def transport_failure(outcome):
         if operation == 'challenge' and connection.status not in (None, 200, 403):
             return EnrollmentError('enrollment_challenge_failed')
-        if outcome == 'timeout' and time.monotonic() >= deadline:
+        if outcome == 'timeout' and request_end >= deadline:
             return EnrollmentError('enrollment_startup_deadline')
         return EnrollmentError('enrollment_network_failed', phase=connection.phase, outcome=outcome)
 
@@ -159,7 +161,7 @@ def _response(body):
             raise ValueError()
         return value
     except (ValueError, UnicodeError, RecursionError):
-        raise EnrollmentError('enrollment_response_invalid') from None
+        raise EnrollmentError('enrollment_response_invalid', check='json') from None
 
 
 def enroll(origin, ca_pem, startup_deadline_ms, *, lease=None, context_factory=None):
@@ -209,35 +211,46 @@ def enroll(origin, ca_pem, startup_deadline_ms, *, lease=None, context_factory=N
             raise EnrollmentError('enrollment_startup_deadline')
         time.sleep(_POLL_INTERVAL)
 
+    challenge = _response(body)
+    nonce, evidence = challenge.get('nonce'), challenge.get('attestationId')
+    if not isinstance(nonce, str) or not re.fullmatch(r'[a-f0-9]{64}', nonce):
+        raise EnrollmentError('enrollment_response_invalid', check='nonce')
+    if not isinstance(evidence, str) or not _UUID.fullmatch(evidence):
+        raise EnrollmentError('enrollment_response_invalid', check='attestation')
     try:
-        challenge = _response(body)
         binding = challenge['binding']
-        nonce, evidence = challenge['nonce'], challenge['attestationId']
         if (binding['leaseId'] != lease or binding['organization'] != 'slipupclipz'
-                or binding['project'] != 'default' or not re.fullmatch(r'[a-f0-9]{64}', nonce)
-                or not all(_UUID.fullmatch(value) for value in
-                           (evidence, binding['generationId'], binding['instanceId'], binding['groupId']))
+                or binding['project'] != 'default'
+                or not all(_UUID.fullmatch(binding[field]) for field in
+                           ('generationId', 'instanceId', 'groupId'))
                 or type(binding['deadline']) is not int or binding['deadline'] <= time.time() * 1000):
             raise ValueError()
         proof = key.prove(binding, nonce, evidence)
     except (KeyError, TypeError, ValueError):
-        raise EnrollmentError('enrollment_response_invalid') from None
+        raise EnrollmentError('enrollment_response_invalid', check='binding') from None
     status, body = _post(target, context, 'complete',
                          dict(public, nonce=nonce, evidence=evidence, signature=proof), deadline)
     if status != 200:
         raise EnrollmentError('enrollment_denied')
-    try:
-        issued = _response(body)
-        now_ms = time.time() * 1000
-        if (issued['workerGeneration'] != binding['generationId']
-                or type(issued['expiresAt']) is not int
-                or not now_ms < issued['expiresAt'] <= min(binding['deadline'], now_ms + 600_000)
-                or not issued['certificate'].startswith(_PEM_HEADER)
-                or not issued['caChain'].startswith(_PEM_HEADER)):
-            raise ValueError()
-        chain = issued['certificate'].rstrip() + '\n' + issued['caChain']
-    except (KeyError, TypeError, ValueError, AttributeError):
-        raise EnrollmentError('enrollment_response_invalid') from None
+    issued = _response(body)
+    now_ms = time.time() * 1000
+    expires_at = issued.get('expiresAt')
+    if issued.get('workerGeneration') != binding['generationId']:
+        raise EnrollmentError('enrollment_response_invalid', check='generation')
+    if type(expires_at) is not int:
+        raise EnrollmentError('enrollment_response_invalid', check='expiry_type')
+    if not now_ms < expires_at <= min(binding['deadline'], now_ms + 600_000):
+        if expires_at <= now_ms:
+            raise EnrollmentError('enrollment_response_invalid', check='expiry_past', skew_bucket_s=-600)
+        # Saturate before float subtraction so an arbitrarily large JSON integer cannot overflow.
+        bucket = 600 if expires_at >= now_ms + 1_200_000 else round((expires_at - now_ms) / 1000) - 600
+        raise EnrollmentError('enrollment_response_invalid', check='expiry_upper', skew_bucket_s=bucket)
+    certificate, ca_chain = issued.get('certificate'), issued.get('caChain')
+    if not isinstance(certificate, str) or not certificate.startswith(_PEM_HEADER):
+        raise EnrollmentError('enrollment_response_invalid', check='certificate_pem')
+    if not isinstance(ca_chain, str) or not ca_chain.startswith(_PEM_HEADER):
+        raise EnrollmentError('enrollment_response_invalid', check='ca_pem')
+    chain = certificate.rstrip() + '\n' + ca_chain
     if time.monotonic() >= deadline:
         raise EnrollmentError('enrollment_startup_deadline')
     try:

@@ -5,7 +5,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -58,7 +58,9 @@ class SlimRuntimeFilter(unittest.TestCase):
 
 class SlimDerivation(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.contexts = ExitStack()
+        self.addCleanup(self.contexts.close)
+        self.root = Path(self.contexts.enter_context(tempfile.TemporaryDirectory()))
         self.source = self.root / 'source'
         (self.source / 'blobs' / 'sha256').mkdir(parents=True)
         self.cloudflared = self.root / 'cloudflared'
@@ -92,7 +94,7 @@ class SlimDerivation(unittest.TestCase):
         }
         descriptor = self.source_blob('manifest.v1+json', json.dumps(self.source_manifest).encode())
         (self.source / 'index.json').write_text(json.dumps({'manifests': [descriptor]}))
-        self.enterContext(patch.multiple(
+        self.contexts.enter_context(patch.multiple(
             slim, SOURCE_MANIFEST=descriptor['digest'],
             KEEP=tuple((i, self.source_manifest['layers'][i]['digest']) for i, _ in slim.KEEP),
             RUNTIME=(11, self.source_manifest['layers'][11]['digest']),
@@ -113,8 +115,8 @@ class SlimDerivation(unittest.TestCase):
     def accept_fixture_cloudflared(self):
         # Substitute the expected hash only in tests. The builder and verifier both hash the bytes.
         fixture_pin = slim.sha(self.cloudflared.read_bytes())[7:]
-        self.enterContext(patch.object(probe, 'CLOUDFLARED_SHA256', fixture_pin))
-        self.enterContext(patch.object(slim, 'CLOUDFLARED_SHA256', fixture_pin))
+        self.contexts.enter_context(patch.object(probe, 'CLOUDFLARED_SHA256', fixture_pin))
+        self.contexts.enter_context(patch.object(slim, 'CLOUDFLARED_SHA256', fixture_pin))
 
     def derive_cli(self, output, *extra_args):
         args = ['derive', '--source', str(self.source), '--output', str(output), *extra_args]

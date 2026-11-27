@@ -2,7 +2,7 @@
 
 const { createHash, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto')
 const { error } = require('./protocol.cjs')
-const { mode, assertSyntheticMode, singleRunning, matchesLogPilot } = require('./log-attestation.cjs')
+const { mode, assertSyntheticMode, singleRunning, matchesLogPilot, step4Image } = require('./log-attestation.cjs')
 
 const audience = 'urn:slipupclipz:cloud-ai:pilot-enrollment'
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -59,6 +59,10 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
       ![verifyIdentity, verifyInventory, consume, issue].every(port => typeof port === 'function')) {
     throw error('pilot_enrollment_configuration')
   }
+  // Leave room for an issuer clock ahead of the worker's 600 s validation bound.
+  const credentialLifetime = enrollmentMode === mode &&
+    (logAttestation.target.profile === 'step4' || logAttestation.target.image === step4Image)
+    ? maxCredentialLifetime - 60_000 : maxCredentialLifetime
   const target = Object.freeze({ organization: binding.organization, project: binding.project,
     groupId: binding.groupId, instanceId: binding.instanceId, leaseId: binding.leaseId,
     generationId: binding.generationId, deadline: binding.deadline })
@@ -104,7 +108,7 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
       const issueAt = now()
       if (claimed !== true || signal?.aborted || !Number.isSafeInteger(issueAt) || issueAt < consumeAt || issueAt >= latest ||
           issueAt - identity.issuedAt > challengeLifetime) throw denied()
-      const expiresAt = Math.min(issueAt + maxCredentialLifetime, target.deadline)
+      const expiresAt = Math.min(issueAt + credentialLifetime, target.deadline)
       // The issuer must persist/fence the generation and scope certificate, frame key,
       // and Access service identity to this grant before delivery to the enrolled key.
       const result = await issue(Object.freeze({ binding: target, publicKey: key,

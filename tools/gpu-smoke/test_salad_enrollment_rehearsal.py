@@ -81,6 +81,20 @@ class RehearsalTests(unittest.TestCase):
         self.assertTrue(all(p.terminated for p in spawned))
         self.assert_no_secret(text, spawned)
 
+    def test_validation_failure_reports_only_check_and_coarse_skew(self):
+        def fail(*a, **k):
+            raise rehearsal.client.EnrollmentError('enrollment_response_invalid',
+                                                   check='expiry_upper', skew_bucket_s=5) from ValueError('private reply')
+
+        code, text, spawned, _ = self.run_main(enroll=fail)
+        self.assertEqual(code, 4)
+        self.assertEqual(json.loads(text.splitlines()[-1]), {
+            'rehearsal': 'enrollment_failed', 'code': 'enrollment_response_invalid',
+            'check': 'expiry_upper', 'skew_bucket_s': 5,
+        })
+        self.assertNotIn('private reply', text)
+        self.assert_no_secret(text, spawned)
+
     def test_transport_failure_reports_only_enum_and_integer_fields(self):
         def fail(*a, **k):
             error = rehearsal.client.EnrollmentError('enrollment_network_failed',

@@ -8,18 +8,23 @@ const {test} = require('node:test')
 const {createPilotEnrollmentKey} = require('../../netlify/lib/cloud-ai/provider/pilot-enrollment.cjs')
 const {createPilotEnrollmentRoute} = require('../../netlify/lib/cloud-ai/provider/pilot-enrollment-route.cjs')
 const {createSyntheticPilotPolicy} = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
-const {approvedGroup} = require('../../tools/desktop-cloud-preview/salad-pilot-group.cjs')
+const {tokenHash} = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
+const {approvedGroup, step4Target} = require('../../tools/desktop-cloud-preview/salad-pilot-group.cjs')
 
 const path = '/internal/cloud-ai/pilot/enrollment/'
 const hash = value => createHash('sha256').update(value).digest('hex')
 const denied = [403, {code:'pilot_enrollment_denied'}]
 
-function pilot(deadline = Date.now() + 120_000) {
+function pilot(deadline = Date.now() + 120_000, caPem) {
   const binding = {organization:'slipupclipz', project:'default', groupId:randomUUID(), leaseId:randomUUID(),
     instanceId:randomUUID(), generationId:randomUUID(), machineId:'machine-one', deadline}
   const group = 'slipupclipz-cloud-desktop-synthetic-test'
-  const target = {...approvedGroup('step3'), id:binding.groupId, organization:binding.organization,
-    project:binding.project, group, hourlyMicros:100_000}
+  const tokens = {TUNNEL_SERVICE_TOKEN_ID:'test-tunnel-token-ID', TUNNEL_SERVICE_TOKEN_SECRET:'test-tunnel-token-secret'}
+  const hashes = Object.fromEntries(Object.entries(tokens).map(([name, value]) => [name, tokenHash(value)]))
+  const profile = caPem ? step4Target({group, leaseId:binding.leaseId, caPem, startupDeadline:deadline - 1000,
+    enrollHost:'pilot-enroll.slipupclipz.com', workerHost:'pilot-worker.slipupclipz.com'}, hashes, binding.groupId)
+    : {...approvedGroup('step3'), id:binding.groupId, organization:binding.organization, project:binding.project, group}
+  const target = {...profile, hourlyMicros:100_000}
   const digest = 'a'.repeat(64)
   const syntheticPolicy = createSyntheticPilotPolicy({deployment:'isolated-synthetic-pilot', target,
     fixtures:[{owner:'pilot_' + digest, referenceSha256:digest, promptDigest:digest}]})
@@ -27,7 +32,7 @@ function pilot(deadline = Date.now() + 120_000) {
     replicas:1, priority:'high', pending_change:false, autostart_policy:false, restart_policy:'never',
     create_time:new Date().toISOString(), startup_probe:target.startup_probe, readiness_probe:target.readiness_probe,
     liveness_probe:target.liveness_probe, container:{image:target.image, command:target.command, image_caching:true,
-      environment_variables:{SLIPUP_PILOT_LEASE:binding.leaseId},
+      environment_variables:caPem ? {...target.environment, ...tokens} : {SLIPUP_PILOT_LEASE:binding.leaseId},
       resources:{cpu:4, memory:16384, storage_amount:53687091200, gpu_classes:[target.gpuClass]}},
     current_state:{status:'running', instance_status_counts:{allocating_count:0, creating_count:0,
       running_count:1, stopping_count:0}}}

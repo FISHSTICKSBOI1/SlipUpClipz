@@ -128,6 +128,7 @@ async function fixture(t, options = {}) {
       assert.equal(request.start_time, saladIso(epoch - 90_000))
       payload = { items: options.logs?.(state) ?? [line()] }
     } else if (state.deleted) status = 404
+    else if (state.running && options.inventoryError?.(state)) status = 503
     else payload = record(state.running, targetProfile, environment)
     res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(payload))
   })
@@ -151,8 +152,10 @@ async function fixture(t, options = {}) {
         return true
       },
       async enrollmentState() {
-        await options.enrollmentState?.()
-        return { status: 'consumed', issued: true, expiresAt: epoch + state.at + 60_000 }
+        return await options.enrollmentState?.(state) ?? {
+          status: 'consumed', expiresAt: epoch + 90_000,
+          certificateExists: true, certificateExpiresAt: deadline, certificateRevoked: false,
+        }
       },
       async close(_binding, compromised) {
         state.calls.push(['revoke', state.at, compromised])
@@ -289,8 +292,72 @@ test('late conflicting line revokes an issued generation before provider Stop', 
   assert.equal(await f.run(), 1)
   assert.equal(f.state.approved, true)
   assert.deepEqual(f.state.calls.find(([call]) => call === 'revoke'), ['revoke', 60_000, true])
+  assert.equal((await f.read('evidence')).reason, 'attestation-drift')
+  assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED'))
   assert.ok(f.state.calls.findIndex(([call]) => call === 'revoke') < f.state.calls.findIndex(([call]) => call === 'stop'))
   assert.ok(f.state.deleted)
+})
+
+const unissued = {status: 'consumed', expiresAt: epoch + 89_000, certificateExists: false,
+  certificateExpiresAt: null, certificateRevoked: false}
+const issued = {...unissued, certificateExists: true, certificateExpiresAt: epoch + 112_000}
+
+for (const status of ['active', 'consumed']) {
+  test(status + ' unissued enrollment retires at the permit cutoff', async t => {
+    const f = await fixture(t, {profile: 'step4', startupDeadline: epoch + 200_000,
+      enrollmentState: () => ({...unissued, status})})
+    assert.equal(await f.run(), 1)
+    assert.equal((await f.read('evidence')).reason, 'enrollment-deadline')
+    assert.deepEqual(f.state.calls.find(([call]) => call === 'revoke'), ['revoke', 89_000, false])
+    assert.ok(!f.state.output.some(line => line.startsWith('ALERT')))
+  })
+}
+
+test('15 s polls bracket natural certificate expiry and retire without an alert', async t => {
+  const polls = []
+  const f = await fixture(t, {profile: 'step4', startupDeadline: epoch + 200_000,
+    enrollmentState: state => { polls.push(state.at); return issued }})
+  assert.equal(await f.run(), 0)
+  assert.equal((await f.read('evidence')).reason, 'credential-expired')
+  assert.deepEqual(polls.slice(-2), [105_000, 120_000])
+  assert.deepEqual(f.state.calls.find(([call]) => call === 'revoke'), ['revoke', 120_000, false])
+  assert.ok(!f.state.output.some(line => line.startsWith('ALERT')))
+})
+
+for (const [name, changed] of [
+  ['missing attestation', () => null],
+  ['invalid attestation status', () => ({...issued, status: 'revoked'})],
+  ['disappearing certificate', () => unissued],
+  ['unexpected revocation', () => ({...issued, certificateRevoked: true})],
+  ['shortened certificate expiry', () => ({...issued, certificateExpiresAt: epoch + 40_000})],
+]) {
+  test(name + ' after issuance triggers attestation drift', async t => {
+    const f = await fixture(t, {profile: 'step4', enrollmentState: () => issued})
+    f.config.controller.enrollmentState = async () => f.state.at === 30_000 ? issued : changed()
+    assert.equal(await f.run(), 1)
+    assert.equal((await f.read('evidence')).reason, 'attestation-drift')
+    assert.deepEqual(f.state.calls.find(([call]) => call === 'revoke'), ['revoke', 45_000, true])
+    assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED'))
+  })
+}
+
+for (const options of [
+  {instances: state => [state.at > 30_000 ? {...instance, id: id(9)} : instance]},
+  {instances: state => [state.at > 30_000 ? {...instance, machine_id: 'other-machine'} : instance]},
+]) {
+  test('bound instance or machine change triggers attestation drift', async t => {
+    const f = await fixture(t, {profile: 'step4', ...options})
+    assert.equal(await f.run(), 1)
+    assert.equal((await f.read('evidence')).reason, 'attestation-drift')
+    assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED'))
+  })
+}
+
+test('inventory API failure remains a poll error', async t => {
+  const f = await fixture(t, {profile: 'step4', inventoryError: state => state.at === 45_000})
+  assert.equal(await f.run(), 1)
+  assert.equal((await f.read('evidence')).reason, 'poll')
+  assert.ok(f.state.output.some(line => line.includes('stage=poll')))
 })
 
 for (const failure of ['timeout', 'revocation failure']) {
@@ -314,6 +381,7 @@ for (const failure of ['timeout', 'revocation failure']) {
     }
     assert.equal(await f.run(), 1)
     assert.equal(monitoringSignal.aborted, failure === 'timeout')
+    if (failure === 'timeout') assert.equal((await f.read('evidence')).reason, 'poll')
     const revoke = f.state.calls.findIndex(([call]) => call === 'revoke')
     assert.equal(f.state.calls[revoke][2], true)
     assert.ok(revoke < f.state.calls.findIndex(([call]) => call === 'stop'))

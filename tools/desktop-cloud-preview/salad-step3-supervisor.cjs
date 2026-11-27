@@ -180,6 +180,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       groupId, leaseId, generationId: log.generationId, deadline }) : null
     const armBinding = logMode ? Object.freeze({ ...target, hourlyMicros: log.profile.hourlyMicros }) : null
     const remainingRun = () => Math.min(target.deadline - now(), duration - (monotonic() - beganMonotonic))
+    const observedDrift = Error('attestation drift')
     const interrupt = new AbortController()
     let interruption
     const handlers = ['SIGINT', 'SIGTERM', 'uncaughtException', 'unhandledRejection'].map(event => [
@@ -215,7 +216,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           stage = 'poll'
           reason = await (logMode ? observeAttestation() : observe())
         } catch (error) {
-          reason = stage
+          reason = logMode && error === observedDrift ? 'attestation-drift' : stage
           runStatus = httpStatus(error)
         }
         compromised = ['poll', 'attestation-drift'].includes(reason) && !interrupt.signal.aborted
@@ -316,7 +317,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       await write(receiptFile, { target, evidence: signed })
       await write(evidenceFile, { ...evidence, ...capture })
 
-      if (interruption || (run && reason !== 'captured')) {
+      if (interruption || (run && !['captured', 'credential-expired'].includes(reason))) {
         output(`FAIL ${label} stage=${interruption ? 'interrupted' : reason} http=${runStatus}`)
         return 1
       }
@@ -379,7 +380,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       let seenMachine
       let bound
       let approvedKey
-      let issued = false
+      let recordedExpiry
+      const drift = () => approvedKey ? observedDrift : Error('attestation drift')
       const within = ms => AbortSignal.any([interrupt.signal, AbortSignal.timeout(Math.max(1, Math.ceil(ms)))])
       const checkInventory = async signal => {
         const snapshot = await poll(signal)
@@ -392,12 +394,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         if (instance) {
           const id = instance.instance_id ?? instance.id
           const machine = instance.machine_id
-          if ((seenInstance && seenInstance !== id) || (seenMachine && seenMachine !== machine)) throw Error('attestation drift')
+          if ((seenInstance && seenInstance !== id) || (seenMachine && seenMachine !== machine)) throw drift()
           seenInstance = id
           seenMachine ??= machine
-        } else if (seenInstance) throw Error('attestation drift')
+        } else if (seenInstance) throw drift()
         if (bound && (running?.instanceId !== bound.instanceId || running.machineId !== bound.machineId)) {
-          throw Error('attestation drift')
+          throw drift()
         }
         if (!bound && running) {
           bound = Object.freeze({ ...logBinding, ...running })
@@ -407,7 +409,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       }
       const checkLogs = async signal => {
         const items = await readLogItems(request, { group, from: logsFrom, end: now(), signal })
-        return observeLogs(items, bound)
+        try {
+          return observeLogs(items, bound)
+        } catch (error) {
+          if (approvedKey && error.message === 'log_attestation_denied') throw drift()
+          throw error
+        }
       }
       while (!interrupt.signal.aborted && remainingRun() > 0) {
         const polledAt = monotonic()
@@ -437,19 +444,29 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
             approvedKey = candidate
           } else if (approvedKey && candidate !== approvedKey) return 'attestation-drift'
         }
+        let boundary = startupRemaining()
         if (approvedKey) {
           const state = await attestationCall(options => log.controller.enrollmentState(bound, options),
             signal, remainingRun())
           if (!state || !['active','consumed'].includes(state.status)) return 'attestation-drift'
-          if (state.status === 'consumed' && state.issued === true) issued = true
-          else if (issued) return 'attestation-drift'
+          if (state.certificateExists === true) {
+            const expiry = state.certificateExpiresAt
+            if (state.status !== 'consumed' || state.certificateRevoked !== false ||
+                !Number.isSafeInteger(expiry) || (recordedExpiry !== undefined && expiry !== recordedExpiry)) {
+              return 'attestation-drift'
+            }
+            recordedExpiry = expiry
+            if (now() >= recordedExpiry) return 'credential-expired'
+          } else if (recordedExpiry !== undefined || state.certificateExists !== false ||
+              state.certificateRevoked !== false || state.certificateExpiresAt !== null ||
+              !Number.isSafeInteger(state.expiresAt)) return 'attestation-drift'
           else if (now() >= state.expiresAt) return 'enrollment-deadline'
+          boundary = recordedExpiry === undefined ? Math.min(state.expiresAt - now(), remainingRun()) : remainingRun()
         }
-        const boundary = approvedKey ? remainingRun() : startupRemaining()
         const delay = Math.min(pollInterval - (monotonic() - polledAt), boundary)
         if (delay > 0) await wait(Math.ceil(delay), undefined, { signal: interrupt.signal })
       }
-      return issued && !interrupt.signal.aborted ? 'captured' : 'deadline'
+      return recordedExpiry !== undefined && !interrupt.signal.aborted ? 'captured' : 'deadline'
     }
 
     function logConfig() {

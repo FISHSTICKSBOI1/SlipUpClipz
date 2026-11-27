@@ -111,13 +111,56 @@ class EnrollmentClientTests(unittest.TestCase):
                 operations, waits, lines, _ = self.run_polling([PENDING, response], code=code)
                 self.assertEqual((operations, waits, lines), (['challenge'] * 2, 1, []))
 
+    def test_challenge_validation_reports_fixed_checks(self):
+        for field, value, check in [
+            ('nonce', 'private-invalid-nonce', 'nonce'),
+            ('attestationId', None, 'attestation'),
+            ('binding', [], 'binding'),
+            (None, b'{"malformed":', 'json'),
+        ]:
+            with self.subTest(check=check):
+                body = json.dumps(dict(json.loads(self.challenge[1]), **{field: value})) if field else value
+                operations, _, _, error = self.run_polling([(200, body)], code='enrollment_response_invalid')
+                self.assertEqual(operations, ['challenge'])
+                self.assertEqual(error.check, check)
+                self.assertIsNone(error.skew_bucket_s)
+
+    def test_completion_validation_reports_fixed_checks_and_bounded_skew(self):
+        challenge = json.loads(self.challenge[1])
+        challenge['binding']['deadline'] = 900_000
+        for field, value, check, bucket in [
+            ('workerGeneration', 'wrong-generation', 'generation', None),
+            ('expiresAt', True, 'expiry_type', None),
+            ('expiresAt', 100_000, 'expiry_past', -600),
+            ('expiresAt', 705_000, 'expiry_upper', 5),
+            ('expiresAt', 10**400, 'expiry_upper', 600),
+            ('certificate', None, 'certificate_pem', None),
+            ('caChain', 'invalid PEM', 'ca_pem', None),
+            (None, b'{"malformed":', 'json', None),
+        ]:
+            with self.subTest(check=check, bucket=bucket):
+                body = json.dumps(dict(json.loads(self.issued[1]), **{field: value})) if field else value
+                operations, _, _, error = self.run_polling([(200, json.dumps(challenge)), (200, body)],
+                                                            code='enrollment_response_invalid')
+                self.assertEqual(operations, ['challenge', 'complete'])
+                self.assertEqual(error.check, check)
+                self.assertEqual(error.skew_bucket_s, bucket)
+
+    def test_expiry_over_binding_deadline_can_have_negative_skew(self):
+        issued = dict(json.loads(self.issued[1]), expiresAt=160_001)
+        _, _, _, error = self.run_polling([self.challenge, (200, json.dumps(issued))],
+                                          code='enrollment_response_invalid')
+        self.assertEqual((error.check, error.skew_bucket_s), ('expiry_upper', -540))
+
     def test_post_timeout_is_bounded_by_startup_deadline(self):
-        with patch.object(client.socket, 'create_connection',
-                          side_effect=lambda address, timeout: time.sleep(timeout + 0.01)) as connect:
+        with (patch.object(client.time, 'monotonic', return_value=10),
+              patch.object(client.threading, 'Thread'),
+              patch.object(client.queue, 'Queue') as queue_factory):
+            results = queue_factory.return_value
+            results.get.side_effect = client.queue.Empty
             with self.assertRaisesRegex(client.EnrollmentError, '^enrollment_startup_deadline$'):
-                client._post(urlsplit(ORIGIN), Mock(), 'challenge', {}, time.monotonic() + 0.1)
-        self.assertGreater(connect.call_args.args[1], 0)
-        self.assertLessEqual(connect.call_args.args[1], 0.1)
+                client._post(urlsplit(ORIGIN), Mock(), 'challenge', {}, 10.125)
+        results.get.assert_called_once_with(timeout=0.125)
 
     def test_complete_transport_failure_is_never_retried(self):
         operations, waits, lines, error = self.run_polling(
@@ -155,7 +198,7 @@ class EnrollmentClientTests(unittest.TestCase):
                                   'write': tls.sendall}[failure_at]
                         target.side_effect = failure
                     with self.assertRaisesRegex(client.EnrollmentError, '^enrollment_network_failed$') as caught:
-                        client._post(urlsplit(ORIGIN), context, 'challenge', {}, time.monotonic() + 4)
+                        client._post(urlsplit(ORIGIN), context, 'challenge', {}, time.monotonic() + 10)
                 self.assertEqual((caught.exception.phase, caught.exception.outcome), (phase, outcome))
 
     def test_memfds_are_used_and_closed_even_on_tls_failure(self):

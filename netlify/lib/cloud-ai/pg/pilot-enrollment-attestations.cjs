@@ -63,14 +63,21 @@ function createPilotLogAttestationController(transaction) {
       }, options)
     },
     async enrollmentState(binding, options) {
-      const { rows: [row] } = await transact(db => db.query(`SELECT a.status, a.expires_at, g.invalidated_at,
-        EXISTS (SELECT 1 FROM cloud_ai.worker_certificates c WHERE c.generation_id = a.generation_id
-          AND c.revoked_at IS NULL AND c.expires_at > clock_timestamp()) AS issued
+      const { rows } = await transact(db => db.query(`SELECT a.status, a.expires_at, g.invalidated_at,
+        c.pin IS NOT NULL AS certificate_exists, c.expires_at AS certificate_expires_at,
+        c.revoked_at IS NOT NULL AS certificate_revoked,
+        c.revoked_at IS NULL AND c.expires_at > clock_timestamp() AS issued
         FROM cloud_ai.pilot_enrollment_attestations a
         JOIN cloud_ai.worker_generations g USING (generation_id)
-        WHERE a.lease_id = $1 AND a.group_id = $2 AND a.generation_id = $3 AND a.deadline = $4`, runIds(binding)), options)
-      if (!row || row.invalidated_at !== null) return null
-      return { status: row.status, expiresAt: row.expires_at.getTime(), issued: row.issued }
+        LEFT JOIN cloud_ai.worker_certificates c USING (generation_id)
+        WHERE a.lease_id = $1 AND a.group_id = $2 AND a.generation_id = $3 AND a.deadline = $4
+          AND a.instance_id = $5 AND a.machine_id = $6`,
+      [...runIds(binding), binding.instanceId, binding.machineId]), options)
+      const [row] = rows
+      if (rows.length !== 1 || row.invalidated_at !== null) return null
+      return { status: row.status, expiresAt: row.expires_at.getTime(), issued: row.issued === true,
+        certificateExists: row.certificate_exists, certificateExpiresAt: row.certificate_expires_at?.getTime() ?? null,
+        certificateRevoked: row.certificate_revoked }
     },
   })
 }

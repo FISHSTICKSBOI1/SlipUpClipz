@@ -140,7 +140,7 @@ function post(port, ca, pathname, body = '') {
 }
 
 const python = String.raw`
-import base64, http.client, os, tempfile
+import base64, http.client, json, os, tempfile, time
 from pathlib import Path
 import salad_enrollment_client as client
 import salad_enrollment_key as keys
@@ -157,8 +157,15 @@ def factory(context, chain):
         context.load_cert_chain(cert, key)
     return context
 
-context = client.enroll(os.environ['SLIPUP_PILOT_ENROLLMENT_ORIGIN'], os.environ['SLIPUP_PILOT_CA_PEM'],
-                        int(os.environ['SLIPUP_PILOT_STARTUP_DEADLINE_MS']), context_factory=factory)
+# The issuer and disposable database use the host clock. Skew only worker wall-clock reads.
+wall_time = time.time
+client.time.time = lambda: wall_time() - 5
+try:
+    context = client.enroll(os.environ['SLIPUP_PILOT_ENROLLMENT_ORIGIN'], os.environ['SLIPUP_PILOT_CA_PEM'],
+                            int(os.environ['SLIPUP_PILOT_STARTUP_DEADLINE_MS']), context_factory=factory)
+except client.EnrollmentError as error:
+    print(json.dumps({'code':str(error), 'check':error.check, 'skew_bucket_s':error.skew_bucket_s}), flush=True)
+    raise SystemExit(4) from None
 worker = http.client.HTTPSConnection('127.0.0.1', int(os.environ['TEST_WORKER_PORT']), context=context, timeout=5)
 try:
     worker.request('POST', '/internal/cloud-ai/pilot/assignment', body=b'')
@@ -169,7 +176,8 @@ finally:
     worker.close()
 `
 
-test('Python survives a challenge connection reset and enrolls through disposable PostgreSQL over TLS',
+const testEnrollment = (profile, lifetime, acceptedCount) => test(
+  profile + ' retries a dropped challenge and exercises a binding credential ceiling with clock skew',
   {skip:bin === undefined || openssl === undefined, timeout:60_000}, async t => {
     const root = mkdtempSync(join(realpathSync(tmpdir()), 'slipup-enrollment-e2e-'))
     // Register deletion last in the cleanup sequence even if setup fails.
@@ -183,7 +191,8 @@ test('Python survives a challenge connection reset and enrolls through disposabl
       if (errors.length) throw new AggregateError(errors, 'Enrollment fixture cleanup failed')
     })
     const db = await postgres({after:action => cleanup.unshift(action)}, root)
-    const config = pilot()
+    const {tls, sign} = certificates(root)
+    const config = pilot(Date.now() + 900_000, profile === 'step4' ? tls.ca : undefined)
     const {binding} = config
     const workers = createWorkerGenerations({transaction:db.enroller, resolveSecret:async () => Buffer.alloc(32)})
     const control = createPilotLogAttestationController(db.controller)
@@ -194,12 +203,14 @@ test('Python survives a challenge connection reset and enrolls through disposabl
     assert.equal(await control.reserve(binding, binding.deadline - 1000), true)
     const workerId = randomUUID()
     await workers.register({generationId:binding.generationId, workerId, podId:binding.instanceId, bootId:randomUUID()})
-    const {tls, sign} = certificates(root)
-    let issued, accepted = 0
+    let issued, ceiling, accepted = 0
     const enrollment = createWorkerEnrollmentListener({...config, tls, reader, workers, secretRef:'test',
       consume:createPilotPermitConsumer(db.enroller),
       signCertificate(grant) {
-        assert.equal(grant.expiresAt, binding.deadline)
+        assert.ok(grant.expiresAt < binding.deadline)
+        assert.ok(grant.expiresAt - lifetime <= Date.now())
+        assert.ok(grant.expiresAt - lifetime >= Date.now() - 2000)
+        ceiling = grant.expiresAt
         issued = sign(grant)
         return issued
       }})
@@ -284,17 +295,26 @@ test('Python survives a challenge connection reset and enrolls through disposabl
       child.kill()
       throw error
     })])
-    assert.equal(exit, 0, errors)
+    assert.equal(exit, acceptedCount ? 0 : 4, errors)
     assert.equal(resets, 1)
     assert.equal(pending, 2)
-    assert.equal(output.length, 2)
+    assert.equal(output.length, acceptedCount ? 2 : 3)
+    if (!acceptedCount) {
+      const failure = JSON.parse(output[2])
+      assert.equal(failure.code, 'enrollment_response_invalid')
+      assert.equal(failure.check, 'expiry_upper')
+      assert.ok(Number.isInteger(failure.skew_bucket_s) && failure.skew_bucket_s >= 1 && failure.skew_bucket_s <= 5)
+    }
     const retry = JSON.parse(output[1])
     assert.deepEqual(retry, {rehearsal:'challenge_retry', phase:'tls', outcome:'reset', consecutive:1})
-    assert.equal(accepted, 1)
+    assert.equal(accepted, acceptedCount)
     const certificate = new X509Certificate(issued.certificate)
-    assert.equal(Date.parse(certificate.validTo), Math.floor(binding.deadline / 1000) * 1000)
+    assert.equal(Date.parse(certificate.validTo), Math.floor(ceiling / 1000) * 1000)
     assert.equal(await reader.releaseChallenge({binding, keySha256}), null)
     const receipt = await control.close(binding, true)
     assert.ok(receipt)
     assert.equal(await workers.lookup(certificate.fingerprint256.replaceAll(':', '').toLowerCase()), null)
   })
+
+testEnrollment('step3', 600_000, 0)
+testEnrollment('step4', 540_000, 1)
