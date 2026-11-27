@@ -1348,3 +1348,17 @@ The building blocks are done, but the **control-host composition** for a live ru
   2. **Classification:** a log-evidence rejection before approval is a non-compromise attestation failure (FAIL without the ALERT), while real drift keeps the ALERT. Optional, owner's call.
   3. **Raise H** from 25 to about 35 min so a 15–21+ min unbilled pull still leaves the 5 + 2 min window. This only lengthens the unbilled pull budget; billing starts at Running and A/D stay anchored at R.
 - **Next exact action:** the owner decides on 1–3. No image rebuild is needed; these are control-host changes.
+
+### Step 5 attempt 2 fixes (2026-11-27, owner-approved all three; no GPU run)
+
+- **Codex (low effort) patch, reviewed and committed by Claude (6 files).**
+  1. **Skew tolerance:** a single constant `logReceiveSkewMs = 5000`. The enrollment evidence (`createLogObservation`) and the step 5 result proof (`processExit`) accept `receive_time >= time - 5 s`. Every other bound is unchanged: time in [S, A], receive_time no later than A, labels, lease, v, one fingerprint, completeness, and the 1 s `gen_seconds` tolerance.
+  2. **Classification:**
+     - a log-evidence rejection before approval ends as `attestation-evidence-invalid`, a FAIL that is not in the compromised set, so no ALERT;
+     - after approval it stays `attestation-drift` with the ALERT;
+     - inventory, instance or machine drift once bound stays `attestation-drift` with the ALERT, for step 4 and step 5 (step 4 pre-approval drift was `poll` before, which was also compromised, so the ALERT behaviour is unchanged);
+     - API and DB errors keep `poll`.
+  3. **Windows:** step 5 `hardCeilingMs` is 35 min (was 25) and `workerCeilingMs` is 70 min (was 55, so it still covers admission 30 + H 35). A, the tail and admission are unchanged.
+- **Tests (Claude-run):** full `npm run test:cloud` with PostgreSQL 17, OpenSSL and Python 3.11: **338/338, 0 skipped**. These include the −1121 ms skew being accepted, −5001 ms being rejected, the result proof with skew, pre-approval rejection without an ALERT, and post-approval and inventory drift still raising the ALERT.
+- **Image:** control-host only, so image v5 stays valid and nothing was rebuilt.
+- **Next exact action:** owner approval for step 5 attempt 3.
