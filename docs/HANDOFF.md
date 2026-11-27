@@ -1125,5 +1125,5 @@ The building blocks are done, but the **control-host composition** for a live ru
   - `step4Image` → v3, and the step 4 test pin.
   - The push allowlist adds v3; v2 is kept and marked superseded.
   - `-Phase Push` → `slim-v3-oci`.
-- **Full `npm run test:cloud`** with PostgreSQL 17 and OpenSSL, with the v3 pin: see the commit message for counts; 0 skipped.
+- **Full `npm run test:cloud`** with PostgreSQL 17 and OpenSSL, with the v3 pin: **305/305, 0 skipped**.
 - **Next exact action:** owner approval for live attempt 7. Success must be confirmed from the worker's `enrolled`/`mtls_accepted` log lines, not only from PASS.
