@@ -955,3 +955,38 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Housekeeping:** Codex's sandbox left the untracked `SlipUpClipz\.codex-step4-approval-snapshot\` (~55 MB repo copy) and `SlipUpClipz\step4-operator-approval.patch` in the main checkout. Both are untouched pending owner approval to delete.
 - **Codex usage:** this session ran 3 read-only medium tasks, 1 write-capable medium task, and 1 accidental tiny task (a `task --help` invocation). The owner reported 13% weekly remaining before them; the current figure is unknown to Claude.
 - **Next exact action:** owner approval for live attempt 5, with no image rebuild and unchanged windows.
+
+## Step 4 live rehearsal, attempt 5: approval succeeded live; worker gave up before approval (2026-11-26)
+
+- **Pre-checks:**
+  - Claude stopped the expiring 17:50 connector; a fresh one ran from 18:31.
+  - Token check with the rotated secret: `PASS` (502 with the token, 403 without).
+  - Prepare: 18:34:38.
+  - Create: group `slipupclipz-cloud-desktop-synthetic-step4-0bc64d`, stopped and matched about 16 s after Create.
+- **Run:**
+  - Start at 18:37:00; running at 18:37:32.
+  - `ENROLLMENT_APPROVAL` with the new detail lines and "**approval time available: 120 s (until 18:40:17)**".
+  - **The operator's 16-hex approval succeeded live** — the first time.
+  - The 60 s enrollment window then ended with `FAIL SALAD_STEP4 stage=enrollment-deadline`.
+  - Stop at 18:40:08; deleted; `retiredAt` 18:40:35. Receipt `workerGeneration=null`, so no certificate was issued. No revocation alert.
+  - The guard fired `stale-heartbeat` and exited.
+  - Claude confirmed the **group 404**; only the three older groups remain, and no leftover processes.
+  - About 3 min Running, roughly $0.01.
+  - Archived to `step4-attempt5/`, with `container-log.txt` and `run-transcript.txt`; the private PEM is deleted.
+- **Worker evidence** (Salad log store, fixed lines only):
+  - `forwarders_ready` at 02:37:21Z
+  - the fingerprint at 02:37:21Z
+  - **`enrollment_failed code=enrollment_network_failed` at 02:38:35Z**: 74 s into enrollment, during the approval wait, before the operator answered.
+- **Root cause** (Codex read-only diagnosis, Claude-verified; `agent-inbox/claude/step4-attempt5-diagnosis.md`):
+  - The worker client treats **any single transient transport failure** on a `/challenge` poll as terminal (`salad_enrollment_client.py:64-102,140-149`).
+  - Roughly 11–29 earlier polls were almost certainly answered with 403 through Cloudflare, so the route, token and CA work.
+  - The longer waiting phase (30 s completeness check plus up to 120 s approval), at one fresh tunnel connection every 2.5 s, made one blip fatal.
+  - The failing hop cannot be identified from the available evidence.
+  - Ruled out: the rate limit (429 → a different code), a persistent misconfiguration, and the prompt.
+- **Proposed fix (owner decision; not implemented):**
+  - A bounded consecutive-retry budget on `/challenge` only, reset by each valid 403, inside the startup deadline. TLS verification failures, unexpected HTTP responses and `/complete` stay terminal.
+  - Sanitized fixed-enum failure phase and outcome codes in the worker output.
+  - An optional fixed-format listener request counter.
+  - The 4 s budget and 2.5 s cadence stay unchanged, so this is not a timeout increase.
+- **Owner evidence request:** Cloudflare Zero Trust Access logs for the enroll app, 18:37–18:39, to see whether the failing request reached Cloudflare.
+- **Next exact action:** owner approves the fix for Codex to implement. Then Claude reviews it and runs the suite plus a no-GPU rehearsal that includes a fault-injected `/challenge`. No GPU run without approval.

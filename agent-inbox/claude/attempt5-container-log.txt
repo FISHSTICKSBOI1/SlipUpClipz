@@ -1,0 +1,5 @@
+02:37:20 undefined {"purpose":"host_preflight_only","cgroup_root_writable_by_probe":false,"cgroup_v2_visible":false,"independent_execution_fencing_verified":false,"instance_compute_inventory_available":true,"non_root":true}
+02:37:20 undefined {"salad_identity":{"error":"imds_fetch_failed_http_500"}}
+02:37:21 undefined {"rehearsal":"forwarders_ready"}
+02:37:21 undefined {"slipup_enrollment_key":"<long>","v":1,"lease":"eb33587c-1243-4df9-9c59-0d822395b8d3"}
+02:38:35 undefined {"rehearsal":"enrollment_failed","code":"enrollment_network_failed"}
