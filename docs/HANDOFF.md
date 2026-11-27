@@ -1175,3 +1175,23 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Claude rejected Codex's added `stream: stdout` requirement, because live Salad records carry no stream label.
 - **Recommended final design:** the agreed clocks, the `[S, A]` window and the two small checks; the logging challenge is deferred. The numbers (30/25/5/2 min) are to be confirmed in the no-GPU rehearsal, especially whether 2 min after A covers model load plus generation.
 - **Still open for the owner:** B (keep the synthetic audio, or record its hash and delete it) and C (budget, under $0.10 per attempt). Then Codex implements the step 5 work items under file ownership.
+
+## Step 5 T1: running-anchored windows implemented (2026-11-26; no GPU run)
+
+- **Codex (write-capable, medium)** delivered `step5-t1-running-anchor.patch` (13 files); Claude applied and committed it. Codex's own full-suite run had 1 failure and 3 skips, all from its sandbox (`pg_ctl` restricted token, missing `jose`).
+- **What it adds:**
+  - an opt-in `step5` profile with the running-anchor window mode;
+  - `Invoke-SaladStep5.ps1` and `pilot-step5-control-host.cjs`;
+  - migration `012_pilot_running_anchor.sql`, a one-shot R latch under the existing locks.
+- **Window values:** named constants in `log-attestation.cjs` `step5Windows` (admission 30, H 25, A 5, tail 2, worker ceiling 55, setup 3 min).
+- **Claude review:**
+  - **Migration 012:** the latch requires the consumed Start claim, matching lease, group and H binding, `Start ≤ seen ≤ DB now < A`, and runs once. Approval is denied before the anchor exists; once anchored it requires the latched instance and machine and DB now before D. The permit expires at min(A, approval + 60 s). The certificate fence requires DB now before min(A, D) and expiry no later than min(now + 540 s, D). The non-anchored step 4 path is unchanged.
+  - **Log check:** event time in [Start, A] and `receive_time` no later than A.
+  - **Control host:** after binding, every inventory read requires the same single running instance and machine pair.
+  - **Guard:** the step 5 backstop is H, from a create-only admission record written before the guard or supervisor starts, plus a monotonic-clock budget.
+  - **Step 4:** the code is gated on `profile === 'step5'`, and step 4 group naming is unchanged.
+- **Tests (Claude-run):** full `npm run test:cloud` with PostgreSQL 17 and OpenSSL: **315/315, 0 skipped**, including all existing step 3 and step 4 tests and the new step 5 and PostgreSQL anchor tests.
+- **Next (pending owner go-ahead):**
+  - **T2 (Codex):** the synthetic one-job source on the control host, the in-container job loop (assignment, reference, `worker.py` with pinned settings, upload), and a PASS that requires a control-host-verified result.
+  - **Then (Claude):** a no-GPU rehearsal with a local worker.
+  - **Then T3:** image v5, which needs owner approval to build and push.
