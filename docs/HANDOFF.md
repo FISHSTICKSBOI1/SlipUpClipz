@@ -1218,3 +1218,42 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **No-GPU rehearsal:** the step 5 job path (enrollment, then mTLS, then assignment, reference, generation stub, upload, verification, storage, then PASS) was exercised end to end by the real loopback test above. The launcher, guard and window path was rehearsed earlier with the fake-Salad preload for step 4.
   - **Not yet exercised:** the full `Invoke-SaladStep5.ps1` launcher path under the fake-Salad preload with a local worker, and real Qwen generation (which needs the GPU image).
 - **Next:** T3, **image v5** = v4 AI layers + the enrollment and job layer (repo modules + pinned cloudflared) + the `--salad-step5` worker. Built by Claude after a small Codex derivation change, then verified, Linux-checked, pushed and pinned as `step5Image`. Building and pushing **need owner approval**. Then attempt 1 of step 5, also with approval.
+
+## Step 5 T3: image v5 built, verified, pushed and pinned (2026-11-27, owner-approved; no GPU run)
+
+- **Derivation (Codex, write-capable, medium):** `tools/gpu-smoke/derive_salad_step5_oci.py`, reviewed and committed by Claude.
+  - v5 = **all 20 pinned v4 layers reused byte-for-byte** + **one deterministic top layer** of current repo modules: `salad_host_preflight`, `salad_identity_probe`, `salad_enrollment_key`, `salad_enrollment_client`, `salad_enrollment_rehearsal`, `salad_step5_job`, `worker.py` and `generation_guard.py`.
+  - The model, cloudflared and reference assets are inherited from v4 unchanged.
+  - The step 5 group command pins `salad_enrollment_rehearsal.py --step5`, and the job loop runs only with that flag. Step 4's pinned command lacks it, and group commands are compared exactly.
+- **Build (Claude):**
+  - **`sha256:7f9cb21c7549135ed83423fde12dc2b8a21d89a9616ed335b4bf55c999e68fd5`**, identical across two builds (about 3.5 min each).
+  - 21 layers, **7,603 MB** compressed; the new top layer is 16.5 KB.
+  - Local: `D:\SlipUpClipz-GPU-Validation\salad-step5-v5-oci`, plus `-repro` (the reused blobs are hard-linked).
+- **`--verify`: PASS, all 12 checks:**
+  - blobs verified;
+  - the pinned v4 layers and config;
+  - the modules match the repo;
+  - no new whiteouts (v4's legitimate whiteout for the CPython tarball stays in its own layer);
+  - the cloudflared pin;
+  - the model, model manifest and torch are present;
+  - the espeak reference and its manifest are present;
+  - user 10001 and the original entrypoint.
+  
+  Claude also confirmed that the image's model and reference manifests are identical to the repo's.
+- **Linux check:** v5's top layer overlaid on slim v3's identical Python 3.11.16 rootfs (the full 7.6 GB unpack was avoided because C: has 7 GB free).
+  - All modules import.
+  - Asserted the `--step5` selection, the pinned sampling (top_k 50, top_p 1.0, repetition penalty 1.05, temperature 1.05), the stub guard and the client fixes.
+  - Enrollment, client, orchestrator and step 5 job suites: **36/36 OK**.
+  - Not covered: real torch/CUDA generation, which needs the GPU.
+- **Push:** `PASS OCI_PUSH`, uploading only the top layer and the config; all 20 v4 blobs were already present.
+  - The GHCR reader returns v5 with a matching body digest (21 layers).
+  - Anonymous token request: **401** (private).
+- **Pins (Claude, mechanical):** `log-attestation.cjs` `STEP5_IMAGE_DIGEST` = v5 (the placeholder is removed), and the push allowlist adds v5.
+- **Tests:** full `npm run test:cloud` with PostgreSQL 17, OpenSSL and `SLIPUP_TEST_PYTHON` = 3.11: **333/333, 0 skipped**. Python suites OK on 3.10 and 3.11.
+- **Live-run notes for step 5 attempt 1** (needs owner approval):
+  - a **first-digest pending of up to about 10 min is expected** (v4 took about 10 min the first time). It falls in the 30 min admission window and is not billed;
+  - a 7.6 GB pull of up to about 10+ min falls within H (25 min from Run admission);
+  - the model load plus generation must fit the 2 min tail after A;
+  - success is judged only by PASS with `verified-result`, plus the worker's `assigned`/`generated`/`uploaded` lines and the stored result receipt;
+  - expected cost under $0.10.
+- **Codex usage on step 5:** design, adversarial review, T1, T2 and T3 (5 medium tasks). The current allowance is not visible to Claude.
