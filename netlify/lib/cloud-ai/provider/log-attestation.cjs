@@ -12,9 +12,9 @@ const sha = /^[0-9a-f]{64}$/
 const machine = /^[A-Za-z0-9_-]{1,80}$/
 const completenessMs = 30_000
 const invalid = () => Error('log_attestation_denied')
-// Step 4 runs slim v2 (enrollment layer rebuilt from repo modules: bounded /challenge retry), derived by derive_salad_enrollment_slim_oci.py from v4
+// Step 4 runs slim v3 (enrollment layer from repo: retry, check codes, 540 s ceiling client), derived by derive_salad_enrollment_slim_oci.py from v4
 // (sha256:87da91fe..., kept as the full AI image). Live attempt 2 hit the startup deadline while the 7.5 GB v4 pulled.
-const step4Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:d78fffed2e0286358bad9665b9a472ced01bd65e142807d6b05eb28f1ed51c26'
+const step4Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:60b531002fb6f860a72dd1be9aef7160d727e2de9a8c2bbedbe4120bb2c41372'
 const step4TokenNames = Object.freeze(['TUNNEL_SERVICE_TOKEN_ID', 'TUNNEL_SERVICE_TOKEN_SECRET'])
 const tokenValue = /^[\x21-\x7e]{1,512}$/
 const hostname = /^(?=.{1,63}\.slipupclipz\.com$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.slipupclipz\.com$/

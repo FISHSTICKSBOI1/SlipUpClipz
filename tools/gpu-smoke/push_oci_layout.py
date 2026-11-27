@@ -22,7 +22,8 @@ DIGEST = "sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8
 ALLOWED_DIGESTS = frozenset({
     "sha256:87da91feecbf7d7ccd011a4c6991d3629a28c7af52517a600f55e4fcab50c4a7",  # v4: full AI image + enrollment rehearsal + cloudflared 2026.11.2 (pushed)
     "sha256:fd5cf275df9b0bc270ad904be3ad226fb4d26920c3090f4d2b13eae36b956136",  # slim v1: enrollment-only, derived from v4 (no weights/PyTorch/CUDA); superseded
-    "sha256:d78fffed2e0286358bad9665b9a472ced01bd65e142807d6b05eb28f1ed51c26",  # slim v2: enrollment layer rebuilt from repo (bounded /challenge retry, 0c998a8d)
+    "sha256:d78fffed2e0286358bad9665b9a472ced01bd65e142807d6b05eb28f1ed51c26",  # slim v2: bounded /challenge retry (0c998a8d); superseded
+    "sha256:60b531002fb6f860a72dd1be9aef7160d727e2de9a8c2bbedbe4120bb2c41372",  # slim v3: + check codes, deadline race fix (b739ddc7)
     DIGEST,
     "sha256:e3d2fc21f227ab0d0deb099e46e08daa723313c21a0fe12f28906af076d82cb0",
     "sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9",  # v3: sanitized IMDS failure cause (status/errno)
