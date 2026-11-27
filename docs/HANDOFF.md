@@ -1195,3 +1195,26 @@ The building blocks are done, but the **control-host composition** for a live ru
   - **T2 (Codex):** the synthetic one-job source on the control host, the in-container job loop (assignment, reference, `worker.py` with pinned settings, upload), and a PASS that requires a control-host-verified result.
   - **Then (Claude):** a no-GPU rehearsal with a local worker.
   - **Then T3:** image v5, which needs owner approval to build and push.
+
+## Step 5 T2: synthetic job over mTLS implemented (2026-11-26; no GPU run)
+
+- **Codex (write-capable, medium)** delivered `step5-t2-job.patch` (13 files); Claude reviewed, applied and committed it. Codex's own suite run had 1 failure and 8 skips from its sandbox.
+- **Control host** (`provider/step5-job.cjs`, step 5 only):
+  - one job for the bound worker, using the pinned espeak synthetic reference (`reference.manifest.json`) and the fixed prompt;
+  - the reference is served only to the bound execution;
+  - exactly one result is accepted before D, through upload authorization and execution proof, while the bound pair is still the single running instance;
+  - the result is verified with the existing strict `wav.cjs` checks (RIFF, PCM, mono, 24 kHz, 16-bit, 12 MB or less), a 0.3–30 s duration and a sha256 match;
+  - it is stored privately with a receipt, and any second, late or wrongly bound result is rejected.
+- **Container** (`salad_step5_job.py`):
+  - after `mtls_accepted`: assignment, then reference (pinned-manifest check), then `worker.py --salad-step5` in an isolated subprocess (env stripped of tunnel credentials, Python network-deny hook), then upload;
+  - output is fixed lines only: `assigned`, `generated`, `uploaded`, and `job_failed code=…`.
+- **`worker.py`:** the `--salad-step5` flag checks for an RTX 3090 (the Salad class) instead of an RTX 4090, and uses **exactly** the pinned `SAMPLING`, ignoring model defaults. Temperature and subtalker temperature stay hard-coded at 1.05, with top_k 50, top_p 1.0 and repetition penalty 1.05.
+- **PASS rule:** step 5 PASS requires `verified-result`. `credential-expired` or `captured` without a verified result is a non-compromise FAIL (`no-verified-result`). Step 4 semantics are unchanged.
+- **Rehearsal stub:** a stub generator (a 0.5 s 440 Hz WAV) runs only with `SLIPUP_STEP5_REHEARSAL_STUB=1` and when no `SALAD*`, `TUNNEL_SERVICE_TOKEN_*` or pilot-host variables are present. It is therefore refused in any live container, and the real path refuses if the flag is set.
+- **Tests (Claude-run):**
+  - Full `npm run test:cloud` with PostgreSQL 17 and OpenSSL and **`SLIPUP_TEST_PYTHON` = Python 3.11** (the image's version): **332/332, 0 skipped**. This includes the real-mTLS step 5 job end-to-end test (disposable PostgreSQL, OpenSSL, Python job loop with the stub, result verified and stored), and the window, drift, H, PASS and FAIL cases.
+  - Python suites: OK on 3.10 and 3.11.
+- **Environment note:** with the host default Python **3.10**, the end-to-end test fails at `reference_failed`. The cause is pre-existing: `worker.py` `sha256()` uses `hashlib.file_digest`, which needs 3.11+. Production is unaffected (the image runs 3.11.16). Run the Node suite with `SLIPUP_TEST_PYTHON` set to 3.11.
+- **No-GPU rehearsal:** the step 5 job path (enrollment, then mTLS, then assignment, reference, generation stub, upload, verification, storage, then PASS) was exercised end to end by the real loopback test above. The launcher, guard and window path was rehearsed earlier with the fake-Salad preload for step 4.
+  - **Not yet exercised:** the full `Invoke-SaladStep5.ps1` launcher path under the fake-Salad preload with a local worker, and real Qwen generation (which needs the GPU image).
+- **Next:** T3, **image v5** = v4 AI layers + the enrollment and job layer (repo modules + pinned cloudflared) + the `--salad-step5` worker. Built by Claude after a small Codex derivation change, then verified, Linux-checked, pushed and pinned as `step5Image`. Building and pushing **need owner approval**. Then attempt 1 of step 5, also with approval.
