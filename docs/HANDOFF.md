@@ -1303,3 +1303,13 @@ The building blocks are done, but the **control-host composition** for a live ru
   - make the step 5 fixtures and the fake preload live-shaped (no `stream` label), with a regression test;
   - optionally widen the generation-time cross-clock tolerance from 1 s to a small bounded value (for example 5 s), owner's call.
   - This changes the control host only, not the image, so v5 stays valid. Deferred: the Create timeout handling.
+
+### Step 5 attempt 1 fix: stream-label filter (2026-11-27, owner-approved; no GPU run)
+
+- **Codex (low effort) patch, reviewed and committed by Claude.** `processExit` in `step5-job.cjs` now applies the enrollment rule: it rejects an explicit non-`stdout` stream and accepts an absent label. That is a one-line change.
+- **Tests:** the step 5 fixtures and the fake preload now emit label-less records, matching live Salad. There are two new regression tests (a label-less record is accepted and commits once; an explicit `stderr` record stays pending), and the loopback e2e is renamed for label-less logs.
+- **Unchanged:** the 1 s cross-clock tolerance on `gen_seconds`, per the owner's decision.
+- **Image:** control-host-only change, so image v5 (`7f9cb21c…`) stays valid with no rebuild.
+- **Tests (Claude-run):** full `npm run test:cloud` with PostgreSQL 17, OpenSSL and `SLIPUP_TEST_PYTHON` = 3.11: **334/334, 0 skipped**, including the label-less real-mTLS loopback e2e. Codex's sandbox could not run Python 3.11, so Claude ran it.
+- **Deferred:** the Create timeout handling.
+- **Next exact action:** owner approval for step 5 attempt 2 with the same image and windows. The first-digest pending should not recur, because v5 is already validated by Salad.
