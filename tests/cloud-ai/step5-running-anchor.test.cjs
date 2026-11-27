@@ -37,7 +37,7 @@ test('Step 5 accepts inclusive S and A and rejects events or receipts outside th
   let elapsed = 0
   const observe = () => createLogObservation({ group, leaseId, start, startupDeadline: cutoff,
     monotonic: () => elapsed, windowMode: runningAnchorMode })
-  for (const event of [line(start), line(cutoff, cutoff), line(start, cutoff)]) {
+  for (const event of [line(start), line(cutoff, cutoff), line(start, cutoff), line(start, start - 1_121)]) {
     const read = observe()
     assert.equal(read([event, event], running), null)
     elapsed += 30_000
@@ -45,7 +45,7 @@ test('Step 5 accepts inclusive S and A and rejects events or receipts outside th
     assert.equal(read([event, line(start + 1)], running), fingerprint)
     assert.throws(() => read([event, line(start + 1, start + 1, '2'.repeat(64))], running), /denied/)
   }
-  for (const event of [line(start - 1), line(cutoff + 1), line(start, cutoff + 1),
+  for (const event of [line(start, start - 5_001), line(start - 1), line(cutoff + 1), line(start, cutoff + 1),
     { ...line(start, cutoff), receive_time: iso(cutoff).replace('.000', '.000000001') }]) {
     assert.throws(() => observe()([event], running), /denied/)
   }
@@ -83,6 +83,8 @@ test('Step 5 pins the explicit job-loop command and Step 4 pins enrollment only'
 
 test('Step 5 expires Create and Run admission at the same boundary and pins the worker ceiling', async () => {
   const params = await parameters()
+  assert.equal(step5Windows.hardCeilingMs, 35 * 60_000)
+  assert.ok(step5Windows.workerCeilingMs > step5Windows.admissionMs + step5Windows.hardCeilingMs)
   const end = params.admissionExpiresAt
   assert.deepEqual(step5Admission(params, end - 1), { admittedAt: end - 1, deadline: end - 1 + step5Windows.hardCeilingMs })
   assert.throws(() => step5Admission(params, end), /denied/)
@@ -92,7 +94,7 @@ test('Step 5 expires Create and Run admission at the same boundary and pins the 
     base: 'http://127.0.0.1:1', allowTestLoopback: true }), /log_attestation_denied/)
 })
 
-async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms, verified = () => false, expireEarly = false } = {}) {
+async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms, verified = () => false, expireEarly = false, logs = () => [line(epoch + pull - 4000)] } = {}) {
   const params = await parameters()
   const target = { ...step5Target(params, Object.fromEntries(Object.entries(tokens)
     .map(([key, value]) => [key, tokenHash(value)])), groupId, image), hourlyMicros: 100_000 }
@@ -118,7 +120,11 @@ async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms
     }
     const isRunning = started && elapsed >= pull
     if (suffix === 'instances') payload = { instances: isRunning ? drift([instance], elapsed) : [] }
-    else if (suffix === 'log-entries') payload = { items: [line(epoch + pull - 4000)] }
+    else if (suffix === 'log-entries') {
+      const items = logs(elapsed)
+      if (items === null) return send(503)
+      payload = { items }
+    }
     else if (deleted) return send(404)
     else payload = { name: group, id: groupId, organization_name: 'slipupclipz', project_name: 'default',
       replicas: 1, priority: 'high', pending_change: false, autostart_policy: false, restart_policy: 'never',
@@ -250,5 +256,20 @@ for (const [name, replacement] of [
     assert.equal(run.exit, 1)
     assert.equal(run.evidence.reason, 'attestation-drift')
     assert.deepEqual(run.calls.find(([call]) => call === 'close'), ['close', pull + 15_000, true])
+  })
+}
+
+for (const [reason, logs, compromised] of [
+  ['attestation-evidence-invalid', () => [line(epoch - 1)], false],
+  ['attestation-drift', at => [line(at > 90_000 ? epoch - 1 : epoch + 56_000)], true],
+  ['poll', () => null, true],
+]) {
+  test('Step 5 reports ' + reason + ' for log polling failure', async t => {
+    const run = await rehearse(t, { pull: 60_000, logs })
+    assert.equal(run.exit, 1)
+    assert.equal(run.evidence.reason, reason)
+    assert.ok(run.output.some(line => line.includes('stage=' + reason + ' ')))
+    assert.equal(run.output.includes('ALERT ATTESTATION_COMPROMISED'), compromised)
+    assert.equal(run.calls.find(([call]) => call === 'close')[2], compromised)
   })
 }

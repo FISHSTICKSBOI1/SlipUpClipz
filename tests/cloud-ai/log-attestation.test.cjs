@@ -233,11 +233,11 @@ for (const [startupMs, budgetMs] of [[200_000, 120_000], [70_000, 25_000]]) {
 }
 
 for (const [name, options, reason] of [
-  ['machine drift', { instances: s => [s.at > 30_000 ? { ...instance, machine_id: 'different' } : instance] }, 'poll'],
+  ['machine drift', { instances: s => [s.at > 30_000 ? { ...instance, machine_id: 'different' } : instance] }, 'attestation-drift'],
   ['second fingerprint', { logs: s => s.at <= 30_000 ? [line()] : [line(),
-    line({ json_log: { ...line().json_log, slipup_enrollment_key: 'b'.repeat(64) } })] }, 'poll'],
-  ['missing original event', { logs: s => s.at <= 30_000 ? [line()] : [] }, 'poll'],
-  ['stale event', { logs: s => s.at <= 30_000 ? [line()] : [line({ time: iso(epoch - 1) })] }, 'poll'],
+    line({ json_log: { ...line().json_log, slipup_enrollment_key: 'b'.repeat(64) } })] }, 'attestation-drift'],
+  ['missing original event', { logs: s => s.at <= 30_000 ? [line()] : [] }, 'attestation-drift'],
+  ['stale event', { logs: s => s.at <= 30_000 ? [line()] : [line({ time: iso(epoch - 1) })] }, 'attestation-drift'],
   ['expired startup', {}, 'operator-approval'],
   ['incorrect fingerprint', {}, 'operator-approval'],
   ['insufficient startup', { startupDeadline: epoch + 45_000 }, 'operator-approval'],
@@ -256,7 +256,7 @@ for (const [name, options, reason] of [
     assert.equal((await f.read('evidence')).reason, reason)
     assert.equal(prompts, name === 'insufficient startup' ? 0 : 1)
     assert.equal(f.state.approved, false)
-    assert.equal(f.state.calls.some(([call]) => call === 'generation'), reason === 'poll')
+    assert.equal(f.state.calls.some(([call]) => call === 'generation'), reason === 'attestation-drift')
     assert.equal((await f.challenge()).status, 403)
     assert.ok(f.state.deleted)
   })
@@ -395,7 +395,7 @@ for (const failure of ['timeout', 'revocation failure']) {
 for (const [name, options, reason] of [
   ['missing by startup deadline', { logs: () => [] }, 'startup-deadline'],
   ['multiple running instances', { instances: () => [instance, { ...instance, id: id(9) }] }, 'poll'],
-  ['machine drift', { instances: s => [s.at ? { ...instance, machine_id: 'different' } : instance] }, 'poll'],
+  ['machine drift', { instances: s => [s.at ? { ...instance, machine_id: 'different' } : instance] }, 'attestation-drift'],
   ['operator mismatch', { prompt: async () => fingerprint.slice(0, 15) }, 'operator-approval'],
   ['operator timeout', { prompt: async () => new Promise(() => {}), approvalTimeoutMs: 5 }, 'operator-approval'],
 ]) {
@@ -525,4 +525,13 @@ test('enrollment uses the trusted key and live Salad machine, and bounds the cre
   })
   await assert.rejects(imds(prove()), denied)
   assert.equal(consumed, 1)
+})
+
+test('Step 4 rejects invalid log evidence before operator approval without an alert', async t => {
+  const f = await fixture(t, { profile: 'step4', logs: () => [line({ time: iso(epoch - 1) })] })
+  assert.equal(await f.run(), 1)
+  assert.equal((await f.read('evidence')).reason, 'attestation-evidence-invalid')
+  assert.equal(f.state.approved, false)
+  assert.ok(f.state.output.some(line => line.includes('stage=attestation-evidence-invalid ')))
+  assert.ok(!f.state.output.some(line => line.startsWith('ALERT ')))
 })

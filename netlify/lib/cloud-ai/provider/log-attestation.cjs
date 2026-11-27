@@ -10,6 +10,7 @@ const mode = 'log-attested-synthetic'
 const field = 'slipup_enrollment_key'
 const sha = /^[0-9a-f]{64}$/
 const machine = /^[A-Za-z0-9_-]{1,80}$/
+const logReceiveSkewMs = 5_000
 const completenessMs = 30_000
 const invalid = () => Error('log_attestation_denied')
 // Step 4 runs slim v3 (enrollment layer from repo: retry, check codes, 540 s ceiling client), derived by derive_salad_enrollment_slim_oci.py from v4
@@ -20,8 +21,8 @@ const STEP5_IMAGE_DIGEST = '7f9cb21c7549135ed83423fde12dc2b8a21d89a9616ed335b4bf
 const step5Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + STEP5_IMAGE_DIGEST
 const runningAnchorMode = 'running-anchor'
 const step5Windows = Object.freeze({
-  admissionMs: 30 * 60_000, hardCeilingMs: 25 * 60_000, attestationMs: 5 * 60_000,
-  runTailMs: 2 * 60_000, workerCeilingMs: 55 * 60_000, setupMs: 3 * 60_000,
+  admissionMs: 30 * 60_000, hardCeilingMs: 35 * 60_000, attestationMs: 5 * 60_000,
+  runTailMs: 2 * 60_000, workerCeilingMs: 70 * 60_000, setupMs: 3 * 60_000,
 })
 
 function step5Admission(params, at) {
@@ -129,7 +130,7 @@ function createLogObservation({ group, leaseId, start, startupDeadline, monotoni
           labels.instance_id !== running.instanceId || labels.machine_id !== running.machineId) throw invalid()
       const time = timestamp(item.time)
       const received = timestamp(item.receive_time)
-      if (time < BigInt(start) * 1_000_000n || time > BigInt(startupDeadline) * 1_000_000n || received < time ||
+      if (time < BigInt(start) * 1_000_000n || time > BigInt(startupDeadline) * 1_000_000n || received < time - BigInt(logReceiveSkewMs) * 1_000_000n ||
           (windowMode === runningAnchorMode && received > BigInt(startupDeadline) * 1_000_000n)) throw invalid()
       const hash = createHash('sha256').update(JSON.stringify([keySha256, payload.lease, payload.v])).digest('hex')
       const id = JSON.stringify([String(time), String(received), Object.entries(labels).sort(), hash])
@@ -206,4 +207,4 @@ async function requireOperator({ binding, group, keySha256, output, prompt = ter
 }
 
 module.exports = { mode, assertSyntheticMode, singleRunning, matchesLogPilot, createLogObservation, readLogItems,
-  requireOperator, runningAnchorMode, step5Windows, step5Admission, step5Image, step4Image, step4Environment, step4TokenNames, tokenValue, tokenHash }
+  logReceiveSkewMs, requireOperator, runningAnchorMode, step5Windows, step5Admission, step5Image, step4Image, step4Environment, step4TokenNames, tokenValue, tokenHash }

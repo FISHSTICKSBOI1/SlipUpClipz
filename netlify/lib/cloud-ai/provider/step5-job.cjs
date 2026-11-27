@@ -8,6 +8,8 @@ const { inspectWav } = require('../wav.cjs')
 const { requestDigest } = require('../references.cjs')
 const { createSyntheticExitVerifier, isSyntheticPilotPolicy } = require('../synthetic-pilot-policy.cjs')
 
+const { logReceiveSkewMs } = require('./log-attestation.cjs')
+
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const referenceSha256 = 'af348bcbf8bb7918564b44632418cbc83b7095c036ef57ad88a7767cd7676938'
 const text = 'The lantern is ready.'
@@ -172,7 +174,7 @@ function processExit(items, { group, binding, from, end, media }) {
     const generatedAt = Date.parse(item.time)
     const receivedAt = Date.parse(item.receive_time)
     if (generatedAt < from) continue
-    if (!Number.isFinite(generatedAt) || !Number.isFinite(receivedAt) || receivedAt < generatedAt ||
+    if (!Number.isFinite(generatedAt) || !Number.isFinite(receivedAt) || receivedAt < generatedAt - logReceiveSkewMs ||
         receivedAt > end || receivedAt >= binding.runDeadline || item.text_log !== undefined ||
         labels.instance_id !== binding.instanceId || labels.machine_id !== binding.machineId ||
         Object.keys(status).length !== 3 || !Number.isFinite(status.duration_s) ||

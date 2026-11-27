@@ -187,6 +187,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       ? Math.min(remainingHard(), runningWindow.runDeadline - now(),
         runningWindow.runDeadline - runningWindow.at - (monotonic() - runningWindow.monotonicAt))
       : remainingHard()
+    const invalidLogEvidence = Error('attestation-evidence-invalid')
     const observedDrift = Error('attestation drift')
     const interrupt = new AbortController()
     let interruption
@@ -227,7 +228,9 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           stage = 'poll'
           reason = await (logMode ? observeAttestation() : observe())
         } catch (error) {
-          reason = logMode && error === observedDrift ? 'attestation-drift' : step5 && stage === 'poll' && remainingRun() <= 0 ? 'deadline' : stage
+          if (error === invalidLogEvidence) reason = invalidLogEvidence.message
+          else if (error === observedDrift) reason = 'attestation-drift'
+          else reason = step5 && stage === 'poll' && remainingRun() <= 0 ? 'deadline' : stage
           runStatus = httpStatus(error)
         }
         compromised = ['poll', 'attestation-drift'].includes(reason) && !interrupt.signal.aborted
@@ -394,24 +397,25 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       let seenInstance
       let seenMachine
       let bound
+      let operatorApproved = false
       let approvedKey
       let recordedExpiry
-      const drift = () => approvedKey || (step5 && bound) ? observedDrift : Error('attestation drift')
+      const drift = () => bound ? observedDrift : Error('attestation drift')
       const within = ms => AbortSignal.any([interrupt.signal, AbortSignal.timeout(Math.max(1, Math.ceil(ms)))])
       const checkInventory = async signal => {
         let snapshot
         try { snapshot = await poll(signal) }
-        catch (error) { if (step5 && bound && error instanceof TargetMismatch) throw drift(); throw error }
+        catch (error) { if (bound && error instanceof TargetMismatch) throw drift(); throw error }
         const at = now()
         const monotonicAt = monotonic()
         if (!matchesProfile(snapshot.record) || ['failed','succeeded','stopped'].includes(snapshot.record.current_state?.status) ||
             await attestationCall(({ signal }) => log.authority.supervisionIsCurrent(armBinding, signal), signal) !== true) {
-          throw step5 ? drift() : Error('attestation drift')
+          throw drift()
         }
         if (step5 && log.inventoryDrifted?.()) throw drift()
         let running
         try { running = singleRunning(snapshot) }
-        catch (error) { if (step5 && bound) throw drift(); throw error }
+        catch (error) { if (bound) throw drift(); throw error }
         if (step5 && !bound && running) {
           if (remainingHard() <= 0 || at >= deadline) return
           const window = await attestationCall(options => log.controller.latchRunningAnchor(logBinding,
@@ -442,11 +446,11 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         }
       }
       const checkLogs = async signal => {
-        const items = await readLogItems(request, { group, from: logsFrom, end: now(), signal })
         try {
+          const items = await readLogItems(request, { group, from: logsFrom, end: now(), signal })
           return observeLogs(items, bound)
         } catch (error) {
-          if (approvedKey && error.message === 'log_attestation_denied') throw drift()
+          if (error.message === 'log_attestation_denied') throw operatorApproved ? observedDrift : invalidLogEvidence
           throw error
         }
       }
@@ -470,6 +474,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
                 signal: within(approvalBudget), approvalBudget, approvalDeadline: now() + approvalBudget })
               if (monotonic() >= approvalEnds || startupRemaining() <= 0) throw Error('approval window')
             } catch { return 'operator-approval' }
+            operatorApproved = true
             const confirm = within(startupRemaining())
             const prepare = () => attestationCall(options => log.prepareGeneration(bound, options), confirm, startupRemaining())
             if (!step5) await prepare()

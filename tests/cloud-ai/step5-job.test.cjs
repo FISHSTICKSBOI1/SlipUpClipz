@@ -62,11 +62,11 @@ async function setup(t) {
     try { return await job.handleWorker(input) }
     finally { release() }
   }
-  function proof(changes) {
+  function proof(changes, receiveSkewMs = 0) {
     const time = new Date(at += 1000).toISOString()
     logs = [{ resource: { type: 'container', labels: { project_name: 'default', container_group_name: group,
       instance_id: binding.instanceId, machine_id: binding.machineId, ...changes } },
-    json_log: { rehearsal: 'generated', duration_s: 0.5, gen_seconds: 1 }, time, receive_time: time }]
+    json_log: { rehearsal: 'generated', duration_s: 0.5, gen_seconds: 1 }, time, receive_time: new Date(at + receiveSkewMs).toISOString() }]
   }
   return { assignment, binding, job, reference, worker, upload, proof,
     atDeadline: () => { at = binding.runDeadline },
@@ -88,7 +88,7 @@ test('result requires a separate exit observation and commits exactly once with 
   await reference(worker)
   assert.deepEqual(await upload(), { pending: true })
   assert.equal(receiptExists(), false)
-  proof()
+  proof(undefined, -1_100)
   const contenders = await Promise.allSettled([upload(), upload()])
   assert.equal(contenders.filter(value => value.status === 'fulfilled').length, 1)
   assert.ok(contenders.some(value => value.value?.received === true))
