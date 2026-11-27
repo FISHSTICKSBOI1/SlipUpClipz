@@ -1019,3 +1019,31 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Housekeeping (owner decision):** Codex sandbox leftovers in the main `SlipUpClipz` checkout, all untracked: `.codex-step4-approval-snapshot\` (~55 MB), `step4-work-1038b8db\`, `step4-operator-approval.patch`, `step4-challenge-retry.patch`.
 - **Codex usage:** 6 medium tasks this session (4 read-only, 2 write-capable) plus 1 accidental tiny task. The remaining weekly allowance is not visible to Claude.
 - **Next exact action:** owner approves the slim image v2 rebuild and push, with Codex implementing the derivation change. Then a no-GPU check, then attempt 6 only with approval.
+
+## Slim image v2 (bounded /challenge retry client): built, verified, pushed (2026-11-26, owner-approved; no GPU run)
+
+- **Derivation (Codex, write-capable, medium):** `--cloudflared PATH` makes the slim build replace v4's reused enrollment layer with a fresh deterministic one, built by `derive_salad_probe_oci.layer(V4_FILES, cloudflared)`. That builder enforces the pinned cloudflared SHA-256, root:root, mtime 0, 0644 modules, 0755 `bin/cloudflared` and gzip mtime 0. Without the flag, v1 is unchanged. Claude reviewed and committed it.
+- **Builds (Claude):**
+  - **v1 rebuilt without the flag:** `fd5cf275…`, byte-identical (regression check).
+  - **v2:** **`sha256:d78fffed2e0286358bad9665b9a472ced01bd65e142807d6b05eb28f1ed51c26`**, identical across two builds. 6 layers, **102.0 MB** compressed. The only new layer is the enrollment layer `b16ef886…` (19.96 MB).
+  - Local layout: `D:\SlipUpClipz-GPU-Validation\salad-enrollment-slim-v2-oci`, plus a `-repro` copy.
+- **Verification:**
+  - `--verify` v2: **PASS, all 11 checks**, including `modules_match_repo`. Old v1 now fails `modules_match_repo`, which is correct.
+  - **Linux:** v2 rootfs unpacked, run with `unshare --root`.
+    - The image's `/opt/qwen/salad_enrollment_client.py` **contains the new retry code** (asserted).
+    - Python 3.11.16 / OpenSSL 3.5.8, no torch, all 5 modules import, cloudflared 2026.11.2, CA bundle present.
+    - The enrollment suites pass 27/27 under the image's interpreter.
+- **Tests:**
+  - Python suites under **Python 3.11 (the image version): 42/42 OK**.
+  - **Open item:** under the host's default Python **3.10.11**, 4 new derivation tests error because `unittest.TestCase.enterContext` only exists from 3.11. This is a test-compatibility issue, not logic; follow-up for Codex.
+  - Full `npm run test:cloud` with PostgreSQL 17 and OpenSSL and the v2 pin: **293/293, 0 skipped**.
+- **Push:** `PASS OCI_PUSH`, uploading only the new enrollment layer and the config.
+  - Independent check: the GHCR reader fetches v2 and v4 with **matching body digests** (v4 still 20 layers, 7,603 MB).
+  - Anonymous token request: **401**, so the image stays private.
+- **Pins (Claude, mechanical integration):**
+  - `log-attestation.cjs` `step4Image` → v2, and the step 4 test pin.
+  - `push_oci_layout.py` allowlists v2; v1 is kept and marked superseded.
+  - `Invoke-SaladStep4.ps1 -Phase Push` → the `slim-v2-oci` layout.
+- **Unchanged:** all security windows, approval, watchdog, certificate, revocation and retirement safeguards. The full v4 image is untouched.
+- **Codex usage:** 7 medium tasks this session (4 read-only, 3 write-capable) plus 1 accidental tiny task. The current allowance is not visible to Claude.
+- **Next exact action:** owner approval for live attempt 6 with slim v2. The same labeled-window sequence applies; revoke and mint a fresh Access token first.
