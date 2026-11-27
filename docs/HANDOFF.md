@@ -1475,3 +1475,18 @@ The building blocks are done, but the **control-host composition** for a live ru
      - still deny a record received after D, a label mismatch, a second `generated` record, and a duration mismatch.
 - **Owner action (optional, system setting):** start Windows Time (`w32time`) on the control host so its clock is NTP-synchronized. That shrinks every cross-clock margin.
 - **Next exact action:** the owner approves the fix → Codex implements → Claude reviews, replays the real records and runs the full suite (Python 3.11) → owner approves attempt 4 (image v5, same procedure).
+
+### Step 5 result-proof race fix (2026-11-27, owner-approved; no GPU run)
+
+- **Codex (low effort) patch, reviewed and committed by Claude:**
+  - `processExit` now allows `receivedAt <= end + logReceiveSkewMs` (5 s), fixing the end-captured-before-query race.
+  - Every other check is unchanged, now as separate named denials: shape, time order, run deadline, labels, duration, the 1 s gen-time tolerance, and duplicate. The WAV, sha256 and authorization checks are unchanged.
+  - Each denial is recorded with a **fixed enum** (no audio, paths, keys or tokens) in `step5-media/result-denials.jsonl`, and shown as `reason=<enum>` on the `no-verified-result` FAIL line.
+  - Worker-facing responses are unchanged, so image v5 stays valid and nothing was rebuilt.
+- **Claude replay of the real attempt 3 records through the patched verifier:**
+  - **accepted:** the race (`end` = receivedAt − 0.3 s and − 0.05 s); host 0.5 s behind; host 0.75 s ahead (measured);
+  - **denied with the right enum:** received after end + 5 s (`exit_receive_late`); at or after D (`exit_run_deadline`); wrong machine (`exit_labels`); duration mismatch (`exit_duration`); gen time beyond elapsed + 1 s (`exit_gen_time`); a second distinct record (`exit_duplicate`).
+- **Full suite:** `npm run test:cloud` with PostgreSQL 17, OpenSSL and Python 3.11: **349/349, 0 skipped**.
+- **Next exact action:** owner approval for step 5 attempt 4 (image v5, the procedure in RESUME HERE).
+  - **Optional:** start the Windows Time service first to narrow cross-clock margins.
+  - **Success** means PASS `verified-result`, the worker's `uploaded` line, and `step5-media/result.wav` + `receipt.json` saved locally for listening.
