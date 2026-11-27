@@ -1081,3 +1081,30 @@ The building blocks are done, but the **control-host composition** for a live ru
   - **Tests** per the diagnosis.
   - The client changes mean slim image v3 is needed for a live run.
 - **Next exact action:** the owner decides on the fixes. No rebuild and no attempt 7 without approval.
+
+## Fixes for attempt 6 (2026-11-26, owner-approved fixes 1-3; no GPU run)
+
+- **Implementation (Codex, write-capable, medium, plus a low-effort race fix):** see the commit after `564af97a`. Delivered as `step4-attempt6-fixes.patch` and `step4-deadline-race.patch` in `SlipUpClipz\`; Claude applied both after `git apply --check`.
+  1. **Credential lifetime:** step 4 lifetime is **min(issue + 540 s, run deadline)**, a 60 s skew margin below the worker's unchanged 600 s check. This tightens the cap. Other profiles keep 600 s.
+  2. **Worker check codes:** `enrollment_response_invalid` now carries a fixed `check`:
+     - for the challenge reply: `json`, `nonce`, `attestation` or `binding`;
+     - for `/complete`: `generation`, `expiry_type`, `expiry_past`, `expiry_upper`, `certificate_pem` or `ca_pem`.
+     
+     Expiry failures also carry an integer `skew_bucket_s` clamped to ±600. The values are enum strings and integers only. A deadline-clipped timeout is now `enrollment_startup_deadline` (race fix).
+  3. **Supervisor and controller:** `enrollmentState` binds `instance_id`/`machine_id`, requires exactly one row, and returns certificate existence, recorded expiry and revocation.
+     - Unissued past the cutoff → `enrollment-deadline`.
+     - An issued certificate past its **recorded** expiry → `credential-expired`, with no alert.
+     - Revocation, a changed recorded expiry, a certificate disappearing early, inconsistent fields, and inventory or log drift after approval → `attestation-drift` with `ALERT ATTESTATION_COMPROMISED`.
+     - API and DB errors keep `stage=poll`.
+  4. **Compatibility:** the derive tests now run on Python 3.10.
+- **Claude review:** the controller SQL, issuance ceiling, supervisor branches and worker checks were reviewed line by line, with no weakened check. `_response` guarantees a dict, so the new `.get()` calls are safe.
+  - Claude found that `test_post_timeout_is_bounded_by_startup_deadline` failed 3/4 on Python 3.11, traced it to a real misclassification race, and had Codex fix it. It then passed 15/15 on both 3.10 and 3.11.
+  - **Semantic note for the owner:** `credential-expired`, like the existing `captured`, ends as a **PASS**. Neither proves the worker used its certificate over mTLS. Live success must still be confirmed from the worker's `enrolled`/`mtls_accepted` log lines. The optional server-side mTLS acknowledgement (not approved) would close this.
+- **Tests (Claude-run):**
+  - Full `npm run test:cloud` with PostgreSQL 17 and OpenSSL: **305/305, 0 skipped**. This includes real loopback runs for step 3 and step 4 that reproduce attempt 6's issuer-ahead clock skew with the binding credential ceiling, and they enroll through mTLS.
+  - Python suites: **OK on 3.10 and on 3.11**.
+  - Linux run with slim v2's own Python 3.11.16 / OpenSSL 3.5.8 (unpacked rootfs): enrollment suites **31/31 OK** with the new code.
+- **Image:** the worker client changed, so **slim image v3** (`--cloudflared` derivation, verify, Linux check, push, pin) is needed before a live run. This needs owner approval.
+- **Codex leftovers** in the main `SlipUpClipz` checkout, all untracked: `.codex-step4-approval-snapshot\`, `step4-work-*`, and 5 `.patch` files. They are untouched pending the owner's decision.
+- **Codex usage:** 10 tasks this session (8 medium, 1 low, 1 accidental tiny); the current allowance is not visible to Claude.
+- **Next exact action:** owner approval for the slim v3 rebuild and push, then attempt 7 (separate approval).
