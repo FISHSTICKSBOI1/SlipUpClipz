@@ -871,3 +871,34 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Collaboration rules:** reinforced in `C:\Users\FISHS\Projects\CLAUDE.md`, outside the repo; it covers all worktrees. Claude commands and reviews; Codex implements. Claude codes directly only for a critical intervention, an important correction or an exceptional circumstance, and tells the owner when Codex usage runs out.
 - **Codex usage:** two medium-effort read-only runs this session (the attempt 3 diagnosis and the fix review). The owner reported 13% weekly remaining before them; the current figure is not visible to Claude.
 - **Next exact action:** owner approval for live attempt 4.
+
+## Step 4 live rehearsal, attempt 4 (slim image + setup heartbeat): reached operator approval; approval timed out (2026-11-26)
+
+- **Pre-checks, all passed:**
+  - Connector started at 17:50 in a labeled window.
+  - Fresh Access token: `PASS ACCESS_TOKEN_BOTH_HOSTNAMES` (502 with it, 403 without).
+  - Prepare: 17:52:49.
+  - Create: group `slipupclipz-cloud-desktop-synthetic-step4-b74077` was **stopped and matched about 24 s after Create**.
+- **Run.** This is the first time the full live path got this far:
+  - `GUARD armed`, both prompts, `PASS SALAD_STEP4_CONTROL_HOST_READY`, `PHASE stopped`.
+  - Start at 17:55:46; `deploying` twice; **`running` at 17:56:17, 31 s after Start**.
+  - The worker's enrollment-key line appeared in the Salad logs, and the 30 s completeness check passed.
+  - **`ENROLLMENT_APPROVAL group=… instance_id=… machine_id=… lease=6dd58750-… fingerprint=46605d53…`** was printed with the 16-hex prompt.
+- **Outcome:** the **30 s approval window expired** before the owner could compare both IDs with the Salad portal and type the prefix.
+  - The supervisor failed safe with `FAIL SALAD_STEP4 stage=operator-approval`: Stop at 17:57:33, deleted, absent twice; `retiredAt` 17:57:56; elapsed 130 s.
+  - Receipt: `workerGeneration=null`, so **no certificate or worker generation was issued**. No `REVOCATION_UNCONFIRMED`.
+  - `GUARD left armed` by design. The guard fired `stale-heartbeat` at about 17:59:30 against the already-deleted group and exited.
+  - Claude confirmed the **group 404**; only the three older stopped groups remain.
+  - Billable time was about 1.3 min Running, roughly $0.005; the owner should confirm the balance.
+  - State is archived to `step4-attempt4/`, with the private PEM deleted.
+- **Proven live for the first time:**
+  - slim-image start in about 31 s
+  - setup heartbeat hand-off under real Salad
+  - the `cloudflared` forwarders' environment
+  - the in-container key generation and fingerprint log line
+  - Salad log attestation and completeness, and the operator prompt
+  - supervisor and guard retirement after an approval timeout
+- **Not yet proven:** operator approval, challenge and certificate issuance, `enrolled`/`mtls_accepted`, and certificate revocation after a successful enrollment.
+- **Finding:** the 30 s approval window (`logConfig` caps `approvalTimeoutMs` at 30 s) is too short to compare two IDs manually in the portal and type the fingerprint prefix.
+  - The owner asked Codex to design a safer, more usable approval procedure without weakening attestation freshness, generation fencing, certificate caps or deadlines. Codex is running a read-only design task (medium effort).
+- **Next exact action:** review Codex's design, then the owner decides. No GPU run without approval.
