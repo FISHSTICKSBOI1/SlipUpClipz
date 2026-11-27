@@ -766,3 +766,38 @@ The building blocks are done, but the **control-host composition** for a live ru
   4. Run with the 30 s approval
   
   The Access token from attempt 2 should be revoked first and a new one minted for attempt 3.
+
+## Step 4 live rehearsal, attempt 3 (slim image): guard fired during control-host setup, before Start (2026-11-26)
+
+- **Pre-checks, all passed:**
+  - The attempt 2 connector timed out at 16:42; a fresh one started at 16:44:45 in a labeled window.
+  - Token check: `PASS ACCESS_TOKEN_BOTH_HOSTNAMES`. With the token both hostnames returned **502**; without it, **403**. The pass rule no longer requires an Access cookie.
+  - Prepare: 16:46:33.
+  - Create: group `…-step4-*`, ID in `step4-attempt3/group-id.txt`. **Stopped about 17 s after Create** with every field matched: the slim image validated almost at once, against 10 min for v4.
+- **Run (labeled window, transcript):** `GUARD armed`, then both masked token prompts, then **`FAIL SALAD_STEP4 stage=setup http=0`**, then `GUARD left armed`. There was no `CONTROL_HOST_READY` and no `PHASE`, so **Start was never sent and nothing was billed**.
+- **Timeline:**
+
+  | Time | Event |
+  |---|---|
+  | 16:48:13 | Run claimed; guard armed |
+  | 16:51:14 | Guard `no-heartbeat` after 180 s; emergency marker written |
+  | 16:51:37 | Guard emergency stop finished |
+  | 16:52:12 | Transcript end time, about 1 min **after** the marker |
+
+  Claude confirmed the **group 404**; only the three older stopped groups remain. The attempt 3 private PEM is deleted and the state is archived in `step4-attempt3/`.
+  - That folder also holds an inert `step4-pg-*` data directory. It came from Claude's later **non-live** `-Phase ControlHost` reproduction, which printed `PASS SALAD_STEP4_CONTROL_HOST_READY`; no PostgreSQL is still running from it.
+- **Diagnosis:** Codex did a read-only review (`agent-inbox/claude/step4-attempt3-diagnosis.md`), and Claude verified the timing independently.
+  - **Root cause:** the guard's 180 s no-heartbeat limit is armed **before** the control host's masked token prompts. The supervisor's heartbeat only starts after both prompts, PostgreSQL boot and migrations. Slow token entry, plus boot, passed 180 s. The guard correctly wrote the emergency marker, and compose's pre-ready emergency check aborted setup. This was a fail-safe outcome, not a defect in enrollment.
+  - **Ruled out by timing:**
+    - Codex's first-ranked cause, an empty or rejected secret. It would have failed within seconds.
+    - The slim digest, which passes every pre-ready check.
+    - The Create DPAPI change.
+  - Attempt 2 took 59 s from claim to the first `PHASE`, token entry included.
+- **Proposed fix (owner approval needed; heartbeat monitoring is a protected safeguard):**
+  1. The control host writes the same `run/heartbeat` file from the moment it starts, through the prompts and boot. The guard then measures control-host liveness with its existing **90 s stale-heartbeat** rule instead of the 180 s no-heartbeat rule. The windows are unchanged and a dead process is still caught; nothing billable happens before Start.
+  2. Recheck the emergency marker right after token input (Codex suggestion).
+  3. A fixed-enum, secret-free `reason=` suffix on setup failures (`TOKEN_INPUT | EMERGENCY | INTERRUPTED | SALAD_CONFIG | CONTROL_HOST | SUPERVISOR_CONFIG | RECEIPT_KEYS | OUTPUT_DIR | OTHER`).
+
+  Operator workaround without code changes: have both token values ready and paste each as a single line within about 1 min of `GUARD armed`.
+- **Codex usage:** one medium-effort read-only diagnosis; the owner reported 13% weekly remaining before it.
+- **Next exact action:** owner decision on the fix above, then one review round. No GPU run without approval.
