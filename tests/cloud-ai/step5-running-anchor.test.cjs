@@ -8,9 +8,9 @@ const { mkdtemp, readFile, rm } = require('node:fs/promises')
 const { createServer } = require('node:http')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
-const { createLogObservation, mode, runningAnchorMode, step5Windows, step5Admission, tokenHash } =
+const { createLogObservation, matchesLogPilot, mode, runningAnchorMode, step5Windows, step5Admission, tokenHash } =
   require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
-const { step5Target, manageGroup } = require('../../tools/desktop-cloud-preview/salad-pilot-group.cjs')
+const { step4Target, step5Target, manageGroup } = require('../../tools/desktop-cloud-preview/salad-pilot-group.cjs')
 const { supervise } = require('../../tools/desktop-cloud-preview/salad-step3-supervisor.cjs')
 const { createSyntheticPilotPolicy } = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
 
@@ -58,6 +58,28 @@ async function parameters() {
     caPem: await readFile(join(__dirname, 'tls-fixtures', 'localhost-cert.pem'), 'utf8'),
     enrollHost: 'test-enroll.slipupclipz.com', workerHost: 'test-worker.slipupclipz.com' }
 }
+
+test('Step 5 pins the explicit job-loop command and Step 4 pins enrollment only', async () => {
+  const params = await parameters()
+  const hashes = Object.fromEntries(Object.entries(tokens).map(([key, value]) => [key, tokenHash(value)]))
+  const step4 = step4Target(params, hashes, groupId)
+  const step5 = step5Target(params, hashes, groupId, image)
+  const shell = '/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py'
+  assert.deepEqual(step4.command, ['/bin/sh', '-c', shell + '; exec sleep 900'])
+  assert.deepEqual(step5.command, ['/bin/sh', '-c', shell + ' --step5; exec sleep 900'])
+
+  for (const [target, other] of [[step5, step4], [step4, step5]]) {
+    const record = { id: groupId, name: group, organization_name: target.organization, project_name: target.project,
+      replicas: 1, priority: 'high', pending_change: false, autostart_policy: false, restart_policy: 'never',
+      startup_probe: target.startup_probe, readiness_probe: target.readiness_probe, liveness_probe: target.liveness_probe,
+      container: { image: target.image, command: target.command, image_caching: true,
+        environment_variables: { ...target.environment, ...tokens },
+        resources: { cpu: 4, memory: 16384, storage_amount: 53687091200, gpu_classes: [target.gpuClass] } } }
+    assert.equal(matchesLogPilot(record, target, leaseId), true)
+    record.container.command = other.command
+    assert.equal(matchesLogPilot(record, target, leaseId), false)
+  }
+})
 
 test('Step 5 expires Create and Run admission at the same boundary and pins the worker ceiling', async () => {
   const params = await parameters()

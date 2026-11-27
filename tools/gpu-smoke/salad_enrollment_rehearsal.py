@@ -1,4 +1,4 @@
-"""Step 4 synthetic enrollment rehearsal inside the Salad container (no model, no audio).
+"""Synthetic enrollment inside the Salad container, with the job loop enabled by --step5.
 
 1. Print the existing preflight capability and identity lines.
 2. Start two `cloudflared access tcp` forwarders (enrollment and worker routes) with the Access
@@ -6,13 +6,14 @@
 3. Enroll with the log-attested client (fingerprint line, operator-approved permit, proof of
    possession, short-lived certificate loaded through Linux memfd).
 4. Prove the issued certificate with one mTLS handshake against the existing worker listener.
+5. With --step5, run the job loop using that certificate before stopping the forwarders.
 Prints only fixed lines. Exits non-zero on any failure; the container command then idles until
 the supervisor stops the group.
 """
 
+import argparse
 import json
 import os
-from pathlib import Path
 import socket
 import ssl
 import subprocess
@@ -120,6 +121,11 @@ def main(*, step5=False):
                 process.kill()
 
 
+def cli(argv=None):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--step5', action='store_true')
+    return main(step5=parser.parse_args(argv).step5)
+
+
 if __name__ == '__main__':
-    # T3 ships this module beside the entry point only in the Step 5 image.
-    sys.exit(main(step5=Path(__file__).with_name('salad_step5_job.py').is_file()))
+    sys.exit(cli())

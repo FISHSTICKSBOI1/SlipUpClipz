@@ -31,6 +31,14 @@ class FakeProcess:
 
 
 class RehearsalTests(unittest.TestCase):
+    def test_job_loop_requires_explicit_cli_flag(self):
+        with patch.object(rehearsal, 'main', return_value=0) as main:
+            self.assertEqual(rehearsal.cli([]), 0)
+            main.assert_called_once_with(step5=False)
+            main.reset_mock()
+            self.assertEqual(rehearsal.cli(['--step5']), 0)
+            main.assert_called_once_with(step5=True)
+
     def run_main(self, *, enroll=None, handshake=None, listening=True, cloudflared=True):
         spawned = []
 

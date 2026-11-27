@@ -32,7 +32,12 @@ profiles.step4 = {
   command: ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py; exec sleep 900'],
 }
 
-profiles.step5 = { ...profiles.step4, image: step5Image, windowMode: runningAnchorMode }
+profiles.step5 = {
+  ...profiles.step4,
+  image: step5Image,
+  windowMode: runningAnchorMode,
+  command: ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py --step5; exec sleep 900'],
+}
 
 function step3Probe(exitCode) {
   return {
