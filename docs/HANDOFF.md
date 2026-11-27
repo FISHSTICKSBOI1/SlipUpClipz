@@ -691,3 +691,31 @@ The building blocks are done, but the **control-host composition** for a live ru
   - The operator approval prompt times out after **30 s**.
   - Attempt 1 state was archived to `%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step4-attempt1`. Its unused retirement keys are there; delete the private PEM at final cleanup.
 - **Next exact action (owner-approved):** one retry with unchanged security windows. Before Prepare: restart the connector, and authenticate the fresh token against both hostnames. If the group is still `pending` after 3 min, retire it without Start. Any further retry or window change needs owner approval.
+
+## Step 4 live rehearsal, attempt 2: startup deadline reached during image download (2026-11-26)
+
+- **Pre-checks (owner-approved retry, security windows unchanged):**
+  - **Connector:** restarted. The first two pastes were not tunnel tokens; a shape-only check (length, `eyJ`, keys `a,s,t`, tunnel-ID match, never the value) found the right one.
+  - **Fresh Access token, first check:** **403 on both hostnames** with the token. The owner fixed the Access policy.
+  - **Re-check:** **502** on both hostnames with the token, so it passed Access and reached the tunnel, where no TCP listener existed yet. Without the token, both still returned **403**. The 54-character client secret is valid.
+  - Correction: the check script's "Access cookie required" criterion was wrong, because Access issues no `CF_Authorization` cookie to service tokens.
+- **Run:**
+  - Prepare: `PASS SALAD_STEP4_PREPARE`.
+  - Create: group `slipupclipz-cloud-desktop-synthetic-step4-9d11f1`, ID `0220de07-5463-4675-aaf5-1afd0ab3c3a0`. It was already `stopped` with every field and env value matched about 12 s after Create; the v4 digest was already validated.
+- **Timeline (from `evidence.json`):**
+  - Start at 16:06:09.
+  - An instance appeared at 16:07:41 and stayed in **`deploying` (image download) through 16:18:26**.
+  - The startup deadline was 16:18:36; the instance **never reached `running`**.
+  - The supervisor ended with `FAIL SALAD_STEP4 stage=startup-deadline` and retired the group (`stopAttempts=1`, stopped 16:18:52, elapsed 769 s). Receipt: `workerGeneration=null`.
+  - `GUARD left armed`, as designed for a non-zero exit. The guard then fired on the stale heartbeat (`guard reason stale-heartbeat`, 16:20:22) and ran its emergency stop against the already-retired group.
+- **Result:**
+  - Claude confirmed the group **404**; only the three older stopped groups remain.
+  - No `ENROLLMENT_APPROVAL` appeared, so there was no enrollment, no certificate and no worker generation.
+  - The instance never reached Running, so **no billable time is expected**; the owner should confirm the balance.
+  - Both attempts' retirement private PEMs are deleted; public PEMs and evidence are in `step4-attempt1/` and `step4-attempt2/`.
+- **Finding:** this node needed **more than 10.75 min** to download the ~7.5 GB v4 image. The 16-minute startup window starts at Prepare, and Prepare, Create and the operator entries used about 4 min of it, so the window cannot reliably hold the image pull.
+- **Options (owner decision; no change made):**
+  - (A) A slim enrollment-only image (Python, cloudflared and the enrollment modules, without model weights). Seconds to pull; security windows unchanged.
+  - (B) Anchor the attestation window to the instance reaching `running` rather than to Prepare. This is a design change and needs Codex review.
+  - (C) Widen the fixed startup window. This loosens the log-attestation window.
+- **Cleanup still owed:** the owner revokes the fresh Access service token and stops the connector (it stops itself 45 min after connecting).
