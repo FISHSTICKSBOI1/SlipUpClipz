@@ -144,7 +144,7 @@ globalThis.fetch = async function fakeFetch(input, init = {}) {
   if (mode === 'approve' && method === 'POST' && url.pathname === '/api/public/organizations/slipupclipz/log-entries') {
     const items = status === 'running' && fingerprintTime ? [{
       resource: { type: 'container', labels: { project_name: 'default', container_group_name: params.group,
-        instance_id: instanceId, machine_id: machineId, stream: 'stdout' } },
+        instance_id: instanceId, machine_id: machineId } },
       json_log: { slipup_enrollment_key: fingerprint, lease: params.leaseId, v: 1 },
       time: fingerprintTime, receive_time: fingerprintTime,
     }] : []

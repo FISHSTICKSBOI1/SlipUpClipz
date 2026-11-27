@@ -65,7 +65,7 @@ async function setup(t) {
   function proof(changes) {
     const time = new Date(at += 1000).toISOString()
     logs = [{ resource: { type: 'container', labels: { project_name: 'default', container_group_name: group,
-      stream: 'stdout', instance_id: binding.instanceId, machine_id: binding.machineId, ...changes } },
+      instance_id: binding.instanceId, machine_id: binding.machineId, ...changes } },
     json_log: { rehearsal: 'generated', duration_s: 0.5, gen_seconds: 1 }, time, receive_time: time }]
   }
   return { assignment, binding, job, reference, worker, upload, proof,
@@ -83,7 +83,7 @@ test('reference requires the assigned worker, generation and certificate pin', a
   await assert.rejects(reference(worker))
 })
 
-test('result requires separate exit observation and commits exactly once', async t => {
+test('result requires a separate exit observation and commits exactly once with no stream label', async t => {
   const { reference, worker, upload, proof, receiptExists, job, binding } = await setup(t)
   await reference(worker)
   assert.deepEqual(await upload(), { pending: true })
@@ -94,6 +94,14 @@ test('result requires separate exit observation and commits exactly once', async
   assert.ok(contenders.some(value => value.value?.received === true))
   assert.equal(job.verified(binding), true)
   await assert.rejects(upload())
+})
+
+test('result stays pending when the generated log has an explicit stderr stream', async t => {
+  const { reference, worker, upload, proof, receiptExists } = await setup(t)
+  await reference(worker)
+  proof({ stream: 'stderr' })
+  assert.deepEqual(await upload(), { pending: true })
+  assert.equal(receiptExists(), false)
 })
 
 for (const [label, bytes, metadata, executionId] of [

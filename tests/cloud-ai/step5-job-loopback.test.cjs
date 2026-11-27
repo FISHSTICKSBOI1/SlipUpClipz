@@ -76,7 +76,7 @@ else:
     raise RuntimeError('duplicate-result-accepted')
 `
 
-test('Step 5 runs the Python job over real mTLS with disposable PostgreSQL and fake Salad logs',
+test('Step 5 runs the Python job over real mTLS with disposable PostgreSQL and Salad logs without stream labels',
   { skip: !pgBin || !openssl, timeout: 75_000 }, async t => {
     const root = mkdtempSync(join(tmpdir(), 'slipup-step5-'))
     let controlHost
@@ -158,7 +158,7 @@ test('Step 5 runs the Python job over real mTLS with disposable PostgreSQL and f
       if (payload.rehearsal === 'generated') {
         const time = new Date().toISOString()
         writeFileSync(join(root, 'step5-logs.json'), JSON.stringify([{ resource: { type: 'container', labels: {
-          project_name: project, container_group_name: group, instance_id: instanceId, machine_id: machineId, stream: 'stdout',
+          project_name: project, container_group_name: group, instance_id: instanceId, machine_id: machineId,
         } }, json_log: payload, time, receive_time: time }]))
       }
     })

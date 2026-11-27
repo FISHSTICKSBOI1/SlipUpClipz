@@ -168,7 +168,7 @@ function processExit(items, { group, binding, from, end, media }) {
     const labels = item?.resource?.labels
     const status = item?.json_log
     if (item?.resource?.type !== 'container' || labels?.project_name !== 'default' ||
-        labels.container_group_name !== group || labels.stream !== 'stdout' || status?.rehearsal !== 'generated') continue
+        labels.container_group_name !== group || (labels.stream !== undefined && labels.stream !== 'stdout') || status?.rehearsal !== 'generated') continue
     const generatedAt = Date.parse(item.time)
     const receivedAt = Date.parse(item.receive_time)
     if (generatedAt < from) continue
