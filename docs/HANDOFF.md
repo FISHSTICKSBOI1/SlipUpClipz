@@ -1439,3 +1439,39 @@ The building blocks are done, but the **control-host composition** for a live ru
 - Window wrappers (no secrets) are committed in `tools/desktop-cloud-preview/operator-windows/`: `Step1-Connector.ps1`, `Test-PilotAccessToken.ps1`, `Step5-Create.ps1`, `Step5-Run.ps1` and `Rehearsal-Run.ps1`. Run them with `Start-Process powershell.exe -ArgumentList -NoProfile,-ExecutionPolicy,Bypass,-File,<path>`. They write their transcript and token-check results next to the script, so copy them to a scratch folder first if you prefer not to write into the repo. The step 4 wrappers are not committed.
 - **Deferred:** Create-timeout handling; bracketed-paste handling in the masked prompt; the optional server-side mTLS acknowledgement; and removing the Codex sandbox leftovers in the main `SlipUpClipz` checkout (`.codex-step4-approval-snapshot\`, `step4-work-*` and similar work-copy folders, and the `.patch` files), on the owner's go-ahead.
 - **Codex usage:** a large share was used on step 5 (design, adversarial review, T1, T2, T3, plus three fix tasks); the current allowance is not visible to Claude, so the owner should check it before the next task.
+
+### Step 5 attempt 3: root-cause analysis of the rejected result (2026-11-27 12:05; Claude, no Codex, no GPU)
+
+- **State check:** no `cloudflared`, no pilot, guard, supervisor or rehearsal processes, no `step4`/`step5` state directories, and no `NODE_OPTIONS`. Salad has only the three older stopped groups (0 instances).
+- **Inputs:**
+  - the attempt 3 **raw Salad records**, re-fetched and saved with the fingerprint redacted: `agent-inbox/claude/step5-attempt3-raw-items.json`;
+  - the archived evidence: binding instance and machine, and D;
+  - the repo's unmodified `processExit`, loaded with an export shim.
+- **Timing facts** (node clock N, collector clock C):
+  - `assigned` at N 09:55:00.011;
+  - `generated` at N 09:55:29.653, **ingested at C 09:55:35.026**;
+  - `job_failed upload_failed` at N 09:55:35.514.
+  
+  The rejection needs the record to be visible, so it came from the **first query that saw `generated`**, within about 0.49 s of ingestion. The node clock is at most 0.49 s ahead of the collector; the +5.4 s gap is ingestion delay.
+- **Host clock:** Windows Time service **not running** (`w32tm`: service not started). Measured now: host **0.65–0.89 s ahead** of the Salad API clock (22 Date-header second flips).
+- **Excluded:**
+  - **WAV checks:** they run before the log proof, so a bad WAV fails on the first upload (about 55:29.7), not at 55:35.5.
+  - **Inventory drift and credential-inventory failure:** any error in the step 5 inventory wrapper sets `drifted`, which the supervisor turns into `attestation-drift` + ALERT. That did not happen.
+  - **The 1 s `gen_seconds` tolerance:** replaying the real record accepts at host-minus-node skews of 0 to +1.5 s with a reference-serve delay of 0.2–1.5 s. It only denies at +2 s or more combined with a slow reference fetch. The measured skew is about +0.75 s, so **it did not cause the failure**.
+  - Labels (all match the binding), item shape (`json_log`, `severity`, no `text_log`), the duration (1.44 s), and `runDeadline`.
+- **Root cause:**
+  - `processExit` rejects `receivedAt > end` with **zero tolerance** across clocks.
+  - In `step5-job.cjs` the route captures `const end = now()` **before** `readExecutionLogs(...)`, and `readLogItems` rounds the query end **up** to the next whole second.
+  - A record ingested **while the query is in flight** is returned with `receivedAt > end` and denied. This happens even with perfectly synchronized clocks, and a host behind the collector widens the window.
+  - Replay with synchronized clocks: `end = receivedAt − 0.05 s` → DENIED; `end = receivedAt` → ACCEPT. Host 0.5 s behind → DENIED at every reference lag.
+  - This matches the 0.49 s rejection window exactly.
+  - **Confidence:** strongest supported cause; the denial branch was not logged.
+- **Recommended fix (owner approval; Codex, low effort; control host only; no image rebuild):**
+  1. In `processExit`, replace the zero-tolerance `receivedAt > end` with `receivedAt > end + logReceiveSkewMs` (the existing 5 s constant), or capture `end` **after** the query returns. Keep `receivedAt < runDeadline` and every other check.
+  2. Add a **fixed-enum denial reason** to the step 5 result route (`exit_time_order`, `exit_receive_late`, `exit_gen_time`, `exit_labels`, `exit_shape`, `exit_duration`, `exit_duplicate`, `authorize_*`, `write`). Write it to a control-host evidence file in the run directory and to the supervisor output. The worker image is unchanged, so its line stays `upload_failed`.
+  3. **Tests on the captured real records** (`step5-attempt3-raw-items.json`):
+     - accept with `end = receivedAt − 0.3 s` (the race);
+     - accept at host skews −0.5 s and +0.75 s;
+     - still deny a record received after D, a label mismatch, a second `generated` record, and a duration mismatch.
+- **Owner action (optional, system setting):** start Windows Time (`w32time`) on the control host so its clock is NTP-synchronized. That shrinks every cross-clock margin.
+- **Next exact action:** the owner approves the fix → Codex implements → Claude reviews, replays the real records and runs the full suite (Python 3.11) → owner approves attempt 4 (image v5, same procedure).
