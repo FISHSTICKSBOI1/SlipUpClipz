@@ -921,3 +921,37 @@ The building blocks are done, but the **control-host composition** for a live ru
     - What it adds is earlier retirement on drift, a few seconds to minutes sooner, with less idle billable time.
     - A minimal variant without the concurrent monitor keeps every safeguard, because all authorization still depends on the post-answer checks.
 - **Next exact action:** the owner chooses the full or minimal variant. Codex implements it under file ownership, then Claude reviews and runs the suite plus the no-GPU rehearsal. No GPU run without approval.
+
+## Operator approval window: Codex implementation, Claude review, no-GPU rehearsal (2026-11-26; owner-approved minimal variant)
+
+- **Implementation (Codex, write-capable, medium):** `adff82a9`. Codex's sandbox cannot write this worktree, so it delivered `SlipUpClipz\step4-operator-approval.patch`, which Claude applied after `git apply --check`.
+  - Step 4 approval budget = **min(120 s, startup remaining − 15 s)**. With 15 s or less left there is no prompt and the run fails closed (`operator-approval`). The step 3 cap stays at 30 s (`logConfig`).
+  - Live compose passes `approvalTimeoutMs: 120000`.
+  - `requireOperator` keeps the structured `ENROLLMENT_APPROVAL` line, then prints `instance_id:`, `machine_id:`, `fingerprint:` and `approval time available: N s (until HH:MM:SS local)` on separate lines. One exact 16-hex attempt.
+  - Unchanged: the post-answer `prepareGeneration → fresh inventory → complete log re-read → approve`; polling stays paused during the prompt (minimal variant); the watchdog and guard; the 30 s log completeness check; the 60 s enrollment clock; the certificate cap; migrations; the one-shot Start; the windows; and retirement.
+  - The operator steps in `docs/CLOUD_AI_WORKER_ENROLLMENT_FALLBACK.md` are updated, and the fake preload gains `REHEARSAL_MODE=approve` (plus `REHEARSAL_DRIFT=machine`).
+- **Tests (Codex):** `tests/cloud-ai/step4-operator-approval.test.cjs`, plus `log-attestation`/`salad-step4` additions:
+  - approval after 45 s, including the post-answer re-checks
+  - a timeout at the budget
+  - an incorrect fingerprint
+  - machine drift during approval (retires through `poll` drift, with no approve and no challenge)
+  - insufficient startup time (no prompt)
+  - startup expiring during the final checks
+  - the step 3 30 s cap
+  - the console line format
+- **Claude review:** 25 production lines in 3 files, checked against `salad-step3-supervisor.cjs:428-435`; no weakening found.
+  - Focused tests: 40/40.
+  - **Full `npm run test:cloud` with PostgreSQL 17 and OpenSSL: 293/293, 0 skipped.** Codex's own run had 4 failures and 8 skips, all from its sandbox (EPERM, `pg_ctl`, dependency access).
+- **No-GPU rehearsal of the real approval path (Claude; fake Salad, loopback-only):**
+  - The owner typed dummy tokens, then: `CONTROL_HOST_READY`, Start intercepted (1), the fake instance running, and the fingerprint event seen and confirmed complete.
+  - The **prompt appeared at 18:22:23 with "120 s (until 18:24:23 local)"** and the separate ID, machine and fingerprint lines.
+  - The owner **approved 53 s later** (after the old 30 s limit).
+  - Post-answer fresh GET group, GET instances and complete log re-read, then authorization succeeded.
+  - The 60 s enrollment window ran; with no worker it ended at `FAIL SALAD_STEP4 stage=enrollment-deadline` at 18:24:16.
+  - Then stop, drain, delete and absence through the fake (`retiredAt` 18:24:36). No `ALERT`/`REVOCATION_UNCONFIRMED`. Receipt `workerGeneration=null`.
+  - The guard fired `stale-heartbeat` afterwards and exited. 0 connections blocked; no leftover processes.
+  - Archived to `step4-rehearsal-approve`, private PEM deleted.
+- **Not covered live (unit-tested only):** machine drift *during* the prompt. The fake's drift mode starts 20 s after the first log read, before the prompt, because of the 30 s completeness check.
+- **Housekeeping:** Codex's sandbox left the untracked `SlipUpClipz\.codex-step4-approval-snapshot\` (~55 MB repo copy) and `SlipUpClipz\step4-operator-approval.patch` in the main checkout. Both are untouched pending owner approval to delete.
+- **Codex usage:** this session ran 3 read-only medium tasks, 1 write-capable medium task, and 1 accidental tiny task (a `task --help` invocation). The owner reported 13% weekly remaining before them; the current figure is unknown to Claude.
+- **Next exact action:** owner approval for live attempt 5, with no image rebuild and unchanged windows.
