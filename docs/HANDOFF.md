@@ -830,3 +830,44 @@ The building blocks are done, but the **control-host composition** for a live ru
   
   Full `npm run test:cloud` with PostgreSQL 17 and OpenSSL: **277/277, 0 skipped**.
 - **Next exact action:** owner approval for step 4 attempt 4 with the slim image and the same labeled-window sequence. Revoke the attempt 3 Access token and mint a fresh one for it.
+
+## No-GPU end-to-end rehearsal of the live step 4 setup path (2026-11-26, owner-requested; no GPU, no real Salad call)
+
+- **Harness:** `tests/cloud-ai/live-rehearsal/salad-fake-preload.cjs` (Claude; verification tooling).
+  - It is loaded **only** through `NODE_OPTIONS=--require` inside the labeled rehearsal window, so it covers every Node process the real launcher starts, including the guard's emergency stop.
+  - It replaces `fetch` with a per-process fake Salad API and refuses every non-loopback `net`/`tls`/`Socket`/`http`/`https` connection.
+  - It logs Salad calls and attributes each `run/heartbeat` write to the setup or supervisor writer.
+  - The fake `/start` either self-terminates the process after 15 s (`kill`) or freezes its event loop for 150 s (`stall`).
+  - **Self-test:** example.com, 1.1.1.1, a raw `https` request to api.salad.com and a raw socket were all refused. The fake record passes the real `matchesLogPilot`.
+  - **Safety:** there was no Create, so no real group existed. If the preload is missing, Node fails to start.
+- **Real path exercised:**
+  - `Invoke-SaladStep4.ps1 -Phase Run`, with the real guard and the masked prompts (the owner typed dummy token values).
+  - The real DPAPI watchdog key, PostgreSQL 17 boot and migrations, the listeners, and the control host.
+  - The setup heartbeat, the hand-off, then the supervisor's preflight, reservation, one-shot claim and Start.
+- **Scenario A, terminated supervisor: PASS.**
+  - **Setup beats:** 20 beats over about 195 s of token entry. That is the slow-entry case that tripped attempt 3, and this time there was no false trip.
+  - **Hand-off:** the last setup beat was 1.3 s before the first supervisor beat, with **0** setup beats after hand-off.
+  - **Supervisor:** `CONTROL_HOST_READY`, then `PHASE stopped instances=0`, then 2 supervisor beats.
+  - **Start:** exactly 1, intercepted by the fake. Run `exit=1`, `GUARD left armed`.
+  - **Guard:** `stale-heartbeat` **94 s** after the last beat.
+  - **Emergency stop (fake):** stop, drain, delete, then 404 twice. It exits 1 only because revocation is unconfirmed without a control host, as known.
+- **Scenario B, stalled (alive but frozen) supervisor: PASS.**
+  - **Setup beats:** 5 setup beats, then supervisor beats from 7.6 s later (preflight included), with 0 setup beats after hand-off.
+  - **Freeze:** 1 Start intercepted; the freeze began 12 s later, with **0 beats during the freeze**.
+  - **Guard:** `stale-heartbeat` **92.2 s** after the last beat, **while the process was still alive**. It finished the fake retirement before the frozen process ended itself.
+- **Aborted first attempt at B:** a garbled paste produced non-matching tokens.
+  - The run failed safely at **`stage=preflight`** with **no Start**, so the token-hash check got a live test too.
+  - The guard retired the fake group 96 s after the last beat.
+  - It is archived as `step4-rehearsal-stall-aborted`.
+- **Totals:** 0 connections blocked in any scenario, so nothing tried to reach the network. No Salad paths other than the fake group's were called.
+- **Cleanup:** each scenario was archived (`step4-rehearsal-kill`, `-stall`, `-stall-aborted`) with its private PEM deleted. No control-host, guard or step4 PostgreSQL process is left. Not repeated, because it was already verified: the unit tests for the deadline cap, link refusal and reason codes.
+- **Attempt 4 readiness (no changes to windows or the image):**
+  - slim image `fd5cf275…` (pushed, private)
+  - pilot TLS valid until Dec 3
+  - no `step4` state directory present
+  - the real-run wrappers now explicitly clear `NODE_OPTIONS`/`REHEARSAL_*`, so the fake can never be active in a live run
+  - Owner tasks at run time: revoke the attempt 3 Access token, mint a fresh one, start the connector. Type or paste one clean line per prompt; a garbled paste fails safely at preflight but uses up the attempt.
+- **Follow-up for Codex:** bracketed-paste handling in `maskedPrompt`, from Codex's attempt 3 diagnosis.
+- **Collaboration rules:** reinforced in `C:\Users\FISHS\Projects\CLAUDE.md`, outside the repo; it covers all worktrees. Claude commands and reviews; Codex implements. Claude codes directly only for a critical intervention, an important correction or an exceptional circumstance, and tells the owner when Codex usage runs out.
+- **Codex usage:** two medium-effort read-only runs this session (the attempt 3 diagnosis and the fix review). The owner reported 13% weekly remaining before them; the current figure is not visible to Claude.
+- **Next exact action:** owner approval for live attempt 4.
