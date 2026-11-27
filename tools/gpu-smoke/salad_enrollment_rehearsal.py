@@ -12,6 +12,7 @@ the supervisor stops the group.
 
 import json
 import os
+from pathlib import Path
 import socket
 import ssl
 import subprocess
@@ -62,7 +63,20 @@ def mtls_handshake(context, port):
             return tls.version()
 
 
-def main():
+def run_enrolled_job(context, port, *, step5=False, rehearsal=False):
+    try:
+        version = mtls_handshake(context, port)
+    except (OSError, ssl.SSLError):
+        line('mtls_rejected')
+        return 5
+    line('mtls_accepted', tls=version if version in ('TLSv1.2', 'TLSv1.3') else 'other')
+    if step5 or rehearsal:
+        import salad_step5_job
+        return salad_step5_job.run(context, port, line, rehearsal=rehearsal)
+    return 0
+
+
+def main(*, step5=False):
     print(json.dumps(preflight.observe(), sort_keys=True), flush=True)
     print(json.dumps({'salad_identity': preflight.identity()}, sort_keys=True), flush=True)
     if any(not os.environ.get(name) for name in REQUIRED):
@@ -95,13 +109,7 @@ def main():
             line('enrollment_failed', code=str(error), **fields)
             return 4
         line('enrolled')
-        try:
-            version = mtls_handshake(context, WORKER_PORT)
-        except (OSError, ssl.SSLError):
-            line('mtls_rejected')
-            return 5
-        line('mtls_accepted', tls=version if version in ('TLSv1.2', 'TLSv1.3') else 'other')
-        return 0
+        return run_enrolled_job(context, WORKER_PORT, step5=step5)
     finally:
         for process in processes:
             process.terminate()
@@ -113,4 +121,5 @@ def main():
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    # T3 ships this module beside the entry point only in the Step 5 image.
+    sys.exit(main(step5=Path(__file__).with_name('salad_step5_job.py').is_file()))

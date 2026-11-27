@@ -328,7 +328,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       await write(receiptFile, { target, evidence: signed })
       await write(evidenceFile, { ...evidence, ...capture })
 
-      if (interruption || (run && !['captured', 'credential-expired'].includes(reason))) {
+      if (interruption || (run && !(step5 ? reason === 'verified-result' : ['captured', 'credential-expired'].includes(reason)))) {
         output(`FAIL ${label} stage=${interruption ? 'interrupted' : reason} http=${runStatus}`)
         return 1
       }
@@ -497,7 +497,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
             }
             recordedExpiry = expiry
             if (step5 && log.inventoryDrifted?.()) return 'attestation-drift'
-            if (now() >= recordedExpiry) return 'credential-expired'
+            if (step5 && log.verifiedResult?.(bound) === true) return 'verified-result'
+            if (now() >= recordedExpiry) return step5 ? 'no-verified-result' : 'credential-expired'
           } else if (recordedExpiry !== undefined || state.certificateExists !== false ||
               state.certificateRevoked !== false || state.certificateExpiresAt !== null ||
               !Number.isSafeInteger(state.expiresAt)) return 'attestation-drift'
@@ -508,7 +509,13 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         if (delay > 0) await wait(Math.ceil(delay), undefined, { signal: interrupt.signal })
       }
       if (step5 && log.inventoryDrifted?.()) return 'attestation-drift'
-      // T2 can require a verified result at the success boundary after the final inventory fence.
+      if (step5) {
+        if (recordedExpiry === undefined) return 'deadline'
+        // The host performed the final inventory fence at commit. A result can
+        // land after the last poll and still be committed before D.
+        return !interrupt.signal.aborted && log.verifiedResult?.(bound) === true
+          ? 'verified-result' : 'no-verified-result'
+      }
       return recordedExpiry !== undefined && !interrupt.signal.aborted ? 'captured' : 'deadline'
     }
 
@@ -517,7 +524,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       // plus the migration 010 controller store. Both run and emergency use the same binding.
       const { syntheticOnly, syntheticPolicy, target, generationId, startupDeadline, deadline,
         controller, authority, prepareGeneration, prompt, approvalTimeoutMs = 30_000,
-        setupDeadline, workerCeiling, inventoryDrifted, step5ImageOverride } = logAttestation ?? {}
+        setupDeadline, workerCeiling, inventoryDrifted, verifiedResult, step5ImageOverride } = logAttestation ?? {}
       const approvalLimit = (profile === 'step4' || step5) ? 120_000 : 30_000
       assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target })
       if (step5 && ((step5ImageOverride !== undefined && !connection.allowTestLoopback) ||
@@ -541,7 +548,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           typeof prepareGeneration !== 'function' || (prompt !== undefined && typeof prompt !== 'function') ||
           !Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs < 1 || approvalTimeoutMs > approvalLimit) throw Error('mode')
       return { profile: structuredClone(target), generationId, startupDeadline, deadline,
-        controller, authority, prepareGeneration, prompt, approvalTimeoutMs, setupDeadline, inventoryDrifted }
+        controller, authority, prepareGeneration, prompt, approvalTimeoutMs, setupDeadline, inventoryDrifted, verifiedResult }
     }
 
     async function observe() {

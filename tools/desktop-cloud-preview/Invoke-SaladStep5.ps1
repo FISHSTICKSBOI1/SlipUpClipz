@@ -1,5 +1,16 @@
 ﻿# Run with powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File <this> -Phase <phase>.
 # Prepare expects the pilot ca.pem, ca.key, server.pem and server.key in -TlsDirectory.
+# Local no-GPU rehearsal from the repo root (disposable PG 17, OpenSSL 3.5+, Python):
+#   $env:SLIPUP_CLOUD_TEST_PG_BIN = 'C:/Program Files/PostgreSQL/17/bin'
+#   $env:CLOUD_AI_TEST_OPENSSL = (Get-Command openssl).Source
+#   $env:SLIPUP_TEST_PYTHON = (python -c 'import sys; print(sys.executable)')
+#   node --test tests/cloud-ai/step5-job-loopback.test.cjs
+# The test installs the loopback-only fake Salad preload, starts the real control
+# host, and runs the container's post-enrollment job loop with its explicit stub
+# flag. The Windows test context uses a public fixture key with a disposable CA.
+# No launcher phases, saved credentials, external calls, or GPU are required.
+# T3 image inputs include the updated orchestrator and worker, salad_step5_job.py
+# and reference.manifest.json next to them in /opt/qwen. The live command sets no stub flag.
 param(
     [Parameter(Mandatory)][ValidateSet('Prepare','Create','Run','Emergency','Guard')][string]$Phase,
     [string]$TlsDirectory,

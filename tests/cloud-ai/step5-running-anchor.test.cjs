@@ -70,7 +70,7 @@ test('Step 5 expires Create and Run admission at the same boundary and pins the 
     base: 'http://127.0.0.1:1', allowTestLoopback: true }), /log_attestation_denied/)
 })
 
-async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms } = {}) {
+async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms, verified = () => false, expireEarly = false } = {}) {
   const params = await parameters()
   const target = { ...step5Target(params, Object.fromEntries(Object.entries(tokens)
     .map(([key, value]) => [key, tokenHash(value)])), groupId, image), hourlyMicros: 100_000 }
@@ -120,6 +120,8 @@ async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms
     syntheticOnly: true, syntheticPolicy, approvalTimeoutMs: 120_000,
     prompt: async () => fingerprint.slice(0, 16),
     prepareGeneration: async () => {},
+    verifiedResult: binding => verified(epoch + elapsed, window) && binding.instanceId === running.instanceId &&
+      binding.machineId === running.machineId && binding.runDeadline === window.runDeadline,
     authority: { async claimOneShotStart() { calls.push(['claim', elapsed]); return true },
       async supervisionIsCurrent() { return true } },
     controller: {
@@ -143,7 +145,7 @@ async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms
       },
       async enrollmentState() {
         return { status: 'consumed', certificateExists: true, certificateRevoked: false,
-          certificateExpiresAt: window.runDeadline }
+          certificateExpiresAt: window.runDeadline - (expireEarly ? 60_000 : 0) }
       },
       async close(binding, compromised) {
         assert.equal(binding.deadline, hardCeiling)
@@ -168,11 +170,32 @@ async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms
 test('Step 5 starts its window after a long pull and accepts a pre-R event after S', async t => {
   const pull = 17 * 60_000
   const run = await rehearse(t, { pull })
-  assert.equal(run.exit, 0, run.output.join('\n'))
+  assert.equal(run.exit, 1, run.output.join('\n'))
+  assert.equal(run.evidence.reason, 'no-verified-result')
   assert.deepEqual(run.calls.find(([call]) => call === 'latch'), ['latch', pull])
   assert.deepEqual(run.calls.find(([call]) => call === 'approve'), ['approve', pull + 30_000])
   assert.ok(run.output.some(line => line.startsWith('  approval time available: 120 s ')))
   assert.equal(run.evidence.endedAt, run.window.runDeadline)
+})
+
+test('Step 5 passes with the committed result signal for the bound job', async t => {
+  const run = await rehearse(t, { pull: 60_000, verified: () => true })
+  assert.equal(run.exit, 0, run.output.join('\n'))
+  assert.equal(run.evidence.reason, 'verified-result')
+  assert.ok(run.evidence.endedAt < run.window.runDeadline)
+})
+
+test('Step 5 picks up a committed result between the final poll and D', async t => {
+  const run = await rehearse(t, { pull: 60_000, verified: (at, window) => at >= window.runDeadline - 1 })
+  assert.equal(run.exit, 0, run.output.join('\n'))
+  assert.equal(run.evidence.endedAt, run.window.runDeadline)
+})
+
+test('Step 5 credential expiry without a result is a non-compromise failure', async t => {
+  const run = await rehearse(t, { pull: 60_000, expireEarly: true })
+  assert.equal(run.exit, 1)
+  assert.equal(run.evidence.reason, 'no-verified-result')
+  assert.equal(run.calls.find(([call]) => call === 'close')[2], false)
 })
 
 test('Step 5 retires at H when inventory never reaches Running', async t => {

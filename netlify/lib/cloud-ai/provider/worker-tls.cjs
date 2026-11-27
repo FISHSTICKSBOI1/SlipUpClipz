@@ -70,7 +70,9 @@ function createWorkerTlsServer({tls, lookup, repository, clientKey, verifyTermin
         const worker = await authenticateWorker(req.socket, { signal: abort.signal })
         if (!worker) { req.resume(); reply(403); return }
         const [operation, executionId] = route[1].split('/')
-        if (operation === 'result') releaseUpload = await pilot.authorizeUpload({ worker, executionId, signal: abort.signal })
+        const metadata = operation === 'result' ? { generationId: req.headers['x-pilot-generation'],
+          leaseId: req.headers['x-pilot-lease'], sha256: req.headers['x-pilot-sha256'] } : undefined
+        if (operation === 'result') releaseUpload = await pilot.authorizeUpload({ worker, executionId, metadata, signal: abort.signal })
         const chunks = []
         let size = 0
         const max = operation === 'result' ? 12 * 1024 * 1024 : 0
@@ -79,12 +81,12 @@ function createWorkerTlsServer({tls, lookup, repository, clientKey, verifyTermin
           if (size > max) { req.destroy(); return }
           chunks.push(chunk)
         }
-        const value = await pilot.handleWorker({ worker, operation, executionId, bytes: Buffer.concat(chunks, size),
+        const value = await pilot.handleWorker({ worker, operation, executionId, metadata, bytes: Buffer.concat(chunks, size),
           signal: abort.signal })
         if (operation === 'reference') {
           res.writeHead(200, {'content-type':'audio/wav','cache-control':'no-store'}).end(value)
         } else reply(200, JSON.stringify(value))
-      } catch { reply(403) }
+      } catch { req.resume(); reply(403) }
       finally { releaseUpload?.(); clearTimeout(timer) }
       return
     }

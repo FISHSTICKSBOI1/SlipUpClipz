@@ -23,7 +23,7 @@ const { createHash } = require('node:crypto')
 const dir = process.env.REHEARSAL_DIR
 const log = process.env.REHEARSAL_LOG
 const mode = process.env.REHEARSAL_MODE
-if (!dir || !log || !['kill', 'stall', 'approve'].includes(mode)) {
+if (!dir || !log || !['kill', 'stall', 'approve', 'step5-job'].includes(mode)) {
   process.stderr.write('REHEARSAL_PRELOAD_MISCONFIGURED\n')
   process.exit(97)
 }
@@ -83,6 +83,26 @@ fs.writeFileSync = function (file, data, ...rest) {
     record({ event: 'heartbeat', writer })
   }
   return originalWrite.call(this, file, data, ...rest)
+}
+
+// The Step 5 loopback integration drives real enrollment and streams fixed
+// Python status lines into disposable fake Salad log entries.
+if (mode === 'step5-job') {
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(typeof input === 'string' ? input : input.url)
+    if (url.origin !== 'https://api.salad.com') refuse('fetch', url.hostname)
+    if (url.pathname === '/api/public/organizations/slipupclipz/log-entries' && init.method === 'POST') {
+      record({ event: 'step5-log-entries' })
+      const items = JSON.parse(fs.readFileSync(path.join(dir, 'step5-logs.json'), 'utf8'))
+      return Response.json({ organization_name: 'slipupclipz', items })
+    }
+    const snapshot = JSON.parse(fs.readFileSync(path.join(dir, 'step5-inventory.json'), 'utf8'))
+    const base = '/api/public/organizations/slipupclipz/projects/default/containers/' + snapshot.record.name
+    if (init.method === 'GET' && url.pathname === base) return Response.json(snapshot.record)
+    if (init.method === 'GET' && url.pathname === base + '/instances') return Response.json({ instances: snapshot.instances })
+    refuse('fetch', url.hostname)
+  }
+  return
 }
 
 // ---- fake Salad API (per process) ----

@@ -75,15 +75,18 @@ def verify_reference(path, expected):
             raise ValueError("reference_pcm")
 
 
-def generate(model_path, reference, output):
+def generate(model_path, reference, output, *, salad_step5=False):
     import resource
     import numpy as np
     import soundfile as sf
     import torch
+    if salad_step5:
+        sys.path.insert(0, str(HERE))
     from generation_guard import unusable_reason
     from qwen_tts import Qwen3TTSModel
 
-    if torch.cuda.device_count() != 1 or "RTX 4090" not in torch.cuda.get_device_name(0):
+    gpu = "RTX 3090" if salad_step5 else "RTX 4090"
+    if torch.cuda.device_count() != 1 or gpu not in torch.cuda.get_device_name(0):
         raise ValueError("gpu_identity")
     if not torch.cuda.is_bf16_supported():
         raise ValueError("gpu_dtype")
@@ -99,6 +102,8 @@ def generate(model_path, reference, output):
     defaults = defaults if isinstance(defaults, dict) else {}
     sampling = {key: defaults[key] if defaults.get(key) is not None else fallback
                 for key, fallback in SAMPLING.items()}
+    if salad_step5:
+        sampling = SAMPLING.copy()
     started = time.perf_counter()
     wavs, rate = model.generate_voice_clone(
         text=PROMPT, language="English", ref_audio=str(reference),
@@ -136,6 +141,7 @@ def main():
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--reference-sha256")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--salad-step5", action="store_true")
     args = parser.parse_args()
     stage = "model_integrity"
     try:
@@ -164,7 +170,7 @@ def main():
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         resource.setrlimit(resource.RLIMIT_FSIZE, (12 * 1024 * 1024,) * 2)
         print(json.dumps({"status": "started", "pid": os.getpid(), "revision": revision}), flush=True)
-        report = generate(args.model, args.reference, args.output)
+        report = generate(args.model, args.reference, args.output, salad_step5=args.salad_step5)
         print(json.dumps({"status": "generated", "revision": revision, **report}))
         return 0
     except Exception:

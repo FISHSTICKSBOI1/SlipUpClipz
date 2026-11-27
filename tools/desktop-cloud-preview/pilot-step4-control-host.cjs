@@ -17,8 +17,9 @@ const { createWorkerEnrollmentListener, createWorkerTlsServer } = require('../..
 const { createPilotEnrollmentRoute } = require('../../netlify/lib/cloud-ai/provider/pilot-enrollment-route.cjs')
 const { createSaladPilotAuthority } = require('../../netlify/lib/cloud-ai/provider/salad-authority.cjs')
 const { createSyntheticPilotPolicy } = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
-const { step4Environment, step5Admission, step5Windows, matchesLogPilot, singleRunning } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
-const { step4Target, step5Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
+const { step4Environment, step5Admission, step5Windows, matchesLogPilot, singleRunning, readLogItems } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
+const { createStep5Job, fixture } = require('../../netlify/lib/cloud-ai/provider/step5-job.cjs')
+const { saladApi, step4Target, step5Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
 const { runCli: supervisorCli, createSaladEnrollmentInventory, setupFailure } = require('./salad-step3-supervisor.cjs')
 
 /**
@@ -207,7 +208,7 @@ function certificateSigner({ root, openssl, tls }) {
 }
 
 async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrollmentPort = 45489,
-  tls, signCertificate, target, binding, startupDeadline, syntheticPolicy, readInventory, armIsCurrent, watchdogPublicKey }) {
+  tls, signCertificate, target, binding, startupDeadline, syntheticPolicy, readInventory, readExecutionLogs, armIsCurrent, watchdogPublicKey }) {
   const cleanup = []
   async function stop() {
     const errors = []
@@ -275,18 +276,24 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
       return server
     })
     cleanup.push(() => close(boot))
+    const job = step5 ? createStep5Job({ root, syntheticPolicy, readInventory: options.readInventory,
+      readExecutionLogs, lookup: workers.lookup, group: target.group }) : undefined
     const { server: worker } = createWorkerTlsServer({ tls, lookup: workers.lookup, clientKey: secret,
-      repository: { apply() { throw Error('enrollment rehearsal only') } }, verifyTermination: async () => false })
+      // The pilot media routes own the Step 5 execution. Neither rehearsal accepts controller frames.
+      repository: { apply() { throw Error(step5 ? 'step5 pilot routes only' : 'enrollment rehearsal only') } },
+      verifyTermination: async () => false, pilot: job })
     await listen(onReady => worker.listen(workerPort, host, onReady))
     cleanup.push(() => close(worker))
-    return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop, inventoryDrifted: () => drifted,
+    return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop, inventoryDrifted: () => drifted, verifiedResult: job?.verified,
       async prepareGeneration(current, { signal, timeoutMs } = {}) {
         if (activeRoute || !['organization', 'project', 'groupId', 'leaseId', 'generationId', 'deadline']
           .every(field => current[field] === binding[field])) throw Error('generation binding')
-        await workers.register({ generationId: binding.generationId, workerId: randomUUID(),
+        const workerId = randomUUID()
+        await workers.register({ generationId: binding.generationId, workerId,
           podId: current.instanceId, bootId: randomUUID() }, { signal, timeoutMs })
         signal?.throwIfAborted()
-        activeBinding = current
+        job?.bind(current, workerId)
+        activeBinding = step5 ? Object.freeze({ ...current }) : current
         activeRoute = createPilotEnrollmentRoute({ ...options, binding: current, reader: {
           readAttestation: reader.readAttestation,
           async releaseChallenge(input, options) {
@@ -397,10 +404,10 @@ async function runCli(args, { profile = 'step4' } = {}) {
     let target, syntheticPolicy, binding, tls
     try {
       target = { ...(step5 ? step5Target(params, hashes, groupId) : step4Target(params, hashes, groupId)), hourlyMicros: 200_000 }
-      // The enrollment-only host exposes no jobs or media. The policy requires a fixture entry.
+      // Step 4 retains its enrollment-only placeholder.
       const fixtureHash = '0'.repeat(64)
       syntheticPolicy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', target,
-        fixtures: [{ owner: 'pilot_' + fixtureHash, referenceSha256: fixtureHash, promptDigest: fixtureHash }] })
+        fixtures: [step5 ? fixture : { owner: 'pilot_' + fixtureHash, referenceSha256: fixtureHash, promptDigest: fixtureHash }] })
       binding = { organization: target.organization, project: target.project, groupId, leaseId: params.leaseId,
         generationId: params.generationId, deadline }
     } catch (error) { throw setupFailure('SUPERVISOR_CONFIG', error) }
@@ -412,10 +419,14 @@ async function runCli(args, { profile = 'step4' } = {}) {
       const age = Date.now() - statSync(guard).mtimeMs
       return age >= 0 && age < 30_000
     }
-    let readInventory
+    let readInventory, readExecutionLogs
     try {
       readInventory = live ? createSaladEnrollmentInventory({ group: params.group, groupId, key: invocation.key })
         : async () => { throw Error('standalone control host') }
+      if (step5) {
+        const request = saladApi({ group: params.group, key: invocation.key })
+        readExecutionLogs = options => readLogItems(request, options)
+      }
     } catch (error) { throw setupFailure('SALAD_CONFIG', error) }
     const shutdown = new AbortController()
     const cancel = () => shutdown.abort()
@@ -425,7 +436,7 @@ async function runCli(args, { profile = 'step4' } = {}) {
     try {
       try {
         controlHost = await startControlHost({ root, pgBin, tls, target, binding, startupDeadline,
-          syntheticPolicy, readInventory, armIsCurrent, watchdogPublicKey,
+          syntheticPolicy, readInventory, readExecutionLogs, armIsCurrent, watchdogPublicKey,
           signCertificate: certificateSigner({ root, openssl, tls }) })
       } catch (error) { throw setupFailure(shutdown.signal.aborted ? 'INTERRUPTED' : 'CONTROL_HOST', error) }
       if (shutdown.signal.aborted) throw setupFailure('INTERRUPTED', Error('interrupted'))
@@ -440,7 +451,8 @@ async function runCli(args, { profile = 'step4' } = {}) {
       if (live) stopBeat()
       if (live) return await execute({ syntheticOnly: true, syntheticPolicy, target,
         generationId: binding.generationId, startupDeadline, deadline,
-        ...(step5 && { setupDeadline, workerCeiling: params.startupDeadline, inventoryDrifted: controlHost.inventoryDrifted }),
+        ...(step5 && { setupDeadline, workerCeiling: params.startupDeadline, inventoryDrifted: controlHost.inventoryDrifted,
+          verifiedResult: controlHost.verifiedResult }),
         controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration,
         approvalTimeoutMs: 120_000 })
       await once(shutdown.signal, 'abort')
