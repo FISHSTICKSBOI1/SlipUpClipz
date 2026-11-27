@@ -990,3 +990,32 @@ The building blocks are done, but the **control-host composition** for a live ru
   - The 4 s budget and 2.5 s cadence stay unchanged, so this is not a timeout increase.
 - **Owner evidence request:** Cloudflare Zero Trust Access logs for the enroll app, 18:37–18:39, to see whether the failing request reached Cloudflare.
 - **Next exact action:** owner approves the fix for Codex to implement. Then Claude reviews it and runs the suite plus a no-GPU rehearsal that includes a fault-injected `/challenge`. No GPU run without approval.
+
+## Fix for the attempt 5 enrollment failure: bounded /challenge retry (2026-11-26, owner-approved; no GPU run)
+
+- **Implementation (Codex, write-capable, medium):** `0c998a8d`. Delivered as `SlipUpClipz\step4-challenge-retry.patch` because the sandbox cannot write this worktree; Claude applied it after `git apply --check`.
+  - `salad_enrollment_client.py`: on `/challenge` only, at most **2 consecutive** transient transport failures (`timeout`, `refused`, `reset`, `eof`, `tls_io`) are tolerated. The counter resets on each valid pending `403 pilot_enrollment_denied`. Each retry waits the normal 2.5 s and stays inside the existing startup deadline (min 300 s or startup).
+  - **Still terminal:**
+    - certificate verification and SAN mismatch (SAN mismatch is now raised as `SSLCertVerificationError`)
+    - unexpected HTTP replies, including a non-403 reply whose body read fails
+    - response-limit violations
+    - any `/complete` failure, with no retry
+    - the `other` outcome
+  - `_REQUEST_TIMEOUT` 4 s and `_POLL_INTERVAL` 2.5 s are unchanged. Key, memfd and CA-pinning code is untouched.
+  - **Worker output:**
+    - new fixed `{"rehearsal":"challenge_retry","phase":…,"outcome":…,"consecutive":n}` lines
+    - `enrollment_failed` gains `phase` (`connect | tls | http_write | http_read`), `outcome` and `transient_failures`
+    - enum values and integers only; no line contains the attestation field
+- **Claude review:** the classification, the terminal paths and the deadline handling were checked line by line; no safeguard is weakened.
+  - The e2e test now runs the full real path with **exactly one injected TCP reset** before approval. It asserts the `challenge_retry` line, enrollment, and **mTLS acceptance of the issued certificate**, so it fully contains the earlier happy-path test.
+- **Tests (Claude-run):**
+  - Windows Python enrollment, key, orchestrator, probe, derive and push suites: **54/54 OK**.
+  - **Linux, with the slim image's own Python 3.11.16 / OpenSSL 3.5.8** (unpacked rootfs, `unshare --root`): enrollment suites **27/27 OK**.
+  - Full `npm run test:cloud` with PostgreSQL 17 and OpenSSL: **293/293, 0 skipped**.
+- **The image must be rebuilt for a live run:** the client runs inside the container, and the slim derivation reuses v4's enrollment layer `5789626f…` byte-for-byte.
+  - The pushed slim image `fd5cf275…` therefore still has the **old** client. Its `--verify` `modules_match_repo` would now fail, which is correct.
+  - A new slim image needs the derivation to build a fresh enrollment layer from the repo modules (same pinned cloudflared and file modes), then a rebuild, `--verify`, Linux execution check, push, and re-pinning in `log-attestation.cjs`, `push_oci_layout.py` and the step 4 test.
+  - **This requires owner approval** for the rebuild and push. The full v4 image stays untouched.
+- **Housekeeping (owner decision):** Codex sandbox leftovers in the main `SlipUpClipz` checkout, all untracked: `.codex-step4-approval-snapshot\` (~55 MB), `step4-work-1038b8db\`, `step4-operator-approval.patch`, `step4-challenge-retry.patch`.
+- **Codex usage:** 6 medium tasks this session (4 read-only, 2 write-capable) plus 1 accidental tiny task. The remaining weekly allowance is not visible to Claude.
+- **Next exact action:** owner approves the slim image v2 rebuild and push, with Codex implementing the derivation change. Then a no-GPU check, then attempt 6 only with approval.
