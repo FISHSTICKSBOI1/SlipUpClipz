@@ -80,7 +80,7 @@ try {
         }
         'Push' {
             & python -I -B ([IO.Path]::Combine($repo, 'tools', 'gpu-smoke', 'push_oci_layout.py')) `
-                'D:\SlipUpClipz-GPU-Validation\salad-enrollment-slim-oci' '--publisher-dpapi' `
+                'D:\SlipUpClipz-GPU-Validation\salad-enrollment-slim-v2-oci' '--publisher-dpapi' `
                 ([IO.Path]::Combine($dev, 'ghcr-salad-pilot-publisher.dpapi')) | Out-Host
             $code = [int]$LASTEXITCODE
         }
