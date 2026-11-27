@@ -902,3 +902,22 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Finding:** the 30 s approval window (`logConfig` caps `approvalTimeoutMs` at 30 s) is too short to compare two IDs manually in the portal and type the fingerprint prefix.
   - The owner asked Codex to design a safer, more usable approval procedure without weakening attestation freshness, generation fencing, certificate caps or deadlines. Codex is running a read-only design task (medium effort).
 - **Next exact action:** review Codex's design, then the owner decides. No GPU run without approval.
+
+### Operator approval redesign: Codex proposal and Claude review (2026-11-26; not implemented)
+
+- **Codex proposal** (read-only, medium; `agent-inbox/claude/step4-operator-approval-design.md`):
+  - For step 4 only, allow up to **120 s** for approval, ending **15 s before the startup cutoff** if that comes first. The step 3 default and cap stay at 30 s. Skip the prompt if 15 s or less remain.
+  - Keep the mandatory 16-hex fingerprint entry and a single attempt.
+  - Show the full instance and machine IDs on separate copyable lines, plus the actual time budget.
+  - **Keep inventory and log polling running during the prompt** at the existing cadences, cancelling on drift.
+  - Keep the existing post-answer sequence: `prepareGeneration`, fresh inventory, complete log re-read, then `controller.approve`.
+  - Unchanged: the 60 s enrollment clock, the min(issue + 10 min, run deadline) certificate cap, migration 011 fences, the one-shot Start, and the 16 min startup / +2 min run windows.
+- **Claude review:**
+  - **Verified:** the post-approval re-verification already exists (`salad-step3-supervisor.cjs:428-435`). Polling is paused during the prompt (`:424`), and `logConfig` caps `approvalTimeoutMs` at 30 s (`:470`).
+  - **Agreed:** the 120 s cap bounded by startup minus 15 s; the full-ID display and budget; one attempt; no extra "ready" gate; retire on any drift.
+  - **Trade-off for the owner:** Codex's concurrent monitor during the prompt adds the most code and the most concurrency risk, for limited extra assurance.
+    - A replaced instance or machine changes the IDs, which the fresh post-answer inventory check rejects.
+    - A second fingerprint stays in the log window, which the complete post-answer re-read rejects.
+    - What it adds is earlier retirement on drift, a few seconds to minutes sooner, with less idle billable time.
+    - A minimal variant without the concurrent monitor keeps every safeguard, because all authorization still depends on the post-answer checks.
+- **Next exact action:** the owner chooses the full or minimal variant. Codex implements it under file ownership, then Claude reviews and runs the suite plus the no-GPU rehearsal. No GPU run without approval.
