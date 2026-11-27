@@ -1108,3 +1108,22 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Codex leftovers** in the main `SlipUpClipz` checkout, all untracked: `.codex-step4-approval-snapshot\`, `step4-work-*`, and 5 `.patch` files. They are untouched pending the owner's decision.
 - **Codex usage:** 10 tasks this session (8 medium, 1 low, 1 accidental tiny); the current allowance is not visible to Claude.
 - **Next exact action:** owner approval for the slim v3 rebuild and push, then attempt 7 (separate approval).
+
+## Slim image v3 (attempt 6 fixes in the worker): built, verified, pushed (2026-11-26, owner-approved; no GPU run)
+
+- **Build (Claude, no code changes):** the existing derivation with `--cloudflared` produced **`sha256:60b531002fb6f860a72dd1be9aef7160d727e2de9a8c2bbedbe4120bb2c41372`**, identical across two builds. 6 layers, **102.0 MB**. The new enrollment layer is `7332d4a5…` (19.96 MB). Local: `D:\SlipUpClipz-GPU-Validation\salad-enrollment-slim-v3-oci`, plus `-repro`.
+- **`--verify`:** v3 **PASS, all 11 checks**, including `modules_match_repo`. v2 now fails `modules_match_repo`, which is correct.
+- **Linux check:**
+  - v3 rootfs with the image's own Python 3.11.16 / OpenSSL 3.5.8.
+  - Asserted that the in-image client contains the retry, `skew_bucket_s` and the `request_end >= deadline` race fix.
+  - All modules import, cloudflared 2026.11.2, CA bundle present.
+  - Enrollment suites: **31/31 OK**.
+- **Push:** `PASS OCI_PUSH`, uploading only the new layer and the config.
+  - The GHCR reader returns v3 and v4 with matching body digests.
+  - Anonymous token request: **401** (private).
+- **Pins (Claude, mechanical):**
+  - `step4Image` → v3, and the step 4 test pin.
+  - The push allowlist adds v3; v2 is kept and marked superseded.
+  - `-Phase Push` → `slim-v3-oci`.
+- **Full `npm run test:cloud`** with PostgreSQL 17 and OpenSSL, with the v3 pin: see the commit message for counts; 0 skipped.
+- **Next exact action:** owner approval for live attempt 7. Success must be confirmed from the worker's `enrolled`/`mtls_accepted` log lines, not only from PASS.
