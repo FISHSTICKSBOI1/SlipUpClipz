@@ -1047,3 +1047,37 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Unchanged:** all security windows, approval, watchdog, certificate, revocation and retirement safeguards. The full v4 image is untouched.
 - **Codex usage:** 7 medium tasks this session (4 read-only, 3 write-capable) plus 1 accidental tiny task. The current allowance is not visible to Claude.
 - **Next exact action:** owner approval for live attempt 6 with slim v2. The same labeled-window sequence applies; revoke and mint a fresh Access token first.
+
+## Step 4 live rehearsal, attempt 6 (slim v2): retry worked; worker rejected `/complete`; certificate expiry misclassified as compromise (2026-11-26)
+
+- **Pre-checks:**
+  - The owner accidentally rotated the tunnel token. Claude stopped the old connector, and a fresh one ran from 19:49.
+  - Access token check: PASS (502 with the token, 403 without).
+  - Prepare: 19:50:06.
+  - Create: group stopped and matched about 21 s after Create.
+- **Run:**
+  - Start at 19:52:35; running at 19:53:53. The prompt opened about 19:54:38 and the operator approved at about 19:55:16.
+  - Inventory polls every 15 s showed the same single running instance until 20:05:33.
+  - Then `ALERT ATTESTATION_COMPROMISED`, `FAIL SALAD_STEP4 stage=attestation-drift`, Stop, delete; retired 20:05:58.
+- **Worker log** (Salad; the same instance a2d6cec8 and machine 7d9fe4e9 on every line):
+  - 19:53:45 `forwarders_ready` and the fingerprint.
+  - **19:54:14 `challenge_retry phase=tls outcome=timeout consecutive=1`**: the slim v2 retry absorbed a blip that would have ended attempt 5.
+  - **19:55:19 `enrollment_failed code=enrollment_response_invalid`**.
+  - No `enrolled` or `mtls_accepted` line.
+- **Answers to the owner's questions:**
+  - The worker did **not** enroll and did **not** establish mTLS.
+  - The server most likely issued and registered a certificate (the supervisor latched `issued`), which the worker rejected. The certificate was never used, and it expired naturally at about 20:05:19.
+  - Receipt `workerGeneration=null`; no `REVOCATION_UNCONFIRMED`, so the closing invalidation was confirmed.
+  - **No evidence of real drift.**
+- **Cleanup (Claude):** group 404, only the three older groups remain; the guard fired `stale-heartbeat` and exited; no leftover processes. Archived to `step4-attempt6/` with the container log and transcript; private PEM deleted.
+- **Root cause** (Codex read-only, medium; Claude verified the code; `agent-inbox/claude/step4-attempt6-diagnosis.md`):
+  1. **The supervisor's `issued` latch** (`salad-step3-supervisor.cjs:441-446`) skips the 60 s deadline. It treats the natural certificate expiry (controller `issued` = unrevoked AND unexpired) as `attestation-drift`, which is a monitoring classification bug.
+  2. **Worker `/complete` expiry check:** `expiresAt <= now_worker + 600 s` (`salad_enrollment_client.py:234`) against the server's `min(issueAt + 600 s, run deadline)` (`pilot-enrollment.cjs:107`). Live, the 600 s cap applied, and any worker-behind-issuer clock skew fails it. This is the leading candidate, unconfirmed because the error code is shared and the clock offset is not logged. The e2e test covers only the run-deadline cap.
+- **Proposed minimal fixes (owner decision; not implemented):**
+  - **Issuance ceiling:** a slightly shorter step 4 ceiling with an explicit skew margin (a tightening).
+  - **Worker codes:** fixed predicate codes for `/complete` validation.
+  - **Supervisor:** normal recorded expiry and an unissued cutoff end as non-compromise outcomes, while disappearance, unexpected revocation, inventory or machine drift and second fingerprints still raise COMPROMISED.
+  - **Optional:** a server-observed mTLS acknowledgement, so an unaccepted credential is retired at the 60 s cutoff.
+  - **Tests** per the diagnosis.
+  - The client changes mean slim image v3 is needed for a live run.
+- **Next exact action:** the owner decides on the fixes. No rebuild and no attempt 7 without approval.
