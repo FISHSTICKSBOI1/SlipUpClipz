@@ -9,7 +9,7 @@ const { inspectWav } = require('./wav.cjs')
 
 // Offline private broker. The caller supplies a trusted service authorization
 // callback and a dedicated protected local database path and key.
-function createLocalAudioBroker({ filename, key, authorize, now = Date.now }) {
+function createLocalAudioBroker({ filename, key, authorize, now = Date.now, maxReferenceTtlMs = 900_000 }) {
   if (!isAbsolute(filename) || !Buffer.isBuffer(key) || key.length !== 32 || typeof authorize !== 'function') {
     throw Error('Invalid local audio broker configuration')
   }
@@ -65,7 +65,8 @@ function createLocalAudioBroker({ filename, key, authorize, now = Date.now }) {
       bytes=Buffer.from(bytes)
       const b=await target('put',t,options)
       const hash=digest(bytes),{expiresAt}=options
-      if(!Number.isSafeInteger(expiresAt)||expiresAt<=now()||expiresAt>now()+900000||
+      const maxTtl=t.referenceId===undefined ? 900_000 : maxReferenceTtlMs
+      if(!Number.isSafeInteger(expiresAt)||expiresAt<=now()||expiresAt>now()+maxTtl||
          (options.sha256!==undefined&&options.sha256!==hash))fail('storage_unavailable',503)
       return atomic(()=>{
         const row=lookup(b)

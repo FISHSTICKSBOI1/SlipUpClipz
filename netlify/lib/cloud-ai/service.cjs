@@ -6,6 +6,7 @@ const { createReferences, requestDigest } = require('./references.cjs')
 const { createSharedGpu } = require('./shared-gpu.cjs')
 const { batchDispatch } = require('./dispatch-batch.cjs')
 const { isIsolatedHostedProvider, syntheticPolicyFor } = require('./provider/hosted-pilot.cjs')
+const { step6For, step6Kind } = require('./provider/step6-job.cjs')
 const MODEL = Object.freeze({
   id: 'Qwen/Qwen3-TTS-12Hz-0.6B-Base',
   temperature: 1.05,
@@ -54,7 +55,11 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   const port=repository.transaction ? memoryPort(repository, !!sharedGpu) : repository
   const batchSize=sharedGpu?.maxBatchSize ?? 4
   const hosted=isIsolatedHostedProvider(provider)
-  const syntheticPilot=syntheticPolicyFor(provider)
+  const step6=step6For(provider)
+  const syntheticPilot=step6?.syntheticPolicy ?? syntheticPolicyFor(provider)
+  if(step6 && (sharedGpu || verifyPurchase || !referenceStorage || repository.transaction)) {
+    throw Error('invalid_step6_pilot_configuration')
+  }
   if(hosted && (sharedGpu?.isolatedHostedPilot!==true || batchSize!==1 || verifyPurchase)) {
     throw Error('invalid_hosted_pilot_configuration')
   }
@@ -78,19 +83,24 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     const owner=await principal(token),request={key:identifier(input?.idempotencyKey),referenceId:identifier(input?.referenceId),consentId:identifier(input?.consentId),text:text(input?.text,500),refText:text(input?.refText,300)}
     syntheticPilot?.assertPrompt(owner,request)
     const fingerprint=createHash('sha256').update(JSON.stringify(request)).digest('hex')
-    const prior=await port.replay({owner,key:request.key,fingerprint});if(prior)return prior
-    const ref=references
-      ? await port.inspectStagedReference({owner,referenceId:request.referenceId,at:now()})
-      : await bounded(signal=>media.inspectReference(request.referenceId,owner,{signal}),policy.storageTimeoutMs,'storage_timeout')
-    if(!ref||ref.owner!==owner||ref.immutable!==true||!/^[a-f0-9]{64}$/.test(ref.sha256)||!Number.isSafeInteger(ref.bytes)||ref.bytes<500||ref.bytes>1048576||!Number.isFinite(ref.durationMs)||ref.durationMs<800||ref.durationMs>7000||!Number.isFinite(ref.expiresAt)||ref.expiresAt<=now()){
-      // A concurrent admission may have already completed and removed its reference.
-      const admitted=await port.replay({owner,key:request.key,fingerprint})
-      if(admitted)return admitted
-      fail('invalid_reference')
+    const replay=()=>port.replay({owner,key:request.key,fingerprint})
+    if(step6)return step6.admit(replay,reserve)
+    return await replay() ?? reserve()
+
+    async function reserve(){
+      const ref=references
+        ? await port.inspectStagedReference({owner,referenceId:request.referenceId,at:now()})
+        : await bounded(signal=>media.inspectReference(request.referenceId,owner,{signal}),policy.storageTimeoutMs,'storage_timeout')
+      if(!ref||ref.owner!==owner||ref.immutable!==true||!/^[a-f0-9]{64}$/.test(ref.sha256)||!Number.isSafeInteger(ref.bytes)||ref.bytes<500||ref.bytes>1048576||!Number.isFinite(ref.durationMs)||ref.durationMs<800||ref.durationMs>7000||!Number.isFinite(ref.expiresAt)||ref.expiresAt<=now()){
+        // A concurrent admission may have already completed and removed its reference.
+        const admitted=await replay()
+        if(admitted)return admitted
+        fail('invalid_reference')
+      }
+      const referenceRequestDigest=references && requestDigest(request)
+      syntheticPilot?.assertFixture(owner,ref.sha256,referenceRequestDigest)
+      return port.admit({owner,request,fingerprint,ref,policy,at:now(),referenceRequestDigest})
     }
-    const referenceRequestDigest=references && requestDigest(request)
-    syntheticPilot?.assertFixture(owner,ref.sha256,referenceRequestDigest)
-    return port.admit({owner,request,fingerprint,ref,policy,at:now(),referenceRequestDigest})
   }
   async function cleanup(id){
     await Promise.all(['reference','output'].map(async kind=>{
@@ -113,8 +123,9 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   }
   async function acknowledgeProvider(id,ack){
     const kind=ack?.evidence?.kind
-    if(!terminalAck(ack) || (hosted ? kind!==(syntheticPilot?'synthetic-pilot':'supervised-pilot') :
-      ['supervised-pilot','synthetic-pilot'].includes(kind)))return false
+    if(!terminalAck(ack) || (step6 ? !step6.accepts(id,ack) :
+      hosted ? kind!==(syntheticPilot?'synthetic-pilot':'supervised-pilot') :
+        ['supervised-pilot','synthetic-pilot',step6Kind].includes(kind)))return false
     return port.complete({id,ack,at:now()})
   }
   async function prepareJob(id){
@@ -131,6 +142,7 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   }
   async function executeJob(id,job,generate){
     const controller=new AbortController();controllers.set(id,controller)
+    let acknowledged=false
     let heartbeatBusy=false
     const heartbeat=port.heartbeat?setInterval(async()=>{
       if(heartbeatBusy)return;heartbeatBusy=true
@@ -144,6 +156,7 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
           onProgress:async progress=>{if(progress?.executionId===job.executionId&&progress.disposition==='in_progress'&&port.recordProgress)await port.recordProgress({id,executionId:job.executionId,at:now()})}})
         const bytes=result?.wav instanceof Uint8Array ? Buffer.from(result.wav) : null
         if(!await acknowledgeProvider(id,result?.completion))fail('provider_completion_unverified')
+        acknowledged=true
         if(result.completion.disposition==='absent_fenced')fail('generation_stopped')
         if(result.status && result.status!=='succeeded')fail('generation_failed')
         if(result.completion.evidence && (!bytes ||
@@ -154,7 +167,8 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
       require('./wav.cjs').inspectWav(wav)
       const outputExpiresAt=now()+policy.outputTtlMs
       const resultSha256=createHash('sha256').update(wav).digest('hex')
-      const write=await port.beginWrite({id,policy,at:now(),resultSha256})
+      step6?.assertOpen()
+      const write=await port.beginWrite({id,policy,at:now(),resultSha256,...(step6 && {deadline:step6.deadline()})})
       await bounded(async signal=>{
         const receipt=await media.putOutput(id,wav,outputExpiresAt,{writeId:write.id,objectKey:write.objectKey,owner:job.owner,resultSha256,signal})
         if(receipt?.writeId!==write.id||receipt.durable!==true||receipt.closed!==true||
@@ -162,11 +176,20 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
             receipt.owner!==job.owner)))fail('invalid_storage_receipt')
         if(await port.closeWrite({id,writeId:write.id,at:now()}))await cleanup(id)
       },write.until-now(),'storage_timeout',controller.signal)
-      await port.settle({id,status:controller.signal.aborted?'failed':'succeeded',writeId:write.id,outputExpiresAt,at:now(),error:controller.signal.aborted?'generation_stopped':undefined})
+      await port.settle({id,status:controller.signal.aborted?'failed':'succeeded',writeId:write.id,outputExpiresAt,at:now(),
+        error:controller.signal.aborted?'generation_stopped':undefined,...(step6 && {canCapture:step6.canCapture})})
     }catch(error){
       const code=['provider_timeout','storage_timeout','generation_stopped'].includes(error?.code)?error.code:'generation_failed'
       await port.settle({id,status:'failed',at:now(),error:code})
-    }finally{if(heartbeat)clearInterval(heartbeat);controllers.delete(id);await cleanup(id)}
+    }finally{
+      if(heartbeat)clearInterval(heartbeat)
+      controllers.delete(id)
+      if(step6 && !acknowledged){
+        const ack=step6.fenced(id,job.executionId)
+        if(ack)await port.complete({id,ack,at:now()})
+      }
+      await cleanup(id)
+    }
   }
   async function cancelJob(token,id){
     const owner=await principal(token);identifier(id)
@@ -248,6 +271,17 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     return true
   }
   return Object.freeze({createJob,getJob,cancelJob,readOutput,balance,grantPurchase,runJob,sweep,workOnce,
+    ...(step6 && {
+      async requestCapacity(token){await principal(token);return step6.status()},
+      async capacityStatus(token){await principal(token);return step6.status()},
+      async step6JobStatus(id){return (await port.get({id}))?.status},
+      async failStep6Job(id){
+        const result=await port.settle({id,status:'failed',at:now(),error:'generation_stopped'})
+        controllers.get(id)?.abort()
+        await cleanup(id)
+        return result
+      },
+    }),
     ...(lifecycle && {
       async requestCapacity(token){
         const owner=await principal(token)

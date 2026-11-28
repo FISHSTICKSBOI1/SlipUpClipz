@@ -19,6 +19,8 @@ const { createSaladPilotAuthority } = require('../../netlify/lib/cloud-ai/provid
 const { createSyntheticPilotPolicy } = require('../../netlify/lib/cloud-ai/synthetic-pilot-policy.cjs')
 const { step4Environment, step5Admission, step5Windows, matchesLogPilot, singleRunning, readLogItems } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 const { createStep5Job, fixture } = require('../../netlify/lib/cloud-ai/provider/step5-job.cjs')
+const { createStep6Job } = require('../../netlify/lib/cloud-ai/provider/step6-job.cjs')
+const { seedStep6Fixture, startStep6Desktop } = require('../../netlify/lib/cloud-ai/step6-desktop.cjs')
 const { saladApi, step4Target, step5Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
 const { runCli: supervisorCli, createSaladEnrollmentInventory, setupFailure } = require('./salad-step3-supervisor.cjs')
 
@@ -69,7 +71,7 @@ function scramVerifier(password) {
     createHash('sha256').update(mac('Client Key')).digest('base64') + ':' + mac('Server Key').toString('base64')
 }
 
-async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup }) {
+async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup, step6Deadline }) {
   // Use the existing isolated-pilot migration manifest against a new cluster.
   // The legacy pilot-postgres CLI verifies a fixed seven-migration cluster and stops it.
   const scratch = mkdtempSync(join(root, 'step4-pg-'))
@@ -147,6 +149,7 @@ async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup }) {
       await client.query(sql)
       await client.query('INSERT INTO cloud_ai.pilot_migration_history VALUES ($1,$2)', [version, checksum])
     }
+    if (step6Deadline !== undefined) await seedStep6Fixture(client, step6Deadline)
     await client.query('COMMIT')
   })
 
@@ -167,7 +170,13 @@ async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup }) {
       } finally { client.release() }
     }
   })
-  return { controllerTransaction: transactions[0], enrollerTransaction: transactions[1] }
+  const result = { controllerTransaction: transactions[0], enrollerTransaction: transactions[1] }
+  if (step6Deadline === undefined) return result
+  const roleConfig = user => ({ ...config, user, database, password: passwords[user], max: 4 })
+  const broker = new Pool(roleConfig('cloud_ai_broker'))
+  broker.on('error', () => {})
+  cleanup.push(() => broker.end())
+  return { ...result, appConfig: { ...roleConfig('cloud_ai_app'), max: 3 }, brokerQuery: (sql, args) => broker.query(sql, args) }
 }
 
 function pilotTls(directory, expectedCa) {
@@ -208,7 +217,8 @@ function certificateSigner({ root, openssl, tls }) {
 }
 
 async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrollmentPort = 45489,
-  tls, signCertificate, target, binding, startupDeadline, syntheticPolicy, readInventory, readExecutionLogs, armIsCurrent, watchdogPublicKey }) {
+  tls, signCertificate, target, binding, startupDeadline, syntheticPolicy, readInventory, readExecutionLogs, armIsCurrent,
+  watchdogPublicKey, profile = target.profile, desktopPort }) {
   const cleanup = []
   async function stop() {
     const errors = []
@@ -218,7 +228,11 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
     if (errors.length) throw new AggregateError(errors, 'Control host cleanup failed')
   }
   try {
-    const { controllerTransaction, enrollerTransaction } = await startPilotPostgres({ root, pgBin, pgPort, cleanup })
+    const step6 = profile === 'step6'
+    if (step6 && target.profile !== 'step5') throw Error('step6 worker profile')
+    const { controllerTransaction, enrollerTransaction, appConfig, brokerQuery } = await startPilotPostgres({
+      root, pgBin, pgPort, cleanup, ...(step6 && { step6Deadline: binding.deadline }),
+    })
     const controller = createPilotLogAttestationController(controllerTransaction)
     const reader = createPilotLogAttestationReader(enrollerTransaction)
     const secretRef = 'step4-enrollment-rehearsal'
@@ -276,15 +290,21 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
       return server
     })
     cleanup.push(() => close(boot))
-    const job = step5 ? createStep5Job({ root, syntheticPolicy, readInventory: options.readInventory,
-      readExecutionLogs, lookup: workers.lookup, group: target.group }) : undefined
+    const jobOptions = { root, syntheticPolicy, readInventory: options.readInventory,
+      readExecutionLogs, lookup: workers.lookup, group: target.group }
+    const step6Job = step6 ? createStep6Job({ ...jobOptions, deadline: binding.deadline }) : undefined
+    if (step6Job) cleanup.push(step6Job.stop)
+    const job = step6Job?.pilot ?? (step5 ? createStep5Job(jobOptions) : undefined)
     const { server: worker } = createWorkerTlsServer({ tls, lookup: workers.lookup, clientKey: secret,
       // The pilot media routes own the Step 5 execution. Neither rehearsal accepts controller frames.
       repository: { apply() { throw Error(step5 ? 'step5 pilot routes only' : 'enrollment rehearsal only') } },
       verifyTermination: async () => false, pilot: job })
     await listen(onReady => worker.listen(workerPort, host, onReady))
     cleanup.push(() => close(worker))
+    const desktop = step6Job && await startStep6Desktop({ tls, port: desktopPort, job: step6Job,
+      syntheticPolicy, deadline: binding.deadline, appConfig, brokerQuery, cleanup })
     return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop, inventoryDrifted: () => drifted, verifiedResult: job?.verified,
+      ...(step6 && { desktopPort: desktop, observeSupervisor: step6Job.observe }),
       lastDenialReason: job?.lastDenialReason,
       async prepareGeneration(current, { signal, timeoutMs } = {}) {
         if (activeRoute || !['organization', 'project', 'groupId', 'leaseId', 'generationId', 'deadline']
@@ -319,11 +339,11 @@ function listen(start) {
 function prepare(root, tlsDirectory, enrollHost, workerHost, minutes, profile) {
   // Live step 3 runs spent 7-10 min downloading the image (unbilled) before the container started,
   // so the enrollment window must cover the download. Up to 18 min; deadline = startup + 2 min.
-  const step5 = profile === 'step5'
+  const step5 = profile === 'step5' || profile === 'step6'
   if (!step5 && (!Number.isInteger(minutes) || minutes < 3 || minutes > 18)) throw Error('startup minutes')
   const tlsDir = realpathSync(tlsDirectory)
   const now = Date.now()
-  const params = { group: 'slipupclipz-cloud-desktop-synthetic-' + profile + '-' + randomBytes(3).toString('hex'), leaseId: randomUUID(),
+  const params = { group: 'slipupclipz-cloud-desktop-synthetic-' + (step5 ? 'step5' : profile) + '-' + randomBytes(3).toString('hex'), leaseId: randomUUID(),
     generationId: randomUUID(), startupDeadline: now + minutes * 60_000,
     // The worker credential has a ten-minute validity cap and whole-second expiry.
     deadline: Math.floor(now / 1000) * 1000 + (minutes + 2) * 60_000,
@@ -344,8 +364,9 @@ function prepare(root, tlsDirectory, enrollHost, workerHost, minutes, profile) {
 }
 
 async function runCli(args, { profile = 'step4' } = {}) {
-  const step5 = profile === 'step5'
-  const label = step5 ? 'SALAD_STEP5' : 'SALAD_STEP4'
+  const step6 = profile === 'step6'
+  const step5 = step6 || profile === 'step5'
+  const label = step6 ? 'SALAD_STEP6' : step5 ? 'SALAD_STEP5' : 'SALAD_STEP4'
   const [action, directory, ...rest] = args
   const root = resolve(directory)
   if (action === 'prepare') {
@@ -436,7 +457,7 @@ async function runCli(args, { profile = 'step4' } = {}) {
     let controlHost, monitor, failed = false
     try {
       try {
-        controlHost = await startControlHost({ root, pgBin, tls, target, binding, startupDeadline,
+        controlHost = await startControlHost({ root, pgBin, tls, target, binding, startupDeadline, profile,
           syntheticPolicy, readInventory, readExecutionLogs, armIsCurrent, watchdogPublicKey,
           signCertificate: certificateSigner({ root, openssl, tls }) })
       } catch (error) { throw setupFailure(shutdown.signal.aborted ? 'INTERRUPTED' : 'CONTROL_HOST', error) }
@@ -454,6 +475,7 @@ async function runCli(args, { profile = 'step4' } = {}) {
         generationId: binding.generationId, startupDeadline, deadline,
         ...(step5 && { setupDeadline, workerCeiling: params.startupDeadline, inventoryDrifted: controlHost.inventoryDrifted,
           verifiedResult: controlHost.verifiedResult, lastDenialReason: controlHost.lastDenialReason }),
+        ...(step6 && { observeSupervisor: controlHost.observeSupervisor }),
         controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration,
         approvalTimeoutMs: 120_000 })
       await once(shutdown.signal, 'abort')

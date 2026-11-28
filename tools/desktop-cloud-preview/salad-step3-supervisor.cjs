@@ -240,6 +240,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       evidence.reason = reason
       evidence.endedAt = now()
 
+      log?.observeSupervisor?.({ phase: 'stopping' })
       retiring = true
       if (logMode) {
         if (compromised) output('ALERT ATTESTATION_COMPROMISED')
@@ -424,10 +425,16 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           if (!window) throw Error('running anchor')
           runningWindow = Object.freeze({ ...window, at, monotonicAt })
           evidence.runningAnchor = runningWindow
+          log.observeSupervisor?.({ runDeadline: window.runDeadline, windowAt: at, monotonicAt })
           observeLogs = createLogObservation({ group, leaseId, start, startupDeadline: window.attestationCutoff,
             monotonic, windowMode: runningAnchorMode })
         }
         const instance = snapshot.instances[0]
+        if (log.observeSupervisor) {
+          const phase = recordedExpiry !== undefined ? 'ready' : instance?.state === 'downloading' ? 'downloading' :
+            ['creating', 'running'].includes(instance?.state) ? 'initializing' : 'allocating'
+          log.observeSupervisor({ phase })
+        }
         if (!step5 && instance) {
           const id = instance.instance_id ?? instance.id
           const machine = instance.machine_id
@@ -502,6 +509,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
               return 'attestation-drift'
             }
             recordedExpiry = expiry
+            log.observeSupervisor?.({ phase: 'ready' })
             if (step5 && log.inventoryDrifted?.()) return 'attestation-drift'
             if (step5 && log.verifiedResult?.(bound) === true) return 'verified-result'
             if (now() >= recordedExpiry) return step5 ? 'no-verified-result' : 'credential-expired'
@@ -530,7 +538,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       // plus the migration 010 controller store. Both run and emergency use the same binding.
       const { syntheticOnly, syntheticPolicy, target, generationId, startupDeadline, deadline,
         controller, authority, prepareGeneration, prompt, approvalTimeoutMs = 30_000,
-        setupDeadline, workerCeiling, inventoryDrifted, verifiedResult, step5ImageOverride } = logAttestation ?? {}
+        setupDeadline, workerCeiling, inventoryDrifted, verifiedResult, step5ImageOverride, observeSupervisor } = logAttestation ?? {}
       const approvalLimit = (profile === 'step4' || step5) ? 120_000 : 30_000
       assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target })
       if (step5 && ((step5ImageOverride !== undefined && !connection.allowTestLoopback) ||
@@ -554,7 +562,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           typeof prepareGeneration !== 'function' || (prompt !== undefined && typeof prompt !== 'function') ||
           !Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs < 1 || approvalTimeoutMs > approvalLimit) throw Error('mode')
       return { profile: structuredClone(target), generationId, startupDeadline, deadline,
-        controller, authority, prepareGeneration, prompt, approvalTimeoutMs, setupDeadline, inventoryDrifted, verifiedResult }
+        controller, authority, prepareGeneration, prompt, approvalTimeoutMs, setupDeadline, inventoryDrifted, verifiedResult, observeSupervisor }
     }
 
     async function observe() {

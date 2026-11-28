@@ -64,6 +64,7 @@ function createWorkerTlsServer({tls, lookup, repository, clientKey, verifyTermin
     const route = pilot && req.method === 'POST' && PILOT_ROUTE.exec(req.url)
     if (route) {
       const abort = new AbortController()
+      if (pilot.abortOnDisconnect) res.once('close', () => abort.abort())
       const timer = setTimeout(() => { abort.abort(); req.destroy() }, 8000)
       let releaseUpload
       try {

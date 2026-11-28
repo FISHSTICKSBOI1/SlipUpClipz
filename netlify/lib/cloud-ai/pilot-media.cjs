@@ -2,6 +2,8 @@
 const { createLocalAudioBroker } = require('./private-audio-local.cjs')
 const { basename } = require('node:path')
 const { isSyntheticPilotPolicy } = require('./synthetic-pilot-policy.cjs')
+const { step6For, step6Kind } = require('./provider/step6-job.cjs')
+const { step5Windows } = require('./provider/log-attestation.cjs')
 const syntheticMedia = new WeakMap()
 
 const allowedConsent = `c.account_id=$2 AND c.status='verified' AND c.scope='voice-cloning'
@@ -31,14 +33,17 @@ const outputRules = {
 
 // Supply only the restricted cloud_ai_broker connection. This process and
 // the app share no worker-facing storage credentials or routes.
-function createPilotMedia({ filename, key, query, syntheticPolicy }) {
+function createPilotMedia({ filename, key, query, syntheticPolicy, step6Provider }) {
+  const step6 = step6For(step6Provider)
+  if (step6Provider !== undefined && (!step6 || step6.syntheticPolicy !== syntheticPolicy)) throw Error('pilot_broker_configuration')
   if (typeof query !== 'function' || (syntheticPolicy !== undefined && (!isSyntheticPilotPolicy(syntheticPolicy) ||
       typeof filename !== 'string' || basename(filename) !== 'cloud-ai-synthetic-pilot.sqlite'))) throw Error('pilot_broker_configuration')
-  const storage = createLocalAudioBroker({ filename, key, async authorize(operation, target, options) {
+  const storage = createLocalAudioBroker({ filename, key,
+    ...(step6 && { maxReferenceTtlMs: step5Windows.hardCeilingMs }), async authorize(operation, target, options) {
     if (!['put','read','erase'].includes(operation) || options.signal?.aborted) return false
     const reference = target.referenceId !== undefined
     const where = reference ? referenceRules[operation] : outputRules[operation]
-    const receiptKind = syntheticPolicy ? 'synthetic-pilot' : 'supervised-pilot'
+    const receiptKind = step6 ? step6Kind : syntheticPolicy ? 'synthetic-pilot' : 'supervised-pilot'
     const receipt = operation === 'erase' ? '' : `AND e.completion_evidence->'attestation'->>'kind'='${receiptKind}'`
     const sql = reference
       ? `SELECT 1 FROM cloud_ai.reference_uploads u JOIN cloud_ai.consents c USING(consent_id)
@@ -58,7 +63,7 @@ function createPilotMedia({ filename, key, query, syntheticPolicy }) {
       return rows[0]?.erased === true
     },
   })
-  if (syntheticPolicy) syntheticMedia.set(broker, syntheticPolicy)
+  if (syntheticPolicy && !step6) syntheticMedia.set(broker, syntheticPolicy)
   return broker
 }
 

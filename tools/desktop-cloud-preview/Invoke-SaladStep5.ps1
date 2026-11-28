@@ -16,17 +16,19 @@ param(
     [string]$TlsDirectory,
     [string]$EnrollHost = 'cloud-ai-pilot-enroll.slipupclipz.com',
     [string]$WorkerHost = 'cloud-ai-pilot.slipupclipz.com',
-    [string]$OpenSsl = 'openssl.exe'
+    [string]$OpenSsl = 'openssl.exe',
+    [switch]$Step6
 )
 $ErrorActionPreference = 'Stop'
 $dev = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'SlipUpClipzDev')
 $pilot = [IO.Path]::Combine($dev, 'cloud-ai-pilot-control')
-$run = [IO.Path]::Combine($pilot, 'step5')
+$runProfile = if ($Step6) { 'step6' } else { 'step5' }
+$run = [IO.Path]::Combine($pilot, $runProfile)
 $paramsFile = [IO.Path]::Combine($run, 'params.json')
 $guardBeat = [IO.Path]::Combine($run, 'guard-heartbeat')
 $watchdog = [IO.Path]::Combine($dev, 'salad-pilot-watchdog-member.dpapi')
 $supervisor = [IO.Path]::Combine($PSScriptRoot, 'salad-step3-supervisor.cjs')
-$controlHost = [IO.Path]::Combine($PSScriptRoot, 'pilot-step5-control-host.cjs')
+$controlHost = [IO.Path]::Combine($PSScriptRoot, ('pilot-' + $runProfile + '-control-host.cjs'))
 $windowModule = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', '..', 'netlify', 'lib', 'cloud-ai', 'provider', 'log-attestation.cjs'))
 $groupTool = [IO.Path]::Combine($PSScriptRoot, 'salad-pilot-group.cjs')
 $code = 1
@@ -111,8 +113,10 @@ try {
             # The CreateNew admission record fixes H before the guard or supervisor can start.
             & node $controlHost admit $run | Out-Host
             if ($LASTEXITCODE -ne 0) { throw 'run admission' }
-            $guard = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
+            $guardArgs = @(
                 '-NoProfile','-ExecutionPolicy','RemoteSigned','-File',('"' + $PSCommandPath + '"'), '-Phase','Guard')
+            if ($Step6) { $guardArgs += '-Step6' }
+            $guard = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList $guardArgs
             for ($check = 0; $check -lt 50 -and ![IO.File]::Exists($guardBeat); $check++) {
                 if ($guard.HasExited) { throw 'guard startup' }
                 Start-Sleep -Milliseconds 200

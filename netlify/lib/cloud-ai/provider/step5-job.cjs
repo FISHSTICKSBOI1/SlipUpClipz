@@ -40,8 +40,8 @@ function writeExclusive(path, bytes) {
   }
 }
 
-function privateMedia(root) {
-  const directory = join(root, 'step5-media')
+function privateMedia(root, name) {
+  const directory = join(root, name)
   mkdirSync(directory, { mode: 0o700 })
   if (process.platform === 'win32') {
     // Replace inherited ACLs before writing any media. Pass the path as data.
@@ -60,18 +60,19 @@ function privateMedia(root) {
 
 // One disposable execution. The durable success marker is written only after
 // independent verification. A failed/restarted process never resumes the slot.
-function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExecutionLogs, group,
-  now = Date.now, monotonic = () => performance.now() }) {
+function createJobSlot({ root, syntheticPolicy, readInventory, lookup, readExecutionLogs, group,
+  now = Date.now, monotonic = () => performance.now() }, bridge) {
   if (!isSyntheticPilotPolicy(syntheticPolicy) ||
       ![readInventory, lookup, readExecutionLogs].every(fn => typeof fn === 'function')) throw denied()
   syntheticPolicy.assertFixture(fixture.owner, referenceSha256, fixture.promptDigest)
   const reference = readFileSync(join(__dirname, '../../../../tools/gpu-smoke/reference.espeak-ng.wav'))
   inspectWav(reference, { reference: true })
   if (digest(reference) !== referenceSha256) throw denied()
-  const directory = privateMedia(root)
+  const directory = privateMedia(root, bridge ? 'step6-media' : 'step5-media')
   let slot
   let committed
   let upload
+  let handledUpload
   let lastDenialReason
 
   function recordDenial(error, fallback) {
@@ -80,7 +81,7 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
     // Use the host-issued ID even when the request supplied an invalid ID.
     try {
       appendFileSync(join(directory, 'result-denials.jsonl'), JSON.stringify({
-        reason, time: new Date(now()).toISOString(), executionId: slot?.assignment.executionId ?? null,
+        reason, time: new Date(now()).toISOString(), executionId: slot?.assignment?.executionId ?? null,
       }) + '\n', { mode: 0o600 })
     } catch {
       // Preserve the denial and the supervisor signal if evidence storage fails.
@@ -91,7 +92,8 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
   function authorizeBinding(worker, signal) {
     if (signal.aborted) throw denied('authorize_binding')
     if (!slot || worker?.id !== slot.workerId || worker.hostGeneration !== slot.binding.generationId ||
-        (slot.pin && worker.credentialPin !== slot.pin) || now() >= slot.assignment.deadline ||
+        (slot.pin && worker.credentialPin !== slot.pin) || now() >= (slot.assignment?.deadline ?? slot.binding.runDeadline) ||
+        (bridge && !bridge.isOpen()) ||
         monotonic() >= slot.monotonicDeadline || now() >= worker.expiresAt || committed) throw denied('authorize_binding')
     return slot
   }
@@ -111,13 +113,13 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
   }
 
   return {
+    directory,
     bind(binding, workerId) {
       if (slot || !Number.isSafeInteger(binding.runDeadline) || binding.runDeadline <= now() ||
           binding.runDeadline > binding.deadline) throw denied()
       slot = { binding: Object.freeze({ ...binding }), workerId, epoch: randomUUID(),
         monotonicDeadline: monotonic() + (binding.runDeadline - now()),
-        assignment: Object.freeze({ jobId: randomUUID(), executionId: randomUUID(), ...fixture,
-          text, refText, generationId: binding.generationId, leaseId: binding.leaseId, deadline: binding.runDeadline }) }
+        assignment: bridge ? undefined : makeAssignment(binding, { jobId: randomUUID(), executionId: randomUUID() }) }
     },
     verified(binding) {
       return Boolean(committed && bindingFields.every(field => binding?.[field] === committed[field]))
@@ -130,23 +132,47 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
         if (typeof metadata.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(metadata.sha256)) throw denied('sha_mismatch')
         authorizeBinding(worker, signal)
         upload = signal
-        return () => { if (upload === signal) upload = undefined }
+        return () => {
+          if (upload === signal) upload = undefined
+          if (bridge && handledUpload !== signal) bridge.fail(recordDenial(null, 'write_failed'))
+          if (handledUpload === signal) handledUpload = undefined
+        }
       } catch (error) {
-        throw recordDenial(error, 'authorize_binding')
+        const denial = recordDenial(error, 'authorize_binding')
+        if (bridge && !upload && !committed && slot?.assignment?.executionId === executionId &&
+            slot.pin === worker.credentialPin && slot.workerId === worker.id) bridge.fail(denial)
+        throw denial
       }
     },
     async handleWorker({ worker, operation, executionId, metadata, bytes, signal }) {
       if (operation === 'result') {
+        if (bridge) handledUpload = signal
         try { return await receiveResult({ worker, executionId, metadata, bytes, signal }) }
-        catch (error) { throw recordDenial(error, 'write_failed') }
+        catch (error) {
+          const denial = recordDenial(error, 'write_failed')
+          bridge?.fail(denial)
+          throw denial
+        }
       }
       const current = await authorize(worker, signal)
-      const { assignment } = current
       if (operation === 'assignment') {
-        if (current.pin) return null
+        if (current.pin || current.claiming) return null
+        if (bridge) {
+          current.claiming = true
+          try {
+            const request = await bridge.claim(signal)
+            if (!request) return null
+            await authorize(worker, signal)
+            current.assignment = makeAssignment(current.binding, request)
+          } catch (error) {
+            bridge.fail(error)
+            throw error
+          } finally { current.claiming = false }
+        }
         current.pin = worker.credentialPin
-        return assignment
+        return current.assignment
       }
+      const { assignment } = current
       if (!current.pin || executionId !== assignment.executionId) throw denied()
       if (operation === 'reference') {
         if (current.referenceAt !== undefined) throw denied()
@@ -155,6 +181,11 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
       }
       throw denied()
     },
+  }
+
+  function makeAssignment(binding, { jobId, executionId, deadline = binding.runDeadline }) {
+    return Object.freeze({ jobId, executionId, ...fixture, text, refText, generationId: binding.generationId,
+      leaseId: binding.leaseId, deadline: Math.min(deadline, binding.runDeadline) })
   }
 
   async function receiveResult({ worker, executionId, metadata, bytes, signal }) {
@@ -190,6 +221,12 @@ function createStep5Job({ root, syntheticPolicy, readInventory, lookup, readExec
       referenceBytes: reference.length, referenceSha256, referenceAt: current.referenceAt,
       ...observation, acceptedAt: now() }
     const receiptPath = join(directory, 'receipt.json')
+    if (bridge) {
+      writeExclusive(receiptPath, JSON.stringify(receipt) + '\n')
+      await bridge.commit(bytes, receipt, signal)
+      committed = receipt
+      return { received: true }
+    }
     const wavPath = join(directory, 'result.wav')
     writeExclusive(wavPath, bytes)
     try {
@@ -237,4 +274,9 @@ function processExit(items, { group, binding, from, end, media }) {
   return observations.values().next().value
 }
 
-module.exports = { createStep5Job, fixture }
+function createStep5Job(options) {
+  const { directory, ...pilot } = createJobSlot(options)
+  return pilot
+}
+
+module.exports = { createStep5Job, createStep6Slot: createJobSlot, fixture }

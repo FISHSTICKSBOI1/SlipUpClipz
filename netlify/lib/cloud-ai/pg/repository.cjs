@@ -3,6 +3,7 @@ const { randomUUID } = require('node:crypto')
 const { Pool } = require('../node_modules/pg')
 const { loadRuntimeDatabaseConfig } = require('../database-config.cjs')
 const { ACTIVE, CloudError, fail, view, terminalAck, providerEvidence } = require('../domain.cjs')
+const { step6For, step6Kind } = require('../provider/step6-job.cjs')
 const { postgresReferences } = require('./references.cjs')
 const date = at => { if (!Number.isSafeInteger(at)) fail('invalid_request'); return new Date(at) }
 const number = n => { const v=Number(n); if(!Number.isSafeInteger(v))fail('credit_limit');return v }
@@ -21,7 +22,9 @@ function job(r) {
     cleanup:{referencePending:r.reference_pending,outputPending:r.output_pending},cleanupPending:r.reference_pending||r.output_pending}
 }
 function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:injectedPool, privateReferences=false,
-  confirmReferenceErasure, sharedGpu=false, sharedGpuControllerPool }={}) {
+  confirmReferenceErasure, sharedGpu=false, sharedGpuControllerPool, step6Provider }={}) {
+  const step6=step6For(step6Provider)
+  if(step6Provider!==undefined&&(!step6||!privateReferences||sharedGpu))throw Error('invalid_step6_pilot_configuration')
   if(config.user!=='cloud_ai_app'||config.database!=='slipupclipz_cloud_ai')throw Error('Invalid runtime database role')
   const pool=injectedPool||new Pool({...config,max:8,idleTimeoutMillis:10000,maxLifetimeSeconds:300})
   pool.on('error',()=>{}) // Never emit driver messages containing customer values.
@@ -56,11 +59,12 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
     await c.query(`INSERT INTO cloud_ai.outbox(outbox_id,job_id,kind,available_at) VALUES($1,$2,$3,$4)
       ON CONFLICT(job_id,kind) DO UPDATE SET completed=false,available_at=LEAST(cloud_ai.outbox.available_at,EXCLUDED.available_at)`,[randomUUID(),id,kind,date(at)])
   }
-  async function settle(c,j,{status,at,error,writeId,outputExpiresAt}){
+  async function settle(c,j,{status,at,error,writeId,outputExpiresAt,canCapture}){
     if(!ACTIVE.has(j.status))return view(job(j))
     if(status==='succeeded'){
       const w=await one(c,'SELECT write_id,state FROM cloud_ai.job_writes WHERE job_id=$1',[j.job_id])
-      if(!(j.status==='running'&&j.provider_state==='released'&&w?.write_id===writeId&&w.state==='closed'&&ms(j.run_until)>at&&outputExpiresAt>at&&await permitted(c,j,at))){status='failed';error='generation_stopped'}
+      if(!(j.status==='running'&&j.provider_state==='released'&&w?.write_id===writeId&&w.state==='closed'&&ms(j.run_until)>at&&outputExpiresAt>at&&await permitted(c,j,at)&&
+        (!canCapture||canCapture()))){status='failed';error='generation_stopped'}
     }
     if(!['succeeded','failed','cancelled'].includes(status))fail('invalid_request')
     const success=status==='succeeded'
@@ -73,6 +77,7 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
     await enqueue(c,j.job_id,'cleanup_reference',at)
     if(!success)await enqueue(c,j.job_id,'cleanup_output',at)
     if(j.provider_state==='occupied'||j.write_state==='pending')await enqueue(c,j.job_id,'reconcile',at)
+    if(success&&canCapture&&!canCapture())fail('generation_stopped')
     return view(job(updated))
   }
   async function replay(c,{owner,key,fingerprint}){
@@ -199,7 +204,7 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
     recordProgress:({id,executionId})=>tx(async c=>(await c.query(`UPDATE cloud_ai.job_executions SET submit_state='submit_acknowledged',last_discover_disposition='in_progress'
       WHERE job_id=$1 AND execution_id=$2 AND state='occupied' AND dispatch_started_at IS NOT NULL`,[id,executionId])).rowCount===1),
     complete:({id,ack,at})=>tx(async c=>{
-      if(!terminalAck(ack))return false
+      if(!terminalAck(ack)||(ack.evidence?.kind===step6Kind&&!step6?.accepts(id,ack)))return false
       const j=await lockJob(c,id)
       const e=await one(c,'SELECT * FROM cloud_ai.job_executions WHERE job_id=$1 FOR UPDATE',[id])
       if(!e||e.execution_id!==ack.executionId)return false
@@ -211,16 +216,17 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
       if(evidence.disposition==='absent_fenced')await settle(c,{...j,provider_state:'released'},{status:'failed',at,error:'generation_stopped'})
       return true
     }),
-    beginWrite:({id,policy:p,at,resultSha256})=>tx(async c=>{
+    beginWrite:({id,policy:p,at,resultSha256,deadline})=>tx(async c=>{
       const j=await lockJob(c,id)
       if(j.status!=='running'||j.provider_state!=='released'||ms(j.run_until)<=at||!await permitted(c,j,at))fail('generation_stopped')
       const e=await one(c,'SELECT execution_id,completion_evidence FROM cloud_ai.job_executions WHERE job_id=$1',[id])
       const proof=e?.completion_evidence
-      if(!e||proof?.disposition==='absent_fenced'||(proof?.attestation &&
+      if(!e||proof?.disposition==='absent_fenced'||
+        (Boolean(step6)!==(proof?.attestation?.kind===step6Kind))||(proof?.attestation &&
         (!resultSha256||proof.attestation.resultSha256!==resultSha256)))fail('provider_output_unverified')
       const prior=await one(c,'SELECT * FROM cloud_ai.job_writes WHERE job_id=$1',[id])
       if(prior)return {id:prior.write_id,until:ms(j.run_until),objectKey:prior.object_key}
-      const writeId=randomUUID(),key=`tmp/outputs/${id}/${writeId}`,until=Math.min(ms(j.expires_at),at+p.storageTimeoutMs)
+      const writeId=randomUUID(),key=`tmp/outputs/${id}/${writeId}`,until=Math.min(ms(j.expires_at),at+p.storageTimeoutMs,deadline??Infinity)
       await c.query("INSERT INTO cloud_ai.job_writes VALUES($1,$2,$3,'pending',$4)",[id,e.execution_id,writeId,key])
       await c.query("UPDATE cloud_ai.jobs SET write_state='pending',run_until=$2 WHERE job_id=$1",[id,date(until)])
       return {id:writeId,until,objectKey:key}

@@ -22,8 +22,10 @@ function permission(state, job, at) {
 }
 function providerEvidence(ack) {
   const e=ack?.evidence
+  const step6=e?.kind==='synthetic-step6' && e.protocol==='slipup-cloud-step6-v1' &&
+    require('./provider/step6-job.cjs').isVerifiedStep6(ack)
   if(!e||!((e.kind==='simulation'&&e.protocol==='slipup-gpu-simulation-v1')||
-    (['supervised-pilot','synthetic-pilot'].includes(e.kind)&&e.protocol==='slipup-cloud-pilot-v1'))||
+    (['supervised-pilot','synthetic-pilot'].includes(e.kind)&&e.protocol==='slipup-cloud-pilot-v1')||step6)||
     typeof e.receiptId!=='string'||!/^[a-f0-9-]{36}$/.test(e.receiptId)||
     !/^[a-f0-9]{64}$/.test(e.sha256)||!/^[a-f0-9]{64}$/.test(e.profileDigest)||
     (e.resultSha256!==undefined&&(typeof e.resultSha256!=='string'||!/^[a-f0-9]{64}$/.test(e.resultSha256))))return null
