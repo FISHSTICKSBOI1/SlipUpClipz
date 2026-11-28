@@ -2,16 +2,49 @@
 
 // Bundled only by packaged-smoke.cjs. Its synthetic session cannot reach hosted services.
 const assert = require('node:assert/strict')
-const { readFileSync } = require('node:fs')
+const { mkdirSync, readFileSync } = require('node:fs')
 const { join, basename } = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { app, BrowserWindow, ipcMain } = require('electron')
+const { app, BrowserWindow, ipcMain, safeStorage } = require('electron')
 const { createDesktopPreview } = require('../../tests/cloud-ai/desktop-preview.cjs')
 const { registerCloudAiIpc } = require('../../electron/cloudAiIpc.ts')
 const { createCloudAiHttps } = require('../../electron/cloudAiHttps.ts')
 const { listenPilotDesktop } = require('../../netlify/lib/cloud-ai/pilot-loopback.cjs')
 
-app.setPath('userData', process.argv.at(-1))
+const { createCloudAiClient } = require('../../electron/cloudAiClient.ts')
+const { createCloudRecovery } = require('../../electron/cloudAiRecovery.ts')
+const { createCloudAiPilotReferencePorts } = require('../../electron/cloudAiPilotReferences.ts')
+const { fixture: step6Fixture } = require('../../netlify/lib/cloud-ai/provider/step5-job.cjs')
+const { inspectStep6Preview } = require('./step6-preview-check.cjs')
+
+const [profile, mode, sessionPath, caPath, action] = process.argv.slice(2)
+assert(profile)
+assert(mode === undefined || (mode === 'step6' && sessionPath && caPath &&
+  [undefined, 'queue', 'resume', 'cancel', 'failure'].includes(action)))
+mkdirSync(profile, { recursive: true })
+app.setPath('userData', profile)
+if (mode === 'step6' && !app.requestSingleInstanceLock()) process.exit(1)
+app.disableHardwareAcceleration()
+app.commandLine.appendSwitch('disable-background-networking')
+app.commandLine.appendSwitch('no-proxy-server')
+app.commandLine.appendSwitch('host-resolver-rules', 'MAP * ~NOTFOUND')
+
+function step6Client() {
+  const { token, subject, expiresAt, consentId, origin } = JSON.parse(readFileSync(sessionPath, 'utf8'))
+  assert(typeof origin === 'string' && /^https:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin), 'Expected loopback HTTPS origin')
+  assert(Number(origin.split(':').at(-1)) <= 65535, 'Invalid loopback port')
+  assert.equal(subject, step6Fixture.owner)
+  assert(Number.isSafeInteger(expiresAt) && expiresAt > Date.now())
+  const ca = readFileSync(caPath, 'utf8')
+  assert(ca.includes('-----BEGIN CERTIFICATE-----'), 'Expected pinned CA')
+  const request = createCloudAiHttps(origin, ca, { pilotReferences: true })
+  const client = createCloudAiClient({ enabled: true, request, session: () => ({ token, account: subject, expiresAt }),
+    recovery: createCloudRecovery(join(profile, 'recovery'), safeStorage),
+    ...createCloudAiPilotReferencePorts(request, [{ account: subject, consentId, requestDigest: step6Fixture.promptDigest,
+      sha256: step6Fixture.referenceSha256 }]),
+  })
+  return { ipcClient: { ...client, capacity: () => client.capacity() }, expiresAt }
+}
 
 async function rehearse() {
   assert.equal(basename(app.getAppPath()), 'app.asar')
@@ -22,12 +55,12 @@ async function rehearse() {
   let server, window
   let now = Date.now()
   try {
-    const fixture = await createDesktopPreview(sample, undefined, true, () => now, async handle => {
+    const fixture = mode === 'step6' ? step6Client() : await createDesktopPreview(sample, undefined, true, () => now, async handle => {
       server = await listenPilotDesktop({ tls:{cert,key}, handle, port:0 })
       return createCloudAiHttps('https://127.0.0.1:' + server.address().port, cert.toString('utf8'), { pilotReferences: true })
     })
 
-    const document = join(__dirname, 'index.html')
+    const document = join(__dirname, mode === 'step6' ? 'step6.html' : 'index.html')
     window = new BrowserWindow({ show: false, webPreferences: {
       preload: join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true,
       nodeIntegration: false, devTools: false,
@@ -37,9 +70,22 @@ async function rehearse() {
     window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
     registerCloudAiIpc(ipcMain.handle.bind(ipcMain), { enabled: true,
       expectedDocument: pathToFileURL(document).href, getSender: () => window.webContents, client: fixture.ipcClient })
-    await window.loadFile(document)
+    window.webContents.session.setPermissionCheckHandler(() => false)
+    window.webContents.session.webRequest.onBeforeRequest((details, callback) => {
+      const url = new URL(details.url)
+      callback({ cancel: url.protocol !== 'blob:' && (url.protocol !== 'file:' || !!url.hostname) })
+    })
+    await window.loadFile(document, mode === 'step6' ? { hash: String(fixture.expiresAt) } : undefined)
     const execute = script => window.webContents.executeJavaScript(script, true)
     assert(await execute("typeof require === 'undefined' && typeof process === 'undefined'"))
+    if (mode === 'step6') {
+      if (action) await inspectStep6Preview(execute, action)
+      else {
+        window.show()
+        await new Promise(resolve => window.once('closed', resolve))
+      }
+      return
+    }
     const call = async expression => {
       const result = await execute(expression)
       assert.equal(result?.ok, true, 'expected authenticated IPC operation')
@@ -93,6 +139,6 @@ async function rehearse() {
 }
 
 app.whenReady().then(rehearse).then(() => app.exit(0), error => {
-  console.error('FAIL isolated Electron rehearsal:', error instanceof assert.AssertionError ? error.stack : error?.message)
+  console.error('FAIL isolated Electron rehearsal:', mode === 'step6' && !action ? 'Could not open Step 6 preview' : error?.stack)
   app.exit(1)
 })
