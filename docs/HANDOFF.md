@@ -1610,3 +1610,37 @@ The building blocks are done, but the **control-host composition** for a live ru
   - remove `receipt.json` on settlement failure;
   - add a live-length session test.
 - **Next exact action:** the owner approves the correction design → Codex correction round → Claude re-verifies (rehearsal, smoke, suite) → the owner decides on Phase 4 (one live attempt, image v5, about $0.01–0.03).
+
+## ⏸ RESUME HERE: Step 6 paused (2026-11-27, owner request)
+
+- **Why it's paused:** both Codex accounts are nearly out of usage and reset tomorrow. The owner ordered no GPU spending, no deployment and no further implementation until they resume.
+- **Nothing is running:** no GPU, Salad group, connector, control host or Codex task.
+- **Checkpoints, all on branch `codex/cloud-ai-shared-lifecycle`, local only (not pushed):**
+
+  | Commit | Contents |
+  |---|---|
+  | `8e2b8b00` | Step 5 milestone (live PASS) |
+  | `f218114c` | Step 6 phase 1 |
+  | `a2d4b379` | Step 6 phases 2 and 3 |
+  | `6ac2c632` | HANDOFF for the step 6 phases |
+
+  - The step 5 success evidence stays in `%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step5-attempt5-SUCCESS\`.
+- **Preserved uncommitted work (do not reset):**
+  - the earlier Codex rehearsal files: `docs/CLOUD_AI_HOSTED_DESKTOP_REHEARSAL.md`, `tools/desktop-cloud-preview/tunnel-mtls-rehearsal.cjs`, `pilot-auth0-management.cjs`, `pilot-cloudflare-management.cjs`, `tests/cloud-ai/pilot-management.test.cjs`;
+  - Codex's work copies and patches in the main checkout: `step6-p1-work\`, `step6-p2-work\`, `step6-p1-server.patch`, `step6-p2-desktop.patch`, and `agent-inbox/claude/step6-p1-notes.md` / `step6-p2-notes.md`. These are already applied and committed, so they're kept only as a record.
+- **Pending owner decision:** the correction design for the Codex review findings, recorded in the previous section.
+- **Exact next steps:**
+  1. **Owner:** approve or adjust the correction design.
+  2. **Codex** (a fresh thread, medium effort, one task), using a focused brief listing the five findings and the design:
+     - step 6 only: the host holds the worker's single assignment poll, bounded well before A/D;
+     - the desktop submits at `ready`, using the existing 5 min reference grant, with no DB-limit change;
+     - a bounded result-retrieval window after retirement;
+     - a retry-unconfirmed action in `step6-renderer.tsx`;
+     - remove `receipt.json` if settlement fails;
+     - a live-length session test.
+     
+     Scope: host and renderer only; no image, Phase 1 security-logic or production changes. Deliver `step6-p4-corrections.patch` in the main checkout.
+  3. **Claude** (concise acceptance only): `git apply --check`; a review of the security-relevant hunks; the packaged step 6 rehearsal; `packaged-smoke`; `tsc`; the desktop TS tests; the full `npm run test:cloud`. Use Python 3.11 (`C:\Users\FISHS\AppData\Local\Programs\Python\Python311\python.exe`), `SLIPUP_CLOUD_TEST_PG_BIN`, `CLOUD_AI_TEST_OPENSSL` and `CLOUD_AI_PILOT_DEPENDENCIES`. The current baseline is 360/360, 0 skipped, plus rehearsal 1/1 and smoke PASS.
+  4. **Owner:** decide on Phase 4: one live attempt with image v5 and the step 5 procedure plus `-Step6` and a desktop click, about $0.01–0.03.
+- **Codex runtime note:** after switching Codex accounts, the plugin's shared `app-server-broker` keeps the old token. Restart the Claude app or stop that broker, then check `codex-companion setup --json`.
+- **Working rules:** the owner updated `Projects/CLAUDE.md` on 2026-11-27. Claude acts as commander and architect only; Codex does implementation, debugging, tests, docs and first-pass reviews. If Codex is out of usage, pause instead of taking over.
