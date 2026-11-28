@@ -1565,3 +1565,48 @@ The building blocks are done, but the **control-host composition** for a live ru
   - the Windows Time service on the control host (owner);
   - cleanup of the Codex sandbox leftovers in the main `SlipUpClipz` checkout (owner go-ahead).
 - **Next:** owner decision on step 6. Per the owner, nothing is started yet: no GPU and no step 6 work.
+
+## Step 6: desktop → cloud synthetic generation, offline phases 1–3 (2026-11-27; owner-approved plan)
+
+- **Decisions (owner):**
+  - a loopback-only synthetic session minted by the control host (no Auth0);
+  - the GPU stays operator-started, and the desktop never starts one;
+  - cancel after assignment releases the credit and rejects later uploads.
+- **Phase 1, `f218114c` (Codex, reviewed by Claude):**
+  - `provider/step6-job.cjs`: the step 5 slot, protocol and `processExit` proof, shared through `createStep6Slot`;
+  - `step6-desktop.cjs`: loopback client API, session file `step6-media/desktop-session.json` (owner-only), one seeded credit;
+  - the `step6` profile in `pilot-step4-control-host.cjs` (`pilot-step6-control-host.cjs`, `Invoke-SaladStep5.ps1 -Step6`);
+  - supervisor phase observation (read-only capacity);
+  - the `synthetic-step6` evidence kind.
+- **Security review (Claude):**
+  - **Evidence:** the evidence object is identity-bound (WeakMap), frozen and created only after `processExit`, sha and WAV verification. It is accepted only by the step 6 composition (`step6.accepts`). The generic and hosted paths still reject it, and the existing kinds are unchanged.
+  - **Capture:** it requires a closed write and an open run window, and is re-checked inside the settle transaction (a rollback means failed plus release).
+  - **Release:** cancel, D, a proof denial or an interrupted upload each release the credit. An idempotent replay returns the same job.
+- **Phase 2/3, `a2d4b379` (Codex, verified by Claude on the real desktop):**
+  - a step 6 mode in `packaged-main.cjs` and `packaged-smoke.cjs` (existing client, HTTPS, IPC, recovery and panel; loopback origin and pinned CA only);
+  - `step6-renderer.tsx`;
+  - deadline-based polling in `CloudAiPreviewPanel.tsx`;
+  - `step6-rehearsal.cjs` and `tests/cloud-ai/step6-rehearsal.test.cjs`.
+- **Verification (Claude, Python 3.11, PostgreSQL 17):**
+  - packaged step 6 rehearsal **1/1**: restart recovery, verified WAV in the preview (sha equal to the receipt), cancel and failure release;
+  - `packaged-smoke` **PASS**;
+  - `tsc` clean;
+  - desktop and Local AI TS tests **173/173**;
+  - `npm run test:cloud` **360/360, 0 skipped**.
+  
+  Codex's sandbox could not launch Electron or start `pg_ctl`, so its counts don't count. Production `main.ts`, Local AI and image v5 are unchanged; no GPU, no push.
+- **Codex review (one round, branch diff vs `8e2b8b00`):** findings still open, awaiting an owner decision on the fix design:
+  - **P1:** step 6 sets `referenceTtlMs` to 35 min, but the reference trigger (`003_private_references.sql`) caps grants at 5 min. **Confirmed.** A live-length session would fail at the reference grant; the 70 s rehearsal never hit it.
+  - **P2:** the v5 worker polls for an assignment once. If no job is queued when that poll's wait (5 s host-side) expires, the worker exits while admission stays open (no overcharge, since D releases the credit, but the run is wasted).
+  - **P2:** after retirement, cleanup closes the desktop endpoint and the disposable database. A desktop that is closed at capture time cannot fetch its WAV later.
+  - **P2:** the renderer does not offer `retryUnconfirmed()` for `submission_unconfirmed`.
+  - **P2 (also noted by Claude):** `receipt.json` is written before settlement and stays behind if capture then fails.
+  - **P3:** a doc fallback that references untracked files. It's in the protected uncommitted rehearsal doc, so it was left alone.
+- **Recommended single correction round (Codex, host and renderer only, no image or DB-limit change):**
+  - hold the worker's single assignment poll on the host (step 6 only, bounded well before A/D);
+  - the desktop submits at `ready`, so the 5 min grant suffices (fixes P1 and P2a; changes owner decision 2 from "queue during startup" to "submit when the worker is ready");
+  - keep the loopback result endpoint alive for a bounded retrieval window after retirement;
+  - add a retry-unconfirmed action;
+  - remove `receipt.json` on settlement failure;
+  - add a live-length session test.
+- **Next exact action:** the owner approves the correction design → Codex correction round → Claude re-verifies (rehearsal, smoke, suite) → the owner decides on Phase 4 (one live attempt, image v5, about $0.01–0.03).
