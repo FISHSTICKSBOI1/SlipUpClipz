@@ -2,7 +2,8 @@
 
 const { createHash, randomUUID } = require('node:crypto')
 const { execFileSync } = require('node:child_process')
-const { appendFileSync, mkdirSync, readFileSync, openSync, writeFileSync, fsyncSync, closeSync, unlinkSync } = require('node:fs')
+const { appendFileSync, mkdirSync, readFileSync, openSync, writeFileSync, fsyncSync, closeSync, unlinkSync,
+  renameSync, rmSync } = require('node:fs')
 const { join } = require('node:path')
 const { inspectWav } = require('../wav.cjs')
 const { requestDigest } = require('../references.cjs')
@@ -163,6 +164,7 @@ function createJobSlot({ root, syntheticPolicy, readInventory, lookup, readExecu
             const request = await bridge.claim(signal)
             if (!request) return null
             await authorize(worker, signal)
+            if (!bridge.canAssign()) throw denied('assignment_cutoff')
             current.assignment = makeAssignment(current.binding, request)
           } catch (error) {
             bridge.fail(error)
@@ -175,9 +177,22 @@ function createJobSlot({ root, syntheticPolicy, readInventory, lookup, readExecu
       const { assignment } = current
       if (!current.pin || executionId !== assignment.executionId) throw denied()
       if (operation === 'reference') {
-        if (current.referenceAt !== undefined) throw denied()
-        current.referenceAt = now()
-        return Buffer.from(reference)
+        if (!bridge) {
+          if (current.referenceAt !== undefined) throw denied()
+          current.referenceAt = now()
+          return Buffer.from(reference)
+        }
+        if (current.referenceAt !== undefined || current.consumingReference) throw denied()
+        current.consumingReference = true
+        try {
+          await bridge.consumeReference(signal)
+          authorizeBinding(worker, signal)
+          current.referenceAt = now()
+          return Buffer.from(reference)
+        } catch (error) {
+          bridge?.fail(error)
+          throw error
+        } finally { current.consumingReference = false }
       }
       throw denied()
     },
@@ -222,9 +237,15 @@ function createJobSlot({ root, syntheticPolicy, readInventory, lookup, readExecu
       ...observation, acceptedAt: now() }
     const receiptPath = join(directory, 'receipt.json')
     if (bridge) {
-      writeExclusive(receiptPath, JSON.stringify(receipt) + '\n')
-      await bridge.commit(bytes, receipt, signal)
+      const prepared = join(directory, 'receipt-prepared.json')
+      writeExclusive(prepared, JSON.stringify(receipt) + '\n')
+      try {
+        await bridge.commit(bytes, receipt, signal)
+      } catch (error) {
+        if (!await recoverStep6Receipt(directory, bridge.capture)) throw error
+      }
       committed = receipt
+      await recoverStep6Receipt(directory, bridge.capture)
       return { received: true }
     }
     const wavPath = join(directory, 'result.wav')
@@ -241,6 +262,30 @@ function createJobSlot({ root, syntheticPolicy, readInventory, lookup, readExecu
     committed = receipt
     return { received: true }
   }
+}
+
+async function recoverStep6Receipt(directory, readCapture) {
+  const prepared = join(directory, 'receipt-prepared.json')
+  const target = join(directory, 'receipt.json')
+  let receipt
+  try { receipt = JSON.parse(readFileSync(prepared, 'utf8')) }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error }
+  const state = await readCapture(receipt.jobId)
+  if (state?.status !== 'succeeded' || state.kind !== 'capture') {
+    rmSync(target, { force: true })
+    if (state?.kind === 'release') rmSync(prepared, { force: true })
+    return false
+  }
+  const evidence = state.completion_evidence?.attestation
+  if (state.execution_id !== receipt.executionId || evidence?.sha256 !== digest(JSON.stringify(receipt)) ||
+      evidence.receiptId !== receipt.receiptId) throw denied('receipt_mismatch')
+  const temp = join(directory, 'receipt-' + randomUUID() + '.tmp')
+  try {
+    writeExclusive(temp, JSON.stringify(receipt) + '\n')
+    renameSync(temp, target)
+  } finally { rmSync(temp, { force: true }) }
+  rmSync(prepared, { force: true })
+  return true
 }
 
 // The approved synthetic orchestrator emits generated only after its child
@@ -279,4 +324,4 @@ function createStep5Job(options) {
   return pilot
 }
 
-module.exports = { createStep5Job, createStep6Slot: createJobSlot, fixture }
+module.exports = { createStep5Job, createStep6Slot: createJobSlot, fixture, recoverStep6Receipt }

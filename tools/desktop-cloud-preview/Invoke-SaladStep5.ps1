@@ -91,6 +91,7 @@ try {
             $code = [int]$LASTEXITCODE
         }
         'Create' {
+            if ($Step6) { throw 'Step 6 creates the group during Run after desktop confirmation' }
             $p = Read-Params
             $groupFile = [IO.Path]::Combine($run, 'group-id.txt')
             if ([IO.File]::Exists($groupFile) -or [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $p.admissionExpiresAt) {
@@ -108,6 +109,14 @@ try {
             if ($id) { [IO.File]::WriteAllText($groupFile, $id.Substring(9)) }
         }
         'Run' {
+            if ($Step6) {
+                $p = Read-Params
+                Assert-PrivateDirectory $p.tlsDir
+                $exe = (Get-Command $OpenSsl -CommandType Application | Select-Object -First 1).Source
+                & node $controlHost run-all $run $exe $PSCommandPath $dev | Out-Host
+                $code = [int]$LASTEXITCODE
+                break
+            }
             $p = Read-Params
             $null = Get-GroupId
             # The CreateNew admission record fixes H before the guard or supervisor can start.

@@ -23,6 +23,7 @@ const { createStep6Job } = require('../../netlify/lib/cloud-ai/provider/step6-jo
 const { seedStep6Fixture, startStep6Desktop } = require('../../netlify/lib/cloud-ai/step6-desktop.cjs')
 const { saladApi, step4Target, step5Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
 const { runCli: supervisorCli, createSaladEnrollmentInventory, setupFailure } = require('./salad-step3-supervisor.cjs')
+const { enableReceiptRecovery, recoverReceipt } = require('./step6-receipt-recovery.cjs')
 
 /**
  * Live setup heartbeat in the supervisor's format (ms timestamp in OUT_DIR/heartbeat). Codex review:
@@ -71,7 +72,7 @@ function scramVerifier(password) {
     createHash('sha256').update(mac('Client Key')).digest('base64') + ':' + mac('Server Key').toString('base64')
 }
 
-async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup, step6Deadline }) {
+async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup, step6Deadline, preserveLedger }) {
   // Use the existing isolated-pilot migration manifest against a new cluster.
   // The legacy pilot-postgres CLI verifies a fixed seven-migration cluster and stops it.
   const scratch = mkdtempSync(join(root, 'step4-pg-'))
@@ -81,6 +82,7 @@ async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup, step6D
   const tool = name => join(pgBin, name + suffix)
   const pgctl = args => runTool(tool('pg_ctl'), ['-D', data, '-t', '15', '-w', ...args])
   cleanup.push(() => {
+    if (preserveLedger?.()) return
     if (existsSync(join(data, 'postmaster.pid'))) throw Error('PostgreSQL still running')
     rmSync(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 })
   })
@@ -92,6 +94,7 @@ async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup, step6D
 
   let child, exited
   cleanup.push(async () => {
+    if (preserveLedger?.()) { child?.unref(); return }
     if (existsSync(join(data, 'postmaster.pid'))) pgctl(['-m', 'fast', 'stop'])
     if (exited) await exited
   })
@@ -176,7 +179,8 @@ async function startPilotPostgres({ root, pgBin, pgPort = 45483, cleanup, step6D
   const broker = new Pool(roleConfig('cloud_ai_broker'))
   broker.on('error', () => {})
   cleanup.push(() => broker.end())
-  return { ...result, appConfig: { ...roleConfig('cloud_ai_app'), max: 3 }, brokerQuery: (sql, args) => broker.query(sql, args) }
+  return { ...result, data, appConfig: { ...roleConfig('cloud_ai_app'), max: 3 },
+    brokerQuery: (sql, args) => broker.query(sql, args) }
 }
 
 function pilotTls(directory, expectedCa) {
@@ -218,8 +222,9 @@ function certificateSigner({ root, openssl, tls }) {
 
 async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrollmentPort = 45489,
   tls, signCertificate, target, binding, startupDeadline, syntheticPolicy, readInventory, readExecutionLogs, armIsCurrent,
-  watchdogPublicKey, profile = target.profile, desktopPort }) {
+  watchdogPublicKey, profile = target.profile, desktopPort, desktopSession }) {
   const cleanup = []
+  let preserveLedger = false
   async function stop() {
     const errors = []
     for (const task of cleanup.splice(0).reverse()) {
@@ -230,8 +235,9 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
   try {
     const step6 = profile === 'step6'
     if (step6 && target.profile !== 'step5') throw Error('step6 worker profile')
-    const { controllerTransaction, enrollerTransaction, appConfig, brokerQuery } = await startPilotPostgres({
-      root, pgBin, pgPort, cleanup, ...(step6 && { step6Deadline: binding.deadline }),
+    const { controllerTransaction, enrollerTransaction, appConfig, brokerQuery, data } = await startPilotPostgres({
+      root, pgBin, pgPort, cleanup,
+      ...(step6 && { step6Deadline: binding.deadline, preserveLedger: () => preserveLedger }),
     })
     const controller = createPilotLogAttestationController(controllerTransaction)
     const reader = createPilotLogAttestationReader(enrollerTransaction)
@@ -289,22 +295,56 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
       server.on('request', (req, res) => (activeRoute ?? waitingRoute)(req, res))
       return server
     })
-    cleanup.push(() => close(boot))
+    const closeEnrollment = trackedClose(boot)
+    cleanup.push(step6 ? closeEnrollment : () => close(boot))
     const jobOptions = { root, syntheticPolicy, readInventory: options.readInventory,
       readExecutionLogs, lookup: workers.lookup, group: target.group }
     const step6Job = step6 ? createStep6Job({ ...jobOptions, deadline: binding.deadline }) : undefined
-    if (step6Job) cleanup.push(step6Job.stop)
+    if (step6Job) {
+      const forgetRecovery = enableReceiptRecovery(step6Job.directory, appConfig, data)
+      cleanup.push(async () => {
+        const prepared = join(step6Job.directory, 'receipt-prepared.json')
+        try {
+          await step6Job.stop()
+          if (existsSync(prepared)) await recoverReceipt(step6Job.directory)
+          if (existsSync(prepared)) throw Error('step6 settlement unconfirmed')
+          forgetRecovery()
+        } catch (error) {
+          preserveLedger = true
+          throw error
+        }
+      })
+    }
     const job = step6Job?.pilot ?? (step5 ? createStep5Job(jobOptions) : undefined)
     const { server: worker } = createWorkerTlsServer({ tls, lookup: workers.lookup, clientKey: secret,
       // The pilot media routes own the Step 5 execution. Neither rehearsal accepts controller frames.
       repository: { apply() { throw Error(step5 ? 'step5 pilot routes only' : 'enrollment rehearsal only') } },
       verifyTermination: async () => false, pilot: job })
     await listen(onReady => worker.listen(workerPort, host, onReady))
-    cleanup.push(() => close(worker))
+    const closeWorker = trackedClose(worker)
+    cleanup.push(step6 ? closeWorker : () => close(worker))
     const desktop = step6Job && await startStep6Desktop({ tls, port: desktopPort, job: step6Job,
-      syntheticPolicy, deadline: binding.deadline, appConfig, brokerQuery, cleanup })
+      syntheticPolicy, deadline: binding.deadline, appConfig, brokerQuery, cleanup, session: desktopSession })
+    let retiring
+    function retireWorker() {
+      return retiring ??= Promise.all([closeWorker(), closeEnrollment(), step6Job.stop()])
+    }
     return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop, inventoryDrifted: () => drifted, verifiedResult: job?.verified,
-      ...(step6 && { desktopPort: desktop, observeSupervisor: step6Job.observe }),
+      ...(step6 && { desktopPort: desktop.port, pendingConfirmed: desktop.pending.confirmed,
+        shouldStop: desktop.pending.shouldStop,
+        observeSupervisor(observation) {
+          desktop.pending.observe(observation)
+          step6Job.observe(observation)
+          if (observation.phase === 'stopping') void retireWorker().catch(() => {})
+        },
+        async openRetrieval(at) {
+          await retireWorker()
+          await desktop.pending.settle()
+          if (desktop.pending.shouldStop()) return () => 0
+          desktop.retire(at)
+          return desktop.remaining
+        },
+      }),
       lastDenialReason: job?.lastDenialReason,
       async prepareGeneration(current, { signal, timeoutMs } = {}) {
         if (activeRoute || !['organization', 'project', 'groupId', 'leaseId', 'generationId', 'deadline']
@@ -326,6 +366,22 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
   } catch (error) {
     await stop()
     throw error
+  }
+}
+
+function trackedClose(server) {
+  let closing
+  const sockets = new Set()
+  server.on('connection', socket => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+  })
+  return () => {
+    if (!closing) {
+      closing = close(server)
+      for (const socket of sockets) socket.destroy()
+    }
+    return closing
   }
 }
 
@@ -353,6 +409,7 @@ function prepare(root, tlsDirectory, enrollHost, workerHost, minutes, profile) {
     params.admissionExpiresAt = now + step5Windows.admissionMs
     params.startupDeadline = now + step5Windows.workerCeilingMs
     delete params.deadline
+    if (profile === 'step6') params.profile = profile
   }
   step4Environment(params)
   pilotTls(tlsDir, params.caPem)
@@ -363,7 +420,7 @@ function prepare(root, tlsDirectory, enrollHost, workerHost, minutes, profile) {
   writeFileSync(join(root, 'params.json'), JSON.stringify(params) + '\n', { flag: 'wx' })
 }
 
-async function runCli(args, { profile = 'step4' } = {}) {
+async function runCli(args, { profile = 'step4', desktopSession, onVerifiedRetirement } = {}) {
   const step6 = profile === 'step6'
   const step5 = step6 || profile === 'step5'
   const label = step6 ? 'SALAD_STEP6' : step5 ? 'SALAD_STEP5' : 'SALAD_STEP4'
@@ -377,6 +434,9 @@ async function runCli(args, { profile = 'step4' } = {}) {
   }
 
   const params = JSON.parse(readFileSync(join(root, 'params.json'), 'utf8'))
+  if ((step6 || params.profile === 'step6') && (!step6 || params.profile !== 'step6' || !desktopSession)) {
+    throw Error('step6 pending session required')
+  }
   if (!(step5 ? /^slipupclipz-cloud-desktop-synthetic-step5-[0-9a-f]{6}$/ : groupName).test(params.group)) throw Error('group')
   step4Environment(params)
   const admissionFile = join(root, 'run-admission.json')
@@ -458,7 +518,7 @@ async function runCli(args, { profile = 'step4' } = {}) {
     try {
       try {
         controlHost = await startControlHost({ root, pgBin, tls, target, binding, startupDeadline, profile,
-          syntheticPolicy, readInventory, readExecutionLogs, armIsCurrent, watchdogPublicKey,
+          syntheticPolicy, readInventory, readExecutionLogs, armIsCurrent, watchdogPublicKey, desktopSession,
           signCertificate: certificateSigner({ root, openssl, tls }) })
       } catch (error) { throw setupFailure(shutdown.signal.aborted ? 'INTERRUPTED' : 'CONTROL_HOST', error) }
       if (shutdown.signal.aborted) throw setupFailure('INTERRUPTED', Error('interrupted'))
@@ -466,18 +526,34 @@ async function runCli(args, { profile = 'step4' } = {}) {
       if (step5 && Date.now() >= setupDeadline) throw setupFailure('RUN_BINDING', Error('setup deadline'))
       console.log(`PASS ${label}_CONTROL_HOST_READY`)
       if (live) monitor = setInterval(() => {
-        if (existsSync(emergency)) process.emit('SIGTERM')
+        if (existsSync(emergency) || (step6 && controlHost.shouldStop())) process.emit('SIGTERM')
       }, 1000)
       // Hand heartbeat ownership to the supervisor (it beats right after its remote preflight; the
       // guard's 90 s staleness covers that gap). From here a dead or hung supervisor goes stale.
       if (live) stopBeat()
-      if (live) return await execute({ syntheticOnly: true, syntheticPolicy, target,
+      let retiredAt
+      if (live) {
+        const result = await execute({ syntheticOnly: true, syntheticPolicy, target,
         generationId: binding.generationId, startupDeadline, deadline,
         ...(step5 && { setupDeadline, workerCeiling: params.startupDeadline, inventoryDrifted: controlHost.inventoryDrifted,
           verifiedResult: controlHost.verifiedResult, lastDenialReason: controlHost.lastDenialReason }),
-        ...(step6 && { observeSupervisor: controlHost.observeSupervisor }),
+        ...(step6 && { observeSupervisor: controlHost.observeSupervisor,
+          confirmPending: controlHost.pendingConfirmed, shouldStop: controlHost.shouldStop,
+          onRetired: at => { retiredAt = at } }),
         controller: controlHost.controller, authority: controlHost.authority, prepareGeneration: controlHost.prepareGeneration,
         approvalTimeoutMs: 120_000 })
+        if (step6 && result === 0 && retiredAt !== undefined && !shutdown.signal.aborted && !controlHost.shouldStop()) {
+          onVerifiedRetirement?.()
+          if (monitor) { clearInterval(monitor); monitor = undefined }
+          const remaining = await controlHost.openRetrieval(retiredAt)
+          while (!shutdown.signal.aborted && remaining() > 0) {
+            await delay(Math.max(1, Math.ceil(remaining())), undefined, { signal: shutdown.signal }).catch(error => {
+              if (error.name !== 'AbortError') throw error
+            })
+          }
+        }
+        return result
+      }
       await once(shutdown.signal, 'abort')
       return 0
     } catch (error) {

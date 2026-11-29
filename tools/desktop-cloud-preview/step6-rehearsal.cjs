@@ -1,7 +1,8 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
+const { randomUUID } = require('node:crypto')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { setTimeout: sleep } = require('node:timers/promises')
@@ -14,7 +15,7 @@ async function rehearse(pgBin, openssl) {
   try {
     const harness = prepareLoopback(root, openssl)
     await withPackagedPreview(async archive => {
-      for (const scenario of ['restart and capture', 'cancel', 'failure']) {
+      for (const scenario of ['restart and capture', 'retry without job ID', 'cancel', 'failure']) {
         const controller = new AbortController()
         const cleanup = []
         let launch
@@ -33,28 +34,32 @@ async function rehearse(pgBin, openssl) {
             return launch
           }
           const ledger = async () => (await audit.query('SELECT job_id,kind FROM cloud_ai.ledger_entries ORDER BY kind')).rows
-          const reserve = async () => {
-            const rows = await poll(ledger, rows => rows.length > 0, 30_000, controller.signal)
-            assert.equal(rows.length, 1)
-            assert.equal(rows[0].kind, 'reserve')
-            return rows[0].job_id
+          const pending = async () => {
+            assert.deepEqual(await ledger(), [])
+            assert.equal((await audit.query('SELECT * FROM cloud_ai.reference_uploads')).rowCount, 0)
+            return readFileSync(join(profile, 'step6-pending-key'), 'utf8')
           }
 
           let output = ''
-          let id
+          let id, key
           if (scenario === 'cancel') {
             await desktop('cancel')
-            id = (await ledger()).find(row => row.kind === 'reserve')?.job_id
-            assert(id)
+            await pending()
           } else {
+            const retry = scenario === 'retry without job ID'
             const restarted = scenario === 'restart and capture'
             if (restarted) {
               assert.match(await desktop('queue'), /STEP6_QUEUE_CONFIRMED/)
-              id = await reserve()
+              key = await pending()
               output = ''
             }
-            desktop(restarted ? 'resume' : 'failure')
-            const marker = restarted ? 'STEP6_RECOVERY_CONFIRMED' : 'STEP6_QUEUE_CONFIRMED'
+            if (retry) {
+              mkdirSync(profile, { mode: 0o700 })
+              key = randomUUID()
+              writeFileSync(join(profile, 'step6-pending-key'), key, { mode: 0o600, flag: 'wx' })
+            }
+            desktop(retry ? 'retry' : restarted ? 'resume' : 'failure')
+            const marker = restarted || retry ? 'STEP6_RECOVERY_CONFIRMED' : 'STEP6_QUEUE_CONFIRMED'
             await Promise.race([
               poll(() => output.includes(marker), Boolean, 30_000, controller.signal),
               launch.then(() => assert.fail('Desktop exited before ' + marker)),
@@ -65,28 +70,31 @@ async function rehearse(pgBin, openssl) {
                 sleep(11_000, undefined, { signal: controller.signal }),
                 launch.then(() => assert.fail('Desktop exited while downloading')),
               ])
-              assert.equal(await reserve(), id)
-            } else id = await reserve()
-            const { workerCall, assignment } = await assignWorker(id)
+              assert.equal(await pending(), key)
+            } else if (retry) assert.equal(await pending(), key)
+            else key = await pending()
+            const { workerCall, assignment } = await assignWorker(key)
+            id = assignment.jobId
             writeFileSync(logsFile, JSON.stringify([executionLog(run)]))
-            const wav = restarted ? wavFixture() : Buffer.from('invalid')
+            const success = restarted || retry
+            const wav = success ? wavFixture() : Buffer.from('invalid')
             const result = await workerCall('result/' + assignment.executionId, wav, {
               'x-pilot-generation': binding.generationId, 'x-pilot-lease': binding.leaseId,
               'x-pilot-sha256': digest(wav),
             })
-            assert.equal(result.status, restarted ? 200 : 403)
+            assert.equal(result.status, success ? 200 : 403)
             const report = await launch
-            if (restarted) {
+            if (success) {
               const receipt = JSON.parse(readFileSync(join(mediaDir, 'receipt.json'), 'utf8'))
               assert.equal(receipt.jobId, id)
               assert.equal(receipt.executionId, assignment.executionId)
               assert.equal(report.match(/STEP6_PREVIEW_SHA ([a-f0-9]{64})/)?.[1], receipt.sha256)
             }
           }
-          const captured = scenario === 'restart and capture'
-          assert.deepEqual(await ledger(), [
+          const captured = ['restart and capture', 'retry without job ID'].includes(scenario)
+          assert.deepEqual(await ledger(), id ? [
             { job_id: id, kind: captured ? 'capture' : 'release' }, { job_id: id, kind: 'reserve' },
-          ])
+          ] : [])
           const { rows } = await audit.query('SELECT held,balance FROM cloud_ai.accounts WHERE account_id=$1', [run.session.subject])
           assert.equal(Number(rows[0].held), 0)
           assert.equal(Number(rows[0].balance), captured ? 0 : 1)

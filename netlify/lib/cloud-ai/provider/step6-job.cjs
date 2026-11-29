@@ -11,13 +11,15 @@ const providers = new WeakMap()
 const verified = new WeakMap()
 const kind = 'synthetic-step6'
 const protocol = 'slipup-cloud-step6-v1'
+const assignmentHoldMs = 5000
 
 function createStep6Job({ syntheticPolicy, deadline, now = Date.now, monotonic = () => performance.now(), ...options }) {
   if (!isSyntheticPilotPolicy(syntheticPolicy) || syntheticPolicy.accounts.length !== 1 ||
       syntheticPolicy.accounts[0] !== fixture.owner || !Number.isSafeInteger(deadline) || deadline <= now()) {
     throw Error('step6_configuration')
   }
-  let service, jobId, run, request, receive, reject, uploadSignal, completion
+  let service, pending, jobId, run, request, receive, reject, uploadSignal, completion
+  let available = true
   let admission = Promise.resolve()
   let phase = 'allocating'
   let until = deadline
@@ -115,25 +117,32 @@ function createStep6Job({ syntheticPolicy, deadline, now = Date.now, monotonic =
   const slot = createStep6Slot({ ...options, syntheticPolicy, now, monotonic }, {
     isOpen,
     async claim(signal) {
-      // v5 asks once. Leave the job queued until this authenticated poll.
-      const pollSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)])
+      if (!available) return null
+      available = false
+      const pollSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.max(1,
+        Math.floor(Math.min(assignmentHoldMs, pending.remaining()))))])
       try {
-        while (!jobId && isOpen()) await sleep(25, undefined, { signal: pollSignal })
+        if (!isOpen() || !await pending.admit(pollSignal)) return null
+        pollSignal.throwIfAborted()
         if (!jobId || run || !isOpen()) return null
         let finished = false
         run = service.runJob(jobId).finally(() => { finished = true })
         run.catch(() => {})
         while (!request && !finished && isOpen()) await sleep(10, undefined, { signal: pollSignal })
-        if (!request) {
-          await stopRun()
-          return null
-        }
-        if (!isOpen()) return null
+        if (!request) return null
+        if (!isOpen() || !pending.canAssign()) return null
         return request
-      } catch (error) {
-        if (run || signal.aborted) throw error
-        return null
+      } finally {
+        if (!request || pollSignal.aborted || !pending.canAssign()) {
+          pending.stop('failed', 'assignment_unavailable')
+          void stopRun().catch(() => {})
+        }
       }
+    },
+    canAssign: () => pending.canAssign(),
+    async consumeReference(signal) {
+      await service.readReferenceForExecution({ ...request, signal })
+      assertOpen()
     },
     async commit(wav, receipt, signal) {
       uploadSignal = signal
@@ -146,8 +155,10 @@ function createStep6Job({ syntheticPolicy, deadline, now = Date.now, monotonic =
       verified.set(completion, provider)
       receive({ wav, completion })
       await run
-      if ((await service.step6JobStatus(jobId)) !== 'succeeded') throw Error('step6_settlement')
+      const state = await service.step6Capture(jobId)
+      if (state?.status !== 'succeeded' || state.kind !== 'capture') throw Error('step6_settlement')
     },
+    capture: id => service.step6Capture(id),
     fail(error) {
       reject?.(error)
       void stopRun().catch(() => {})
@@ -155,8 +166,8 @@ function createStep6Job({ syntheticPolicy, deadline, now = Date.now, monotonic =
   })
   armDeadline()
   return Object.freeze({ provider, directory: slot.directory, observe, stop: stopRun,
-    attach(cloudService) { service = cloudService },
-    pilot: Object.freeze({ ...slot, abortOnDisconnect: true }) })
+    attach(cloudService, pendingRequest) { service = cloudService; pending = pendingRequest },
+    pilot: Object.freeze({ ...slot, abortOnDisconnect: true, assignmentHoldMs }) })
 }
 
 module.exports = { createStep6Job, step6For: provider => providers.get(provider),

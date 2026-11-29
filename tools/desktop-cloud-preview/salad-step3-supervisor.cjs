@@ -222,6 +222,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
               await attestationCall(({ signal }) => log.authority.claimOneShotStart(armBinding, signal),
                 interrupt.signal, startCutoff - now()) !== true ||
               interrupt.signal.aborted || now() >= startCutoff)) throw Error('watchdog')
+          if (log?.confirmPending && !log.confirmPending()) throw Error('pending_required')
           // Let the single Start request settle before sending Stop, including on a signal.
           evidence.startRequestedAt = now()
           await request('POST', '/start', 202)
@@ -338,6 +339,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         return 1
       }
       output(logMode ? `PASS ${label}_LOG_ATTESTED_SYNTHETIC` : 'PASS SALAD_STEP3_PROBE')
+      log?.onRetired?.(signed.observedAt)
       return 0
     } finally {
       clearInterval(heartbeat)
@@ -425,7 +427,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           if (!window) throw Error('running anchor')
           runningWindow = Object.freeze({ ...window, at, monotonicAt })
           evidence.runningAnchor = runningWindow
-          log.observeSupervisor?.({ runDeadline: window.runDeadline, windowAt: at, monotonicAt })
+          log.observeSupervisor?.({ runDeadline: window.runDeadline, attestationCutoff: window.attestationCutoff,
+            windowAt: at, monotonicAt })
           observeLogs = createLogObservation({ group, leaseId, start, startupDeadline: window.attestationCutoff,
             monotonic, windowMode: runningAnchorMode })
         }
@@ -463,6 +466,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         }
       }
       while (!interrupt.signal.aborted && remainingRun() > 0) {
+        if (log.shouldStop?.()) return 'desktop-stopped'
         const polledAt = monotonic()
         if (!approvedKey && startupRemaining() <= 0) return 'startup-deadline'
         const signal = within(approvedKey ? remainingRun() : startupRemaining())
@@ -538,7 +542,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       // plus the migration 010 controller store. Both run and emergency use the same binding.
       const { syntheticOnly, syntheticPolicy, target, generationId, startupDeadline, deadline,
         controller, authority, prepareGeneration, prompt, approvalTimeoutMs = 30_000,
-        setupDeadline, workerCeiling, inventoryDrifted, verifiedResult, step5ImageOverride, observeSupervisor } = logAttestation ?? {}
+        setupDeadline, workerCeiling, inventoryDrifted, verifiedResult, step5ImageOverride, observeSupervisor,
+        confirmPending, shouldStop, onRetired } = logAttestation ?? {}
       const approvalLimit = (profile === 'step4' || step5) ? 120_000 : 30_000
       assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target })
       if (step5 && ((step5ImageOverride !== undefined && !connection.allowTestLoopback) ||
@@ -562,7 +567,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           typeof prepareGeneration !== 'function' || (prompt !== undefined && typeof prompt !== 'function') ||
           !Number.isInteger(approvalTimeoutMs) || approvalTimeoutMs < 1 || approvalTimeoutMs > approvalLimit) throw Error('mode')
       return { profile: structuredClone(target), generationId, startupDeadline, deadline,
-        controller, authority, prepareGeneration, prompt, approvalTimeoutMs, setupDeadline, inventoryDrifted, verifiedResult, observeSupervisor }
+        controller, authority, prepareGeneration, prompt, approvalTimeoutMs, setupDeadline, inventoryDrifted,
+        verifiedResult, observeSupervisor, confirmPending, shouldStop, onRetired }
     }
 
     async function observe() {

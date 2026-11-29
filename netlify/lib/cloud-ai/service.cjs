@@ -274,7 +274,8 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     ...(step6 && {
       async requestCapacity(token){await principal(token);return step6.status()},
       async capacityStatus(token){await principal(token);return step6.status()},
-      async step6JobStatus(id){return (await port.get({id}))?.status},
+      async findStep6Job(token,key){return port.findStep6Job({owner:await principal(token),key:identifier(key)})},
+      step6Capture: id => port.step6Capture(identifier(id)),
       async failStep6Job(id){
         const result=await port.settle({id,status:'failed',at:now(),error:'generation_stopped'})
         controllers.get(id)?.abort()

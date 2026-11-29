@@ -3,7 +3,6 @@ const { createLocalAudioBroker } = require('./private-audio-local.cjs')
 const { basename } = require('node:path')
 const { isSyntheticPilotPolicy } = require('./synthetic-pilot-policy.cjs')
 const { step6For, step6Kind } = require('./provider/step6-job.cjs')
-const { step5Windows } = require('./provider/log-attestation.cjs')
 const syntheticMedia = new WeakMap()
 
 const allowedConsent = `c.account_id=$2 AND c.status='verified' AND c.scope='voice-cloning'
@@ -39,7 +38,7 @@ function createPilotMedia({ filename, key, query, syntheticPolicy, step6Provider
   if (typeof query !== 'function' || (syntheticPolicy !== undefined && (!isSyntheticPilotPolicy(syntheticPolicy) ||
       typeof filename !== 'string' || basename(filename) !== 'cloud-ai-synthetic-pilot.sqlite'))) throw Error('pilot_broker_configuration')
   const storage = createLocalAudioBroker({ filename, key,
-    ...(step6 && { maxReferenceTtlMs: step5Windows.hardCeilingMs }), async authorize(operation, target, options) {
+    ...(step6 && { maxReferenceTtlMs: 300_000 }), async authorize(operation, target, options) {
     if (!['put','read','erase'].includes(operation) || options.signal?.aborted) return false
     const reference = target.referenceId !== undefined
     const where = reference ? referenceRules[operation] : outputRules[operation]

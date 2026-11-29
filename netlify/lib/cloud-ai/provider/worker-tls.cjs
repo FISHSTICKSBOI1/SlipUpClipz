@@ -65,7 +65,12 @@ function createWorkerTlsServer({tls, lookup, repository, clientKey, verifyTermin
     if (route) {
       const abort = new AbortController()
       if (pilot.abortOnDisconnect) res.once('close', () => abort.abort())
-      const timer = setTimeout(() => { abort.abort(); req.destroy() }, 8000)
+      const timeout = route[1] === 'assignment' && pilot.assignmentHoldMs || 8000
+      const timer = setTimeout(() => {
+        abort.abort()
+        if (timeout === 8000) req.destroy()
+        else res.destroy()
+      }, timeout)
       let releaseUpload
       try {
         const worker = await authenticateWorker(req.socket, { signal: abort.signal })
@@ -84,6 +89,7 @@ function createWorkerTlsServer({tls, lookup, repository, clientKey, verifyTermin
         }
         const value = await pilot.handleWorker({ worker, operation, executionId, metadata, bytes: Buffer.concat(chunks, size),
           signal: abort.signal })
+        if (pilot.assignmentHoldMs && operation === 'assignment') abort.signal.throwIfAborted()
         if (operation === 'reference') {
           res.writeHead(200, {'content-type':'audio/wav','cache-control':'no-store'}).end(value)
         } else reply(200, JSON.stringify(value))

@@ -110,13 +110,13 @@ function prepareLoopback(root, openssl) {
   certificates(root, openssl)
   const tls = pilotTls(root, readFileSync(join(root, 'ca.pem'), 'utf8'))
 
-  async function start(pgBin, after) {
+  async function start(pgBin, after, { sessionMs = 35 * 60_000 } = {}) {
     const runDir = join(root, randomUUID())
     mkdirSync(runDir)
     const group = 'slipupclipz-cloud-desktop-synthetic-step5-aabbcc'
     const groupId = randomUUID()
     const leaseId = randomUUID()
-    const deadline = Date.now() + 70_000
+    const deadline = Date.now() + sessionMs
     const tokens = { TUNNEL_SERVICE_TOKEN_ID: 'fixture-id', TUNNEL_SERVICE_TOKEN_SECRET: 'fixture-secret' }
     const hashes = Object.fromEntries(Object.entries(tokens).map(([key, value]) => [key, tokenHash(value)]))
     const params = { group, leaseId, caPem: tls.ca, startupDeadline: deadline,
@@ -157,7 +157,7 @@ function prepareLoopback(root, openssl) {
     const mediaDir = join(runDir, 'step6-media')
     const session = JSON.parse(readFileSync(join(mediaDir, 'desktop-session.json'), 'utf8'))
 
-    async function assignWorker(id) {
+    async function enrollWorker() {
       assert.equal(await control.controller.reserveRunningAnchor(binding), true)
       assert.equal(await control.authority.claimOneShotStart({ group, groupId, leaseId, image, deadline,
         hourlyMicros: target.hourlyMicros }), true)
@@ -178,18 +178,29 @@ function prepareLoopback(root, openssl) {
       const workerKey = worker.keyForTls().export({ type: 'pkcs8', format: 'pem' })
       const workerCall = (path, body, headers) => request(control.workerPort, pilot + '/' + path,
         { ca: tls.ca, key: workerKey, cert: issued.value.certificate, body, headers })
+      return { workerCall, issued, workerKey }
+    }
+    async function assignWorker(key, worker, { consume = true } = {}) {
+      const { workerCall, issued, workerKey } = worker ?? await enrollWorker()
+      const start = performance.now()
       const assigned = await workerCall('assignment')
+      assert.ok(performance.now() - start < 5000, 'assignment exceeded the host budget')
       assert.equal(assigned.status, 200)
       const assignment = assigned.value
-      assert.deepEqual(assignment, { ...fixture, jobId: id, executionId: assignment.executionId,
-        generationId: binding.generationId, leaseId, text, refText, deadline: binding.runDeadline })
-      const response = await workerCall('reference/' + assignment.executionId)
-      assert.equal(digest(response.value), fixture.referenceSha256)
+      const { rows: [job] } = await audit.query('SELECT job_id,run_until FROM cloud_ai.jobs WHERE idempotency_key=$1', [key])
+      assert.deepEqual(assignment, { ...fixture, jobId: job.job_id, executionId: assignment.executionId,
+        generationId: binding.generationId, leaseId, text, refText,
+        deadline: Math.min(binding.runDeadline, job.run_until.getTime()) })
+      assert.ok(assignment.deadline <= binding.runDeadline)
+      if (consume) {
+        const response = await workerCall('reference/' + assignment.executionId)
+        assert.equal(digest(response.value), fixture.referenceSha256)
+      }
       control.observeSupervisor({ phase: 'ready' })
       return { workerCall, assignment, issued, workerKey }
     }
 
-    return { control, audit, mediaDir, session, binding, logsFile, assignWorker,
+    return { control, audit, mediaDir, session, binding, logsFile, assignWorker, enrollWorker,
       group, instanceId, machineId, project, leaseId, deadline, appConfig, tls }
   }
   return { fakeCalls, start }

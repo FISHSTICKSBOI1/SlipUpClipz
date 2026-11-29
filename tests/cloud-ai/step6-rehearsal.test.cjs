@@ -13,6 +13,7 @@ test('packaged Step 6 preview recovers, plays verified WAV, cancels and releases
   const { stdout } = await promisify(execFile)(process.execPath,
     [join(__dirname, '../../tools/desktop-cloud-preview/step6-rehearsal.cjs')], { timeout: 230_000 })
   assert.deepEqual(stdout.trim().split(/\r?\n/), [
-    'PASS Step 6 desktop restart and capture', 'PASS Step 6 desktop cancel', 'PASS Step 6 desktop failure',
+    'PASS Step 6 desktop restart and capture', 'PASS Step 6 desktop retry without job ID',
+    'PASS Step 6 desktop cancel', 'PASS Step 6 desktop failure',
   ])
 })

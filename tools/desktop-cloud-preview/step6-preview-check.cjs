@@ -22,9 +22,13 @@ async function inspectStep6Preview(execute, action) {
 
   const button = label => `[...document.querySelectorAll('button')].find(b => b.textContent === ${JSON.stringify(label)})`
   const content = label => `document.body.textContent.includes(${JSON.stringify(label)})`
+  if (action === 'retry') {
+    await waitFor(`!!(${button('Check unconfirmed submission')})`)
+    await execute(`(${button('Check unconfirmed submission')}).click()`)
+  }
   await waitFor(content('The GPU is started by the operator.'))
   assert.equal(await execute(`!!(${button('Start shared worker')})`), false)
-  if (action !== 'resume') {
+  if (!['resume', 'retry'].includes(action)) {
     assert.equal(await execute('window.cloudAi.requestCapacity().then(r => r.value?.phase)'), 'downloading')
     await waitFor(content('Downloading the worker image'))
     await waitFor("!!document.querySelector('input[type=checkbox]')")
@@ -33,7 +37,7 @@ async function inspectStep6Preview(execute, action) {
     await execute(`(${button('Simulate generation')}).click()`)
   }
 
-  if (action === 'queue' || action === 'resume' || action === 'cancel') {
+  if (['queue', 'resume', 'retry', 'cancel'].includes(action)) {
     await waitFor(content('Queued in simulation'))
     if (action === 'queue') {
       console.log('STEP6_QUEUE_CONFIRMED')

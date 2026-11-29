@@ -5,7 +5,7 @@ const { once } = require('node:events')
 const reference = /^\/cloud-ai\/references\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const jsonPost = new Map([['/cloud-ai/references',1024],['/cloud-ai/jobs',4096]])
 
-async function listenPilotDesktop({ tls, handle, port = 45484 }) {
+async function listenPilotDesktop({ tls, handle, port = 45484, extraPostLimit = () => 0 }) {
   if (!tls?.cert || !tls.key || typeof handle !== 'function' ||
       !Number.isSafeInteger(port) || port < 0 || port > 65535) throw Error('desktop_pilot_configuration')
   const server = createServer({ key:tls.key, cert:tls.cert, minVersion:'TLSv1.3',
@@ -20,7 +20,7 @@ async function listenPilotDesktop({ tls, handle, port = 45484 }) {
       const auth = req.headers.authorization
       if (typeof auth !== 'string' || !/^Bearer [^\s]{1,4096}$/.test(auth)) return fail(401)
       const staged = method === 'POST' && reference.test(req.url)
-      const limit = staged ? 1048576 : method === 'POST' ? jsonPost.get(req.url) ?? 0 : 0
+      const limit = staged ? 1048576 : method === 'POST' ? jsonPost.get(req.url) ?? extraPostLimit(req.url) : 0
       const bytes = Number(req.headers['content-length'] ?? '0')
       if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > limit ||
           (limit > 0 && req.headers['content-type'] !== (staged ? 'audio/wav' : 'application/json'))) return fail(400)

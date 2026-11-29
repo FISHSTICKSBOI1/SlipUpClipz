@@ -126,6 +126,15 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
     ...(privateReferences ? postgresReferences(tx,one,date,confirmReferenceErasure) : {}),
     purchaseContract:'catalog-v1', close:()=>pool.end(),
     replay:args=>tx(c=>replay(c,args)),
+    ...(step6 && {
+      findStep6Job: ({owner,key}) => tx(async c => {
+        const row = await one(c,'SELECT * FROM cloud_ai.jobs WHERE account_id=$1 AND idempotency_key=$2',[owner,key])
+        return row ? view(job(row)) : null
+      }),
+      step6Capture: id => tx(c => one(c,`SELECT j.status,l.kind,e.execution_id,e.completion_evidence
+        FROM cloud_ai.jobs j LEFT JOIN cloud_ai.ledger_entries l ON l.job_id=j.job_id AND l.entry_id='settle:'||j.job_id::text
+        LEFT JOIN cloud_ai.job_executions e ON e.job_id=j.job_id WHERE j.job_id=$1`,[id])),
+    }),
     balance:({owner})=>tx(async c=>{const a=await one(c,'SELECT balance,held FROM cloud_ai.accounts WHERE account_id=$1',[owner]);return {available:a?number(a.balance)-number(a.held):0,reserved:a?number(a.held):0}}),
     get:({id})=>tx(async c=>!uuid(id)?null:job(await one(c,`SELECT j.*,e.execution_id,e.lease_until,w.write_id,w.object_key FROM cloud_ai.jobs j
       LEFT JOIN cloud_ai.job_executions e USING(job_id) LEFT JOIN cloud_ai.job_writes w USING(job_id) WHERE j.job_id=$1`,[id]))),

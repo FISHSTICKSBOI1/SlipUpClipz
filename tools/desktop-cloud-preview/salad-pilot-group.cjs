@@ -149,7 +149,8 @@ async function promptStep4Tokens(prompt = maskedPrompt, { hashesOnly = false, si
   return tokens
 }
 
-async function manageGroup({ action, group, profile = 'step2', probes, reader, params, tokens, step5ImageOverride, now = Date.now, ...connection }) {
+async function manageGroup({ action, group, profile = 'step2', probes, reader, params, tokens, step5ImageOverride,
+  confirmPending, now = Date.now, ...connection }) {
   if (!['create', 'read'].includes(action)) throw Error('Salad action')
   if (profile === 'step5' && (!/^slipupclipz-cloud-desktop-synthetic-step5-[0-9a-f]{6}$/.test(group) ||
       (step5ImageOverride !== undefined && !connection.allowTestLoopback))) throw Error('step5 target')
@@ -182,6 +183,7 @@ async function manageGroup({ action, group, profile = 'step2', probes, reader, p
       ...expected.environment, ...Object.fromEntries(step4TokenNames.map(name => [name, tokens[name]])),
     }
     if (profile === 'step5') step5Admission(params, now())
+    if (params?.profile === 'step6' && !confirmPending?.()) throw Error('pending_required')
     await request('POST', null, 201, body)
   }
   const record = await request('GET', '', 200)
@@ -219,7 +221,8 @@ function readDpapiSecret(record, expectedName) {
   return token
 }
 
-async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output = console.log, readReader = readReaderDpapi } = {}) {
+async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output = console.log,
+  readReader = readReaderDpapi, confirmPending } = {}) {
   try {
     const [action, group, ...options] = args
     const profileIndex = options.indexOf('--profile')
@@ -246,7 +249,8 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
       username: await prompt('GHCR reader username: '), password: await prompt('GHCR read-only token: '),
     }
     const tokens = params ? await promptStep4Tokens(prompt) : undefined
-    const id = await run({ action, group, profile, probes, key, reader, ...(params && { params, tokens }) })
+    const id = await run({ action, group, profile, probes, key, reader, confirmPending,
+      ...(params && { params, tokens }) })
     if (typeof id === 'string' && uuid.test(id)) output('GROUP_ID ' + id)
   } catch (error) {
     if (typeof error?.groupId === 'string' && uuid.test(error.groupId)) output('GROUP_ID ' + error.groupId)
