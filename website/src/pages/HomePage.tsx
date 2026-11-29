@@ -88,8 +88,8 @@ export function HomePage() {
             shot="homepageClips"
             alt="SlipUpClipz Clips page with the clip library and audio input settings"
             width={1920}
-            height={991}
-            float
+            height={1080}
+            imageViewportClassName="hero-shot-viewport"
             priority
             className="motion-safe:animate-fade-up lg:justify-self-end"
           />
