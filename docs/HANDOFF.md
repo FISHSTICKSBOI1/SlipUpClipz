@@ -1675,3 +1675,16 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Diagnostics (Codex; Claude reviewed):** connector lifetime log + atomic heartbeat + exit reason enums and a separate `Watch-CloudAiPilotConnector.ps1` observer (pinned hash, private-dir ACL, job kill and 45-min limit unchanged); `/complete` per-step origin timing (offline: 81–186 ms total, signing dominant); first drift cause latch, per-poll branch codes, instance substate; pending-induced SIGTERM suppressed during retirement.
 - **Claude verification:** `npm run test:cloud` **392/392, 0 skipped**; packaged smoke **PASS**; `tsc -b` clean; connector `-Check` **PASS**; connector evidence test **PASS**.
 - **Next exact action:** owner decides on a no-GPU connector stability check (15–20 min with the watcher), then live attempt 4. Details in `_slipup/handoffs/01-cloud-ai.md`.
+
+## ✅ MILESTONE: Step 6 live attempt 4 PASSED — first desktop-initiated cloud Qwen generation (2026-11-29 12:20–12:57)
+
+- **Flow:** connector 12:17:43 (watcher running), Access token PASS, Prepare 12:19:58, desktop preview appeared on its own, owner clicked once; Create verified; Start 12:20:56; image pull ~24 min (unbilled); running 12:45:13; operator approval; enrollment `/complete` issued in 1,300 ms (db 2, inventory 551, consume 4, sign 202, inventory 529, register 7; response finish); A2 admitted the pending request at mTLS assignment; generation 28.879 s; verified result; retired 12:47:35 with signed receipt; 10-min loopback retrieval window; `PASS SALAD_STEP5_LOG_ATTESTED_SYNTHETIC`, Run exit 0. Owner played the WAV in the Step 6 preview; balance went 1 → 0.
+- **Claude independent verification:**
+  - WAV (fetched read-only via the authenticated loopback endpoint): 76,844 bytes, RIFF, SHA-256 `7764769173c417f8fb3d45c8098ee9bb3f835e2033c41792da7247fb60c17405` = settlement receipt `5c4642b6…` (1.6 s audio).
+  - Ledger (read-only, before teardown): job `214d06c3…` `succeeded`; entries `reserve:214d06c3…` 1 and `settle:214d06c3…` capture 1; account balance 0, held 0.
+  - Supervisor evidence: reason `verified-result`, no drift cause, 1 stop attempt; transcript has no ALERT or REVOCATION_UNCONFIRMED.
+  - Cleanup: group `d1edab1a-5577-44a8-a5ac-2da7ab5851fc` → 404, only the three older groups remain; disposable PostgreSQL stopped and removed; session file and receipt-recovery descriptor removed; connector `ready` throughout, then stopped (no listeners); no `retirement-private.pem` remains.
+- **Cost:** ≈ 2 min running ≈ $0.007. Step 6 live total (attempts 1–4) ≈ $0.012.
+- **Evidence:** `%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step6-attempt4-SUCCESS\` (transcript, run evidence/receipt, enrollment timing, settlement receipt, verified WAV, connector logs/heartbeat/observer).
+- **Attempt-3 conclusion:** live `/complete` takes ~1.3 s, so the attempt-3 timeout was most likely tunnel loss (connector and window vanished; launcher killed before its cleanup ran — its connector yml was left behind).
+- **Next exact action:** owner decides the next production track; no GPU run and no Step 7 until then. See `_slipup/handoffs/01-cloud-ai.md`.
