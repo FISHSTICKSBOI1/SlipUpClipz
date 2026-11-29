@@ -271,7 +271,8 @@ for (const [reason, logs, compromised] of [
     assert.equal(run.exit, 1)
     assert.equal(run.evidence.reason, reason)
     assert.ok(run.output.some(line => line.includes('stage=' + reason + ' ')))
-    assert.equal(run.output.includes('ALERT ATTESTATION_COMPROMISED'), compromised)
+    assert.equal(run.output.includes('ALERT ATTESTATION_COMPROMISED cause=log_drift'), compromised)
+    assert.equal(run.evidence.firstDriftCause, 'log_drift')
     assert.equal(run.calls.find(([call]) => call === 'close')[2], compromised)
   })
 }

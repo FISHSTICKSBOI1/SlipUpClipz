@@ -40,7 +40,7 @@ function pilot(deadline = Date.now() + 120_000, caPem) {
     readInventory:async () => ({record, instances:[{id:binding.instanceId, machine_id:binding.machineId, state:'running'}]})}
 }
 
-async function fixture(t, runDuration = 120_000) {
+async function fixture(t, runDuration = 120_000, recordCompletion) {
   const epoch = Date.now()
   const config = pilot(epoch + runDuration)
   const key = createPilotEnrollmentKey()
@@ -49,10 +49,11 @@ async function fixture(t, runDuration = 120_000) {
   const keySha256 = hash(Buffer.from(key.publicKey, 'base64url'))
   const state = {approved:false, revoked:false, consumed:false, signed:[], offset:0}
   const active = input => state.approved && !state.revoked && !state.consumed && input.keySha256 === keySha256
-  const route = createPilotEnrollmentRoute({...config, secretRef:'fixture', now:() => epoch + state.offset,
+  const route = createPilotEnrollmentRoute({...config, secretRef:'fixture', now:() => epoch + state.offset, recordCompletion,
     reader:{
       async releaseChallenge(input) { return active(input) ? {nonce, evidence:attestationId} : null },
-      async readAttestation(input) {
+      async readAttestation(input, options) {
+        await state.onRead?.(options.signal)
         if (active(input)) return {attestationId, binding:config.binding, keySha256,
           issuedAt:epoch - 100, expiresAt:epoch + 30_000}
       },
@@ -85,10 +86,40 @@ async function fixture(t, runDuration = 120_000) {
     req.write(typeof input === 'string' ? input : JSON.stringify(input))
     req.end()
   })
-  return {config, key, nonce, attestationId, state, post, epoch}
+  return {config, key, nonce, attestationId, state, post, epoch, port:server.address().port}
 }
 
 if (require.main === module) {
+  test('completion records a premature close once with only fixed diagnostics', {timeout:5000}, async t => {
+    const records = []
+    const emitter = new (require('node:events').EventEmitter)()
+    const {config, key, nonce, attestationId, state, port} = await fixture(t, 120_000, record => {
+      records.push(record)
+      emitter.emit('record')
+    })
+    state.approved = true
+    state.onRead = signal => {
+      const aborted = once(signal, 'abort')
+      emitter.emit('read')
+      return aborted
+    }
+    const reading = once(emitter, 'read')
+    const recording = once(emitter, 'record')
+    const req = request({host:'127.0.0.1', port, path:path + 'complete', method:'POST',
+      headers:{'content-type':'application/json'}})
+    req.on('error', () => {})
+    req.end(JSON.stringify(key.prove({binding:config.binding, nonce, evidence:attestationId})))
+    await reading
+    req.destroy()
+    await recording
+    assert.equal(records.length, 1)
+    const [record] = records
+    assert.equal(record.response, 'premature_close')
+    assert.equal(record.outcome, 'no_response')
+    assert.deepEqual(record.steps.map(({name, outcome}) => [name, outcome]), [['db_read', 'interrupted']])
+    assert.equal(state.consumed, false)
+  })
+
   test('challenge only releases an approved exact key and uses uniform denial', async t => {
     const {key, state, post, nonce, attestationId} = await fixture(t)
     const publicKey = key.publicKey

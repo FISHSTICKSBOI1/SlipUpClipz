@@ -25,7 +25,7 @@ function keyDigest(encoded) {
 }
 
 function createPilotEnrollmentRoute({binding, reader, readInventory, target, syntheticPolicy,
-  syntheticOnly, consume, signCertificate, workers, secretRef, now = Date.now}) {
+  syntheticOnly, consume, signCertificate, workers, secretRef, now = Date.now, recordCompletion}) {
   if (![reader?.readAttestation, reader?.releaseChallenge, signCertificate, workers?.enroll]
     .every(port => typeof port === 'function') || typeof secretRef !== 'string' || !secretRef) {
     throw Error('pilot_enrollment_configuration')
@@ -34,6 +34,25 @@ function createPilotEnrollmentRoute({binding, reader, readInventory, target, syn
   const step5 = target?.profile === 'step5' && target.windowMode === runningAnchorMode
   const { attestationCutoff = 0, runDeadline = 0 } = step5 ? binding : {}
   const enrollmentDeadline = step5 ? Math.min(deadline, attestationCutoff, runDeadline) : deadline
+  const timings = new WeakMap()
+  function timed(name, action) {
+    if (typeof action !== 'function') throw Error('pilot_enrollment_configuration')
+    return async (input, options = input) => {
+      const timing = timings.get(options.signal)
+      if (!timing) return action(input, options)
+      const start = performance.now()
+      const step = { name, startMs: Math.round(start - timing.start), outcome: 'in_progress' }
+      timing.steps.push(step)
+      try {
+        const result = await action(input, options)
+        step.outcome = result == null || result === false ? 'rejected' : 'completed'
+        return result
+      } catch (error) {
+        step.outcome = 'error'
+        throw error
+      } finally { step.elapsedMs = Math.round(performance.now() - start) }
+    }
+  }
   async function checkPair(signal) {
     const snapshot = await readInventory({signal})
     const running = singleRunning(snapshot)
@@ -42,12 +61,18 @@ function createPilotEnrollmentRoute({binding, reader, readInventory, target, syn
     signal.throwIfAborted()
   }
   const proofBinding = Object.freeze({organization, project, groupId, instanceId, leaseId, generationId, deadline})
-  const complete = createPilotEnrollment({binding:proofBinding, consume, now, enrollmentMode:MODE,
-    logAttestation:{syntheticPolicy, syntheticOnly, target, readInventory, attestationCutoff, runDeadline,
-      readAttestation:(input, options) => reader.readAttestation(input, options)},
+  const sign = timed('sign', signCertificate)
+  const register = timed('register', async (input, options) => {
+    await workers.enroll(input, options)
+    return true
+  })
+  const postcheck = timed('inventory_postcheck', async ({signal}) => { await checkPair(signal); return true })
+  const complete = createPilotEnrollment({binding:proofBinding, consume:timed('consume', consume), now, enrollmentMode:MODE,
+    logAttestation:{syntheticPolicy, syntheticOnly, target, readInventory:timed('inventory_precheck', readInventory), attestationCutoff, runDeadline,
+      readAttestation:timed('db_read', (input, options) => reader.readAttestation(input, options))},
     async issue(grant, {signal}) {
       // The signer receives only the public key and its absolute validity ceiling.
-      const {certificate, caChain} = await signCertificate(grant, {signal})
+      const {certificate, caChain} = await sign(grant, {signal})
       if (typeof certificate !== 'string' || typeof caChain !== 'string' || !caChain) throw Error()
       const cert = new X509Certificate(certificate)
       const expiresAt = Date.parse(cert.validTo)
@@ -59,8 +84,8 @@ function createPilotEnrollmentRoute({binding, reader, readInventory, target, syn
       if (Buffer.byteLength(JSON.stringify(result)) > MAX_REPLY) throw Error()
       signal.throwIfAborted()
       // The pilot registry calls migration 011's register_worker_certificate.
-      if (step5) await checkPair(signal)
-      await workers.enroll({generationId, certificate, secretRef, expiresAt}, {signal})
+      if (step5) await postcheck({signal})
+      await register({generationId, certificate, secretRef, expiresAt}, {signal})
       return result
     },
   })
@@ -68,9 +93,13 @@ function createPilotEnrollmentRoute({binding, reader, readInventory, target, syn
   let windowEnd = 0
 
   return async function handleEnrollment(req, res) {
+    let outcome = 'no_response'
     const reply = (status, payload) => {
-      if (!res.destroyed) res.writeHead(status, {'content-type':'application/json',
-        'cache-control':'no-store', connection:'close'}).end(JSON.stringify(payload))
+      if (!res.destroyed) {
+        outcome = status === 200 ? 'issued' : status === 429 ? 'rate_limited' : status === 413 ? 'body_limit' : 'denied'
+        res.writeHead(status, {'content-type':'application/json',
+          'cache-control':'no-store', connection:'close'}).end(JSON.stringify(payload))
+      }
     }
     const reject = (status, code) => reply(status, {code})
     const challenge = req.url === PATH + 'challenge'
@@ -82,6 +111,20 @@ function createPilotEnrollmentRoute({binding, reader, readInventory, target, syn
     const abort = new AbortController()
     const cancel = () => abort.abort()
     res.once('close', cancel)
+    if (!challenge && recordCompletion) {
+      const timing = { start: performance.now(), arrivalUtc: new Date().toISOString(), steps: [] }
+      timings.set(abort.signal, timing)
+      const report = response => {
+        if (!timings.delete(abort.signal)) return
+        const totalMs = Math.round(performance.now() - timing.start)
+        const steps = timing.steps.map(step => step.outcome === 'in_progress'
+          ? { ...step, outcome: 'interrupted', elapsedMs: Math.max(0, totalMs - step.startMs) } : step)
+        try { recordCompletion({ arrivalUtc: timing.arrivalUtc, steps, totalMs, response, outcome }) }
+        catch { /* Evidence I/O must not change enrollment. */ }
+      }
+      res.once('finish', () => report('finish'))
+      res.once('close', () => report('premature_close'))
+    }
     const timer = setTimeout(() => { cancel(); req.socket.destroy() }, 5000)
     try {
       if (Number(req.headers['content-length']) > MAX_BODY) {

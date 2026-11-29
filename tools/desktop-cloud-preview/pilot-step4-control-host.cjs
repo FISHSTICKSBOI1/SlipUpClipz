@@ -4,7 +4,7 @@ const { execFileSync, spawn } = require('node:child_process')
 const { X509Certificate, createHash, createHmac, createPrivateKey, generateKeyPairSync,
   pbkdf2Sync, randomBytes, randomUUID } = require('node:crypto')
 const { once } = require('node:events')
-const { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } = require('node:fs')
 const { join, resolve } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
@@ -22,7 +22,7 @@ const { createStep5Job, fixture } = require('../../netlify/lib/cloud-ai/provider
 const { createStep6Job } = require('../../netlify/lib/cloud-ai/provider/step6-job.cjs')
 const { seedStep6Fixture, startStep6Desktop } = require('../../netlify/lib/cloud-ai/step6-desktop.cjs')
 const { saladApi, step4Target, step5Target, promptStep4Tokens } = require('./salad-pilot-group.cjs')
-const { runCli: supervisorCli, createSaladEnrollmentInventory, setupFailure } = require('./salad-step3-supervisor.cjs')
+const { runCli: supervisorCli, createSaladEnrollmentInventory, inventoryFailure, setupFailure } = require('./salad-step3-supervisor.cjs')
 const { enableReceiptRecovery, recoverReceipt } = require('./step6-receipt-recovery.cjs')
 
 /**
@@ -262,26 +262,38 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
     const arm = { group: target.group, groupId: binding.groupId, leaseId: binding.leaseId,
       image: target.image, deadline: binding.deadline, hourlyMicros: target.hourlyMicros }
     const step5 = target.profile === 'step5'
+    const completionEvidence = join(root, `enrollment-complete-${randomUUID()}.jsonl`)
+    const evidenceFd = openSync(completionEvidence, 'wx', 0o600)
+    cleanup.push(() => closeSync(evidenceFd))
     let activeBinding
-    let drifted = false
+    let driftCause = null
     const options = { tls, binding: { ...binding, instanceId: binding.generationId }, target, syntheticOnly: true,
       syntheticPolicy, workers, secretRef, signCertificate, consume: createPilotPermitConsumer(enrollerTransaction),
+      recordCompletion: record => writeFileSync(evidenceFd, JSON.stringify(record) + '\n'),
       async readInventory(options) {
         if (!await authority.supervisionIsCurrent(arm, options.signal)) throw Error('guard')
         if (!step5 || !activeBinding) return await readInventory(options)
-        if (drifted) throw Error('attestation drift')
+        if (driftCause) throw Error('attestation drift')
+        let snapshot, running
         try {
-          const snapshot = await readInventory(options)
-          const running = singleRunning(snapshot)
-          if (!matchesLogPilot(snapshot.record, target, binding.leaseId) ||
-              running?.instanceId !== activeBinding.instanceId || running.machineId !== activeBinding.machineId) {
-            throw Error('attestation drift')
-          }
-          return snapshot
+          snapshot = await readInventory(options)
         } catch (error) {
-          drifted = true
+          driftCause ??= inventoryFailure(error, options.signal)
           throw error
         }
+        try { running = singleRunning(snapshot) }
+        catch (error) { driftCause ??= 'instance_mismatch'; throw error }
+        try {
+          if (!matchesLogPilot(snapshot.record, target, binding.leaseId)) driftCause ??= 'profile_mismatch'
+          else if (running?.instanceId !== activeBinding.instanceId || running.machineId !== activeBinding.machineId) {
+            driftCause ??= 'instance_mismatch'
+          }
+        } catch (error) {
+          driftCause ??= 'profile_mismatch'
+          throw error
+        }
+        if (driftCause) throw Error('attestation drift')
+        return snapshot
       },
       reader: { readAttestation: async () => null, releaseChallenge: async () => null } }
     const enrollment = createWorkerEnrollmentListener(options)
@@ -326,16 +338,19 @@ async function startControlHost({ root, pgBin, pgPort, workerPort = 45485, enrol
     const desktop = step6Job && await startStep6Desktop({ tls, port: desktopPort, job: step6Job,
       syntheticPolicy, deadline: binding.deadline, appConfig, brokerQuery, cleanup, session: desktopSession })
     let retiring
+    let retirementStarted = false
     function retireWorker() {
       return retiring ??= Promise.all([closeWorker(), closeEnrollment(), step6Job.stop()])
     }
-    return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop, inventoryDrifted: () => drifted, verifiedResult: job?.verified,
+    return { enrollmentPort: boot.address().port, workerPort: worker.address().port, controller, authority, workers, stop, inventoryDrifted: () => driftCause, verifiedResult: job?.verified, completionEvidence,
       ...(step6 && { desktopPort: desktop.port, pendingConfirmed: desktop.pending.confirmed,
         shouldStop: desktop.pending.shouldStop,
+        pendingShouldInterrupt: () => !retirementStarted && desktop.pending.shouldStop(),
         observeSupervisor(observation) {
+          if (observation.phase === 'stopping') retirementStarted = true
           desktop.pending.observe(observation)
           step6Job.observe(observation)
-          if (observation.phase === 'stopping') void retireWorker().catch(() => {})
+          if (retirementStarted) void retireWorker().catch(() => {})
         },
         async openRetrieval(at) {
           await retireWorker()
@@ -526,7 +541,7 @@ async function runCli(args, { profile = 'step4', desktopSession, onVerifiedRetir
       if (step5 && Date.now() >= setupDeadline) throw setupFailure('RUN_BINDING', Error('setup deadline'))
       console.log(`PASS ${label}_CONTROL_HOST_READY`)
       if (live) monitor = setInterval(() => {
-        if (existsSync(emergency) || (step6 && controlHost.shouldStop())) process.emit('SIGTERM')
+        if (existsSync(emergency) || (step6 && controlHost.pendingShouldInterrupt())) process.emit('SIGTERM')
       }, 1000)
       // Hand heartbeat ownership to the supervisor (it beats right after its remote preflight; the
       // guard's 90 s staleness covers that gap). From here a dead or hung supervisor goes stale.

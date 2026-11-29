@@ -24,6 +24,7 @@ const approved = approvedGroup('step3')
 const fallback = 'MANUAL FALLBACK: Open the Salad portal, stop the exact container group, and verify its instances are gone.'
 const step5GroupName = /^slipupclipz-cloud-desktop-synthetic-step5-[0-9a-f]{6}$/
 const phases = new Set(['allocating', 'creating', 'deploying', 'failed', 'pending', 'running', 'stopped', 'stopping', 'succeeded'])
+const instanceStates = new Set(['allocating', 'creating', 'downloading', 'running', 'stopping', 'stopped', 'failed', 'succeeded'])
 const capabilityKeys = [
   'non_root', 'cgroup_v2_visible', 'cgroup_root_writable_by_probe',
   'instance_compute_inventory_available', 'independent_execution_fencing_verified',
@@ -125,6 +126,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
     const receiptFile = join(outDir, 'receipt.json')
     const evidenceFile = join(outDir, 'evidence.json')
     let retired = false
+    const writeEvidence = () => writeFile(evidenceFile, JSON.stringify({ ...evidence, ...capture }) + '\n',
+      { flag: 'wx', mode: 0o600 })
     // Claude/Codex review: emergency-stop must never depend on the receipt keys. In run mode a key
     // problem aborts BEFORE Start (nothing billed); in emergency mode we still stop and delete.
     let sign = null
@@ -245,7 +248,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       log?.observeSupervisor?.({ phase: 'stopping' })
       retiring = true
       if (logMode) {
-        if (compromised) output('ALERT ATTESTATION_COMPROMISED')
+        if (compromised) output(`ALERT ATTESTATION_COMPROMISED cause=${evidence.firstDriftCause ?? 'unknown'}`)
         revocation = await closeAttestation(compromised)
         if (!revocation) {
           output('ALERT REVOCATION_UNCONFIRMED')
@@ -324,6 +327,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         output(sign ? 'RETIRED_WITHOUT_RECEIPT (group stopped, deleted and absent twice; revocation unconfirmed)'
           : 'RETIRED_WITHOUT_RECEIPT (group stopped, deleted and absent twice; receipt keys unavailable)')
         output(`FAIL ${label} stage=${sign ? 'revocation-unconfirmed' : 'receipt-keys'} http=0`)
+        if (logMode) await writeEvidence().catch(() => {})
         return 1
       }
       stage = 'receipt'
@@ -336,7 +340,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       stage = 'write'
       const write = (file, data) => writeFile(file, JSON.stringify(data) + '\n', { flag: 'wx', mode: 0o600 })
       await write(receiptFile, { target, evidence: signed })
-      await write(evidenceFile, { ...evidence, ...capture })
+      await writeEvidence()
 
       if (interruption || (run && !(step5 ? reason === 'verified-result' : ['captured', 'credential-expired'].includes(reason)))) {
         const denial = !interruption && reason === 'no-verified-result' && logAttestation?.lastDenialReason?.()
@@ -346,6 +350,9 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       output(logMode ? `PASS ${label}_LOG_ATTESTED_SYNTHETIC` : 'PASS SALAD_STEP3_PROBE')
       log?.onRetired?.(signed.observedAt)
       return 0
+    } catch (error) {
+      if (logMode && evidence.attestationPolls) await writeEvidence().catch(() => {})
+      throw error
     } finally {
       clearInterval(heartbeat)
       for (const [event, handler] of handlers) events.removeListener(event, handler)
@@ -409,22 +416,52 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       let operatorApproved = false
       let approvedKey
       let recordedExpiry
-      const drift = () => bound ? observedDrift : Error('attestation drift')
+      evidence.attestationPolls = []
+      let pollEvidence
+      const note = cause => {
+        pollEvidence.branch = cause
+        evidence.firstDriftCause ??= cause
+      }
+      const drift = cause => {
+        note(cause)
+        return bound ? observedDrift : Error('attestation drift')
+      }
+      const driftResult = cause => { note(cause); return 'attestation-drift' }
+      const hostDrift = () => {
+        const cause = step5 && log.inventoryDrifted?.()
+        return ['profile_mismatch', 'instance_mismatch', 'inventory_timeout', 'inventory_read_error'].includes(cause)
+          ? cause : cause ? 'instance_mismatch' : null
+      }
       const within = ms => AbortSignal.any([interrupt.signal, AbortSignal.timeout(Math.max(1, Math.ceil(ms)))])
       const checkInventory = async signal => {
         let snapshot
         try { snapshot = await poll(signal) }
-        catch (error) { if (bound && error instanceof TargetMismatch) throw drift(); throw error }
+        catch (error) {
+          const cause = inventoryFailure(error, signal)
+          if (bound && error instanceof TargetMismatch) throw drift(cause)
+          if (!interrupt.signal.aborted) note(cause)
+          throw error
+        }
         const at = now()
         const monotonicAt = monotonic()
-        if (!matchesProfile(snapshot.record) || ['failed','succeeded','stopped'].includes(snapshot.record.current_state?.status) ||
-            await attestationCall(({ signal }) => log.authority.supervisionIsCurrent(armBinding, signal), signal) !== true) {
-          throw drift()
+        const instance = snapshot.instances[0]
+        pollEvidence.instanceSubstate = snapshot.instances.length > 1 ? 'multiple' : !instance ? 'absent' :
+          instanceStates.has(instance.state) ? instance.state : 'unknown'
+        if (!matchesProfile(snapshot.record)) throw drift('profile_mismatch')
+        let current
+        try {
+          current = !['failed','succeeded','stopped'].includes(snapshot.record.current_state?.status) &&
+            await attestationCall(({ signal }) => log.authority.supervisionIsCurrent(armBinding, signal), signal)
+        } catch (error) {
+          if (!interrupt.signal.aborted) note('profile_guard')
+          throw error
         }
-        if (step5 && log.inventoryDrifted?.()) throw drift()
+        if (current !== true) throw drift('profile_guard')
+        const cause = hostDrift()
+        if (cause) throw drift(cause)
         let running
         try { running = singleRunning(snapshot) }
-        catch (error) { if (bound) throw drift(); throw error }
+        catch (error) { if (bound) throw drift('instance_mismatch'); note('instance_mismatch'); throw error }
         if (step5 && !bound && running) {
           if (remainingHard() <= 0 || at >= deadline) return
           const window = await attestationCall(options => log.controller.latchRunningAnchor(logBinding,
@@ -437,7 +474,6 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           observeLogs = createLogObservation({ group, leaseId, start, startupDeadline: window.attestationCutoff,
             monotonic, windowMode: runningAnchorMode })
         }
-        const instance = snapshot.instances[0]
         if (log.observeSupervisor) {
           const phase = recordedExpiry !== undefined ? 'ready' : instance?.state === 'downloading' ? 'downloading' :
             ['creating', 'running'].includes(instance?.state) ? 'initializing' : 'allocating'
@@ -446,12 +482,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         if (!step5 && instance) {
           const id = instance.instance_id ?? instance.id
           const machine = instance.machine_id
-          if ((seenInstance && seenInstance !== id) || (seenMachine && seenMachine !== machine)) throw drift()
+          if ((seenInstance && seenInstance !== id) || (seenMachine && seenMachine !== machine)) throw drift('bound_instance_changed')
           seenInstance = id
           seenMachine ??= machine
-        } else if (!step5 && seenInstance) throw drift()
+        } else if (!step5 && seenInstance) throw drift('bound_instance_changed')
         if (bound && (running?.instanceId !== bound.instanceId || running.machineId !== bound.machineId)) {
-          throw drift()
+          throw drift('bound_instance_changed')
         }
         if (!bound && running) {
           bound = Object.freeze({ ...logBinding, ...running, ...(step5 && {
@@ -466,6 +502,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           const items = await readLogItems(request, { group, from: logsFrom, end: now(), signal })
           return observeLogs(items, bound)
         } catch (error) {
+          if (!interrupt.signal.aborted) note('log_drift')
           if (error.message === 'log_attestation_denied') throw operatorApproved ? observedDrift : invalidLogEvidence
           throw error
         }
@@ -474,6 +511,8 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
         if (log.shouldStop?.()) return 'desktop-stopped'
         const polledAt = monotonic()
         if (!approvedKey && startupRemaining() <= 0) return 'startup-deadline'
+        pollEvidence = { at: now(), branch: 'ok', instanceSubstate: 'unobserved' }
+        evidence.attestationPolls.push(pollEvidence)
         const signal = within(approvedKey ? remainingRun() : startupRemaining())
         await checkInventory(signal)
         if (step5 && remainingRun() <= 0) break
@@ -496,42 +535,50 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
             const prepare = () => attestationCall(options => log.prepareGeneration(bound, options), confirm, startupRemaining())
             if (!step5) await prepare()
             await checkInventory(confirm)
-            if (await checkLogs(confirm) !== candidate) throw drift()
+            if (await checkLogs(confirm) !== candidate) throw drift('log_drift')
             if (step5) await prepare()
             nextLog = monotonic() + logInterval
             confirm.throwIfAborted()
             if (startupRemaining() <= 0 || await attestationCall(options => log.controller.approve(
               { binding: bound, keySha256: candidate }, options), confirm, startupRemaining()) !== true) return 'attestation-authorization'
             approvedKey = candidate
-          } else if (approvedKey && candidate !== approvedKey) return 'attestation-drift'
+          } else if (approvedKey && candidate !== approvedKey) return driftResult('log_drift')
         }
         let boundary = startupRemaining()
         if (approvedKey) {
-          const state = await attestationCall(options => log.controller.enrollmentState(bound, options),
-            signal, remainingRun())
-          if (!state || !['active','consumed'].includes(state.status)) return 'attestation-drift'
+          let state
+          try {
+            state = await attestationCall(options => log.controller.enrollmentState(bound, options), signal, remainingRun())
+          } catch (error) {
+            if (!interrupt.signal.aborted) note('enrollment_row')
+            throw error
+          }
+          if (!state || !['active','consumed'].includes(state.status)) return driftResult('enrollment_row')
           if (state.certificateExists === true) {
             const expiry = state.certificateExpiresAt
             if (state.status !== 'consumed' || state.certificateRevoked !== false ||
                 !Number.isSafeInteger(expiry) || (step5 && expiry > runningWindow.runDeadline) ||
                 (recordedExpiry !== undefined && expiry !== recordedExpiry)) {
-              return 'attestation-drift'
+              return driftResult('cert_state')
             }
             recordedExpiry = expiry
             log.observeSupervisor?.({ phase: 'ready' })
-            if (step5 && log.inventoryDrifted?.()) return 'attestation-drift'
+            const cause = hostDrift()
+            if (cause) return driftResult(cause)
             if (step5 && log.verifiedResult?.(bound) === true) return 'verified-result'
             if (now() >= recordedExpiry) return step5 ? 'no-verified-result' : 'credential-expired'
           } else if (recordedExpiry !== undefined || state.certificateExists !== false ||
               state.certificateRevoked !== false || state.certificateExpiresAt !== null ||
-              !Number.isSafeInteger(state.expiresAt)) return 'attestation-drift'
+              !Number.isSafeInteger(state.expiresAt)) return driftResult('cert_state')
           else if (now() >= state.expiresAt) return 'enrollment-deadline'
           boundary = recordedExpiry === undefined ? Math.min(state.expiresAt - now(), remainingRun()) : remainingRun()
         }
         const delay = Math.min(pollInterval - (monotonic() - polledAt), boundary)
         if (delay > 0) await wait(Math.ceil(delay), undefined, { signal: interrupt.signal })
       }
-      if (step5 && log.inventoryDrifted?.()) return 'attestation-drift'
+      const cause = hostDrift()
+      if (cause && pollEvidence) return driftResult(cause)
+      if (cause) { evidence.firstDriftCause ??= cause; return 'attestation-drift' }
       if (step5) {
         if (recordedExpiry === undefined) return 'deadline'
         // The host performed the final inventory fence at commit. A result can
@@ -644,6 +691,12 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
 
 class TargetMismatch extends Error {}
 
+function inventoryFailure(error, signal) {
+  if (error instanceof TargetMismatch) return 'profile_mismatch'
+  return error?.name === 'TimeoutError' || signal?.reason?.name === 'TimeoutError'
+    ? 'inventory_timeout' : 'inventory_read_error'
+}
+
 async function runCli(args, { readSecret = readDpapiSecret, run = supervise, output = console.log,
   logAttestation, compose } = {}) {
   let profile = 'step3'
@@ -698,4 +751,4 @@ function setupFailure(reason, error) {
 
 if (require.main === module) runCli(process.argv.slice(2)).then(code => { process.exitCode = code })
 
-module.exports = { supervise, runCli, createSaladEnrollmentInventory, setupFailure, setupReasons }
+module.exports = { supervise, runCli, createSaladEnrollmentInventory, inventoryFailure, setupFailure, setupReasons }

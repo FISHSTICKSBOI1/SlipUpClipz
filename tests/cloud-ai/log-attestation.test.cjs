@@ -293,7 +293,8 @@ test('late conflicting line revokes an issued generation before provider Stop', 
   assert.equal(f.state.approved, true)
   assert.deepEqual(f.state.calls.find(([call]) => call === 'revoke'), ['revoke', 60_000, true])
   assert.equal((await f.read('evidence')).reason, 'attestation-drift')
-  assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED'))
+  assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED cause=log_drift'))
+  assert.equal((await f.read('evidence')).firstDriftCause, 'log_drift')
   assert.ok(f.state.calls.findIndex(([call]) => call === 'revoke') < f.state.calls.findIndex(([call]) => call === 'stop'))
   assert.ok(f.state.deleted)
 })
@@ -337,26 +338,37 @@ for (const [name, changed] of [
     assert.equal(await f.run(), 1)
     assert.equal((await f.read('evidence')).reason, 'attestation-drift')
     assert.deepEqual(f.state.calls.find(([call]) => call === 'revoke'), ['revoke', 45_000, true])
-    assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED'))
+    const cause = name.includes('attestation') ? 'enrollment_row' : 'cert_state'
+    assert.ok(f.state.output.includes(`ALERT ATTESTATION_COMPROMISED cause=${cause}`))
+    assert.equal((await f.read('evidence')).firstDriftCause, cause)
   })
 }
 
 for (const options of [
   {instances: state => [state.at > 30_000 ? {...instance, id: id(9)} : instance]},
   {instances: state => [state.at > 30_000 ? {...instance, machine_id: 'other-machine'} : instance]},
+  {instances: state => state.at > 30_000 ? [{...instance, state: 'stopped'}] : [instance], substate: 'stopped'},
 ]) {
   test('bound instance or machine change triggers attestation drift', async t => {
-    const f = await fixture(t, {profile: 'step4', ...options})
+    const f = await fixture(t, {profile: 'step4', instances: options.instances})
     assert.equal(await f.run(), 1)
-    assert.equal((await f.read('evidence')).reason, 'attestation-drift')
-    assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED'))
+    const evidence = await f.read('evidence')
+    assert.equal(evidence.reason, 'attestation-drift')
+    assert.equal(evidence.firstDriftCause, 'bound_instance_changed')
+    const { branch, instanceSubstate } = evidence.attestationPolls.at(-1)
+    assert.equal(branch, 'bound_instance_changed')
+    assert.equal(instanceSubstate, options.substate ?? 'running')
+    assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED cause=bound_instance_changed'))
   })
 }
 
 test('inventory API failure remains a poll error', async t => {
   const f = await fixture(t, {profile: 'step4', inventoryError: state => state.at === 45_000})
   assert.equal(await f.run(), 1)
-  assert.equal((await f.read('evidence')).reason, 'poll')
+  const evidence = await f.read('evidence')
+  assert.equal(evidence.reason, 'poll')
+  assert.equal(evidence.firstDriftCause, 'inventory_read_error')
+  assert.equal(evidence.attestationPolls.at(-1).instanceSubstate, 'unobserved')
   assert.ok(f.state.output.some(line => line.includes('stage=poll')))
 })
 
@@ -385,7 +397,7 @@ for (const failure of ['timeout', 'revocation failure']) {
     const revoke = f.state.calls.findIndex(([call]) => call === 'revoke')
     assert.equal(f.state.calls[revoke][2], true)
     assert.ok(revoke < f.state.calls.findIndex(([call]) => call === 'stop'))
-    assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED'))
+    assert.ok(f.state.output.includes('ALERT ATTESTATION_COMPROMISED cause=enrollment_row'))
     assert.equal(f.state.output.includes('ALERT REVOCATION_UNCONFIRMED'), failure === 'revocation failure')
     if (failure === 'revocation failure') assert.ok(f.state.output.some(line => line.startsWith('MANUAL FALLBACK:')))
     assert.ok(f.state.deleted)

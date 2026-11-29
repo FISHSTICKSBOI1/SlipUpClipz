@@ -1,12 +1,15 @@
 param([switch]$Check)
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/pilot-connector-evidence.ps1"
 $tunnelId = [guid]'88722346-9e72-4f12-8a48-775735073aff'
 $hash = '555b46c85582461d189cac30d14ad05480d612613801be9f110b8ce08c5b2113'
 $stage = 'local preflight'
 $secure = $token = $start = $child = $job = $probe = $config = $null
 $windowCode = 1
 $interactive = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected
+$connector = $null
+$exitReason = 'cleanup'
 
 $jobDefinition = @'
 using System;
@@ -72,31 +75,43 @@ function Assert-TunnelToken([string]$value) {
     } finally { [Array]::Clear($decoded, 0, $decoded.Length) }
 }
 
+function Publish-ConnectorEvidence([switch]$Log) {
+    $connector.observedUtc = [DateTime]::UtcNow.ToString('o')
+    try { Write-PilotConnectorHeartbeat $heartbeat $connector }
+    catch { Write-Warning 'Connector heartbeat could not be written.' }
+    if ($Log) {
+        try { [IO.File]::AppendAllText($evidenceLog, (($connector | ConvertTo-Json -Compress) + [Environment]::NewLine)) }
+        catch { Write-Warning 'Connector log could not be written.' }
+    }
+}
+
+function Get-ConnectorReadiness([int]$milliseconds) {
+    $cancellation = [Threading.CancellationTokenSource]::new($milliseconds)
+    try {
+        $response = $probe.GetAsync('http://127.0.0.1:45486/ready', $cancellation.Token).GetAwaiter().GetResult()
+        try { if ([int]$response.StatusCode -eq 200) { return 'ready' }; return 'not_ready' }
+        finally { $response.Dispose() }
+    } catch {
+        if ($cancellation.IsCancellationRequested) { return 'probe_timeout' }
+        return 'not_ready'
+    } finally { $cancellation.Dispose() }
+}
+
 try {
-    $root = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'SlipUpClipzDev', 'cloud-ai-pilot-control')
+    $root = Get-PilotConnectorDirectory
     $exe = [IO.Path]::Combine($root, 'cloudflared-2026.11.2.exe')
-    $item = [IO.DirectoryInfo]::new($root)
     $binary = [IO.FileInfo]::new($exe)
-    if (!$item.Exists -or !$binary.Exists -or
-        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    if (!$binary.Exists -or ($binary.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'local executable or directory did not verify'
     }
-    $who = [Security.Principal.WindowsIdentity]::GetCurrent().User
-    $acl = if ($PSVersionTable.PSEdition -eq 'Core') {
-        [IO.FileSystemAclExtensions]::GetAccessControl($item)
-    } else { $item.GetAccessControl() }
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $stream = $binary.OpenRead()
         try { $digest = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') }
         finally { $stream.Dispose() }
     } finally { $sha.Dispose() }
-    if (-not $acl.AreAccessRulesProtected -or $digest -ine $hash) {
+    if ($digest -ine $hash) {
         throw 'local executable or directory did not verify'
-    }
-    foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-        if ($rule.IdentityReference.Value -ne $who.Value) { throw 'invalid pilot directory ACL' }
     }
     if (!$Check) {
         $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
@@ -151,10 +166,23 @@ try {
         foreach ($name in @('SystemRoot','WINDIR','PATH','TEMP','TMP')) {
             $start.EnvironmentVariables[$name] = [Environment]::GetEnvironmentVariable($name)
         }
+        $heartbeat = Join-Path $root 'connector-heartbeat.json'
+        $evidenceLog = Join-Path $root ('connector-' + [guid]::NewGuid().ToString('N') + '.jsonl')
+        $launcher = [Diagnostics.Process]::GetCurrentProcess()
+        try { $launcherStartedUtc = $launcher.StartTime.ToUniversalTime().ToString('o') }
+        finally { $launcher.Dispose() }
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        $connector = @{ launcherPid = $PID; launcherStartedUtc = $launcherStartedUtc; childPid = $null;
+            childStartedUtc = $null; launchUtc = [DateTime]::UtcNow.ToString('o'); readiness = 'not_ready';
+            exitReason = $null; childExitCode = $null }
+        Publish-ConnectorEvidence -Log
         $start.EnvironmentVariables['TUNNEL_TOKEN'] = $token
         try { $child = [Diagnostics.Process]::Start($start) }
         finally { $start.EnvironmentVariables.Remove('TUNNEL_TOKEN'); $token = $null }
         $job.Add($child.Handle)
+        $connector.childPid = $child.Id
+        $connector.childStartedUtc = $child.StartTime.ToUniversalTime().ToString('o')
+        Publish-ConnectorEvidence -Log
         $null = $child.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         $null = $child.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
 
@@ -163,25 +191,39 @@ try {
         $handler.UseProxy = $false
         $handler.AllowAutoRedirect = $false
         $probe = [Net.Http.HttpClient]::new($handler)
-        $probe.Timeout = [TimeSpan]::FromSeconds(2)
-        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        $probe.Timeout = [Threading.Timeout]::InfiniteTimeSpan
         $connected = $false
         while (!$child.HasExited -and $deadline.Elapsed.TotalSeconds -lt 45) {
-            try {
-                $response = $probe.GetAsync('http://127.0.0.1:45486/ready').GetAwaiter().GetResult()
-                try { if ([int]$response.StatusCode -eq 200) { $connected = $true; break } }
-                finally { $response.Dispose() }
-            } catch {}
+            $connector.readiness = Get-ConnectorReadiness 2000
+            Publish-ConnectorEvidence -Log
+            if ($connector.readiness -eq 'ready') { $connected = $true; break }
             Start-Sleep -Milliseconds 500
         }
-        if (!$connected) { throw 'connector did not become ready' }
+        if (!$connected) {
+            $exitReason = if ($child.HasExited) { 'child_exit' } else { 'startup_not_ready' }
+            throw 'connector did not become ready'
+        }
         Write-Host 'PASS Cloudflare edge connected. This checks the connector only.'
         Write-Host 'Leave this window open for the tunnel checks. Press Enter to stop. Automatic stop after 45 minutes.'
-        while (!$child.HasExited -and $deadline.Elapsed.TotalMinutes -lt 45) {
-            if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Enter') { break }
-            Start-Sleep -Milliseconds 250
+        $limitMs = 45 * 60 * 1000
+        $nextProbe = $deadline.ElapsedMilliseconds + 5000
+        while (!$child.HasExited -and $deadline.ElapsedMilliseconds -lt $limitMs) {
+            if ([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'Enter') {
+                $exitReason = 'operator_enter'
+                break
+            }
+            if ($deadline.ElapsedMilliseconds -ge $nextProbe) {
+                $remaining = $limitMs - $deadline.ElapsedMilliseconds
+                if ($remaining -le 0) { break }
+                $connector.readiness = Get-ConnectorReadiness ([Math]::Min(2000, $remaining))
+                Publish-ConnectorEvidence -Log
+                $nextProbe = $deadline.ElapsedMilliseconds + 5000
+            }
+            $remaining = $limitMs - $deadline.ElapsedMilliseconds
+            if ($remaining -gt 0) { Start-Sleep -Milliseconds ([Math]::Min(250, $remaining)) }
         }
-        if ($child.HasExited) { throw 'connector exited early' }
+        if ($child.HasExited) { $exitReason = 'child_exit'; throw 'connector exited early' }
+        if ($exitReason -ne 'operator_enter') { $exitReason = 'lifetime_limit' }
         $windowCode = 0
     }
 } catch {
@@ -196,12 +238,17 @@ try {
         try {
             if (!$child.WaitForExit(3000)) { $child.Kill() }
             if (!$child.WaitForExit(3000)) { throw 'child process cleanup did not complete' }
+            if ($connector) { $connector.childExitCode = $child.ExitCode }
             $Host.UI.WriteLine('PASS temporary connector stopped.')
         } catch {
             $windowCode = 1
             $Host.UI.WriteLine('FAIL child process shutdown could not be confirmed.')
         }
         $child.Dispose()
+    }
+    if ($connector) {
+        $connector.exitReason = $exitReason
+        Publish-ConnectorEvidence -Log
     }
     if ($config) { Remove-Item -LiteralPath $config -ErrorAction SilentlyContinue }
     $Error.Clear()
