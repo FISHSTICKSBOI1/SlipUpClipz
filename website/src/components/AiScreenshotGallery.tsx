@@ -42,9 +42,7 @@ export function AiScreenshotGallery() {
   const [open, setOpen] = useState(false)
   const [holding, setHolding] = useState(false)
   const [interaction, setInteraction] = useState(0)
-  const [reduceMotion, setReduceMotion] = useState(
-    () => window.matchMedia('(prefers-reduced-motion: reduce)').matches,
-  )
+  const [reduceMotion, setReduceMotion] = useState(false)
   useEffect(() => {
     const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting))
     if (galleryRef.current) observer.observe(galleryRef.current)

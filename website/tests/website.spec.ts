@@ -471,3 +471,116 @@ test('homepage hero zooms and pans once inside a fixed image viewport', async ({
   expect(motion.end.height).toBe(motion.start.height)
   expect(motion.after).toEqual(motion.end)
 })
+
+test('every sitemap route ships readable HTML, internal links, and unique head metadata', async ({ request }) => {
+  const sitemap = await request.get('/sitemap.xml')
+  expect(sitemap.ok()).toBe(true)
+  const urls = [...(await sitemap.text()).matchAll(/<loc>([^<]+)<\/loc>/g)].map(([, url]) => new URL(url))
+  expect(urls.some(url => url.pathname.startsWith('/help/'))).toBe(true)
+  const titles = new Set<string>()
+  const descriptions = new Set<string>()
+
+  for (const url of urls) {
+    const route = url.pathname
+    const response = await request.get(route, { maxRedirects: 0 })
+    expect(response.status(), route).toBe(200)
+    const [head, body] = (await response.text()).split('</head>')
+    const title = [...head.matchAll(/<title>([^<]+)<\/title>/g)]
+    const description = [...head.matchAll(/<meta name="description" content="([^"]+)"/g)]
+    expect(title, route).toHaveLength(1)
+    expect(description, route).toHaveLength(1)
+    titles.add(title[0][1])
+    descriptions.add(description[0][1])
+    expect([...head.matchAll(/<link rel="canonical" href="([^"]+)"/g)].map(([, href]) => href), route)
+      .toEqual([`https://slipupclipz.com${route}`])
+    expect(head, route).toContain('name="google-adsense-account" content="ca-pub-6146146272181708"')
+    expect(body, route).toContain(`data-prerendered-path="${route}"`)
+    expect(body, route).toMatch(/<main\b[^>]*>[\s\S]*?<h1\b[^>]*>\S/)
+    expect(body, route).toMatch(/<a\b[^>]* href="\/help"/)
+  }
+  expect(titles.size).toBe(urls.length)
+  expect(descriptions.size).toBe(urls.length)
+})
+
+test('the Netlify 404 document hydrates at an unknown help URL', async ({ page, request }) => {
+  const rules = await (await request.get('/_redirects')).text()
+  expect(rules.trim().split(/\r?\n/).map(line => line.trim().split(/\s+/))).toEqual([
+    ['/download/latest', '/.netlify/functions/download-latest', '302!'],
+    ['/*', '/404.html', '404'],
+  ])
+  const fallback = await request.get('/404.html')
+  expect(fallback.ok()).toBe(true)
+  const body = await fallback.text()
+  const missing = '/help/missing-article'
+  // Vite preview does not interpret Netlify rules, so serve the fallback at the original URL.
+  await page.route(`**${missing}`, route => route.fulfill({ status: 404, contentType: 'text/html', body }))
+  const errors: Error[] = []
+  page.on('pageerror', error => errors.push(error))
+
+  const response = await page.goto(missing)
+  expect(response?.status()).toBe(404)
+  await expect(page.getByRole('heading', { name: 'Looks like this clip got lost.' })).toBeVisible()
+  await expect(page).toHaveURL(new RegExp(`${missing}$`))
+  await expect(page.locator('meta[name="robots"]')).toHaveAttribute('content', 'noindex')
+  await page.getByRole('link', { name: 'Back to Home' }).click()
+  await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', 'https://slipupclipz.com/')
+  await expect(page.locator('head title')).toHaveCount(1)
+  await expect(page.locator('meta[name="robots"]')).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test('gallery hydrates with reduced motion and responds to a preference change', async ({ page }) => {
+  const errors: Error[] = []
+  page.on('pageerror', error => errors.push(error))
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto('/#ai-voice-cloning')
+  const toggle = page.getByRole('button', { name: 'Pause slideshow' })
+  await expect(toggle).toBeHidden()
+  const step = page.getByRole('tab').nth(1)
+  await step.click()
+  await expect(step).toHaveAttribute('aria-selected', 'true')
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await expect(toggle).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('checkout status appears after hydration without replacing the prerendered page', async ({ page }) => {
+  const errors: Error[] = []
+  page.on('pageerror', error => errors.push(error))
+  await page.goto('/pricing?purchase=success')
+  await expect(page.getByText(/Checkout complete\. Once payment is confirmed/)).toBeVisible()
+  await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', 'https://slipupclipz.com/pricing')
+  await expect(page.locator('head title')).toHaveCount(1)
+  expect(errors).toEqual([])
+})
+
+test('help guides are listed and folded article URLs still link to them', async ({ page, request }) => {
+  const guides = [
+    { slug: 'capture-trim-replay-first-clip', section: 'Trim the clip', oldSlug: 'choosing-replay-audio-source' },
+    { slug: 'route-discord-audio-and-fix-echo', section: 'Remove echo or doubled audio', oldSlug: 'troubleshooting-echo-or-doubled-audio' },
+    { slug: 'fix-silent-clips-system-audio-and-hotkeys', section: 'Get the Clip or pad hotkey working', oldSlug: 'clip-has-no-audio' },
+    { slug: 'ai-voice-cloning', section: 'Recover from an engine failure' },
+  ]
+
+  await page.goto('/help')
+  const index = page.getByRole('region', { name: 'Guides' })
+  for (const { slug } of guides) {
+    await expect(index.locator(`a[href="/help/${slug}"]`)).toBeVisible()
+  }
+
+  for (const { slug, section, oldSlug } of guides) {
+    const guidePath = `/help/${slug}`
+    if (oldSlug) {
+      const oldPath = `/help/${oldSlug}`
+      const response = await request.get(oldPath)
+      expect(response.ok()).toBe(true)
+      expect(await response.text()).toContain(`data-prerendered-path="${oldPath}"`)
+
+      await page.goto(oldPath)
+      await page.locator(`main article a[href="${guidePath}"]`).click()
+    } else {
+      await page.goto(guidePath)
+    }
+    await expect(page.getByRole('heading', { name: section, exact: true })).toBeVisible()
+  }
+})
