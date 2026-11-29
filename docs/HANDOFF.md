@@ -1658,3 +1658,12 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Fixes (Codex; Claude reviewed + one correction round):** single Create POST with exact-name recovery and full verification; 409 accepted only for a group created inside this lease; fixed-enum failure reasons; cleanup-only lookup polls 90 s and ALERTs if absent; Step 5/6 launchers emergency-stop any found ID; live Step 6 preview uses `windowsHide:false`.
 - **Claude verification:** `npm run test:cloud` **375/375, 0 skipped**; packaged smoke **PASS**; `tsc -b` clean.
 - **Next exact action:** owner confirms Access secret revoked, then decides on live attempt 2. Details in `_slipup/handoffs/01-cloud-ai.md`.
+
+## Step 6 live attempt 2 and pending-state fix — `d209685b` (2026-11-28)
+
+- **Attempt 2 (owner-approved, $0):** connector 22:30:37, new Access token PASS, Prepare 22:31:16. The desktop preview appeared on its own (`windowsHide` fix confirmed live). Create POST returned 201; verification then failed with `verify_failed` for group `3afa2297-84ed-45c4-b04e-d58d75264f84`. GROUP_ID was emitted, so emergency-stop ran automatically: STOP 400 (group `pending`), then stopped, deleted, 404 twice. No instance ran and no ledger/credit existed. Three older groups untouched.
+- **Cause (leading, unproven):** Salad's transient post-create `pending` state; `emptyStopped` (`salad-shared.cjs:28`) requires literal `stopped`. The old code collapsed sub-reasons, so the exact branch was not logged.
+- **Cleanup (Claude, owner-approved):** connector stopped (no listeners), pilot windows closed, retirement private key deleted, archived to `step6-attempt2-verify-pending/`.
+- **Fix (Codex; Claude reviewed):** bounded read-only settle poll while `pending` (2.5 s, ≤60 s, ending ≥20 s before admissionExpiresAt), then unchanged config + `stopped` + zero-instance checks; pending never authorizes Start; sub-reasons `verify_exact/config/not_stopped/inventory`; fixed ALERTs on cleanup failure; emergency STOP 400 on pending/stopped defers the portal fallback to retirement checks.
+- **Claude verification:** `npm run test:cloud` **389/389, 0 skipped**; packaged smoke **PASS**; `tsc -b` clean; 24 targeted tests.
+- **Next exact action:** owner decides on live attempt 3 (pinned v5, same procedure). Details in `_slipup/handoffs/01-cloud-ai.md`.
