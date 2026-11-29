@@ -57,7 +57,13 @@ async function runStep6([action, directory, ...args]) {
       join(dev, 'ghcr-salad-pilot-reader.dpapi'), ...management], { confirmPending: confirmed, output })
     const verifiedCreate = status === 0 && !!groupId
     // Forward lookup output, including the manual-check alert, without granting admission.
-    if (!groupId) await createGroup(['lookup', params.group, ...management], { output })
+    if (!groupId) {
+      try {
+        await createGroup(['lookup', params.group, ...management], { output })
+      } catch {
+        output('ALERT SALAD_STEP6_CLEANUP_LOOKUP_FAILED manual-check')
+      }
+    }
     if (groupId) writeFileSync(join(root, 'group-id.txt'), groupId + '\n', { flag: 'wx', mode: 0o600 })
     if (!verifiedCreate || !confirmed()) return 1
     const admission = step5Admission(params, Date.now())
@@ -82,9 +88,15 @@ async function runStep6([action, directory, ...args]) {
     process.removeListener('SIGINT', cancel)
     process.removeListener('SIGTERM', cancel)
     if (groupId && !guardArmed) {
-      guard?.kill()
-      mkdirSync(join(root, 'emergency'), { recursive: true, mode: 0o700 })
-      await runSupervisor(supervisor('emergency-stop', 'emergency'))
+      try {
+        guard?.kill()
+        mkdirSync(join(root, 'emergency'), { recursive: true, mode: 0o700 })
+        if (await runSupervisor(supervisor('emergency-stop', 'emergency')) !== 0) {
+          console.error('ALERT SALAD_STEP6_EMERGENCY_CLEANUP_UNCONFIRMED manual-check')
+        }
+      } catch {
+        console.error('ALERT SALAD_STEP6_EMERGENCY_CLEANUP_UNCONFIRMED manual-check')
+      }
     }
     for (const close of cleanup.reverse()) await close()
   }

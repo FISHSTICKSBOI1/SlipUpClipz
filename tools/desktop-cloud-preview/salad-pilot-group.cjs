@@ -17,8 +17,13 @@ const origin = 'https://api.salad.com'
 const image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f'
 const probeNames = ['startup_probe', 'readiness_probe', 'liveness_probe']
 const credential = /^[\x21-\x7e]{1,512}$/
+// Leave time for the inventory request and the Step 6 guard's startup wait.
+const admissionHeadroomMs = 20_000
+const pendingPollIntervalMs = 2_500
+const pendingPollLimitMs = 60_000
 const createFailureReasons = new Set([
-  'create_ambiguous_absent', 'create_conflict', 'verify_failed', 'pending_required', 'create_failed',
+  'create_ambiguous_absent', 'create_conflict', 'verify_exact', 'verify_config', 'verify_not_stopped',
+  'verify_inventory', 'pending_required', 'create_failed',
 ])
 const profiles = {
   step2: { image, command: ['/opt/qwen/venv/bin/python', '-B', '/opt/qwen/salad_host_preflight.py'] },
@@ -217,20 +222,43 @@ async function manageGroup({ action, group, profile = 'step2', probes, reader, p
       else throw error
     }
   }
-  const record = recovery ? await recoverCreatedGroup(request) : await request('GET', '', 200)
+  let record = recovery ? await recoverCreatedGroup(request) : await request('GET', '', 200)
   // The group UUID is not secret; the watchdog needs it even if verification below fails.
   const id = typeof record?.id === 'string' && uuid.test(record.id) && record.name === group ? record.id : null
   const failVerification = reason => Object.assign(Error('Salad group verification'), { groupId: id, reason })
   if (!record && recovery) throw failVerification(recovery)
-  if (!exactGroup(record, group)) throw failVerification('verify_failed')
-  try {
-    const inventory = await request('GET', '/instances', 200, undefined,
-      recovery ? AbortSignal.timeout(1_500) : undefined)
-    if (!(expected ? matchesLogPilot(record, { ...expected, id }, params.leaseId) : matchesSaladGroup(record, approved)) ||
-        !emptyStopped(record, inventory?.instances)) throw Error('verification')
-  } catch {
-    throw failVerification(recovery === 'create_conflict' ? recovery : 'verify_failed')
+  if (!exactGroup(record, group)) throw failVerification('verify_exact')
+  if (action === 'create' && record.current_state?.status === 'pending') {
+    const settleBy = profile === 'step5' ? params.admissionExpiresAt - admissionHeadroomMs : Infinity
+    const settleBudget = Math.min(pendingPollLimitMs, settleBy - now())
+    if (settleBudget <= 0) throw failVerification('verify_not_stopped')
+    const signal = AbortSignal.timeout(settleBudget)
+    while (record.current_state?.status === 'pending') {
+      try {
+        await delay(pendingPollIntervalMs, undefined, { signal })
+        if (now() >= settleBy) break
+        record = await request('GET', '', 200, undefined, signal)
+        signal.throwIfAborted()
+      } catch {
+        throw failVerification(signal.aborted || now() >= settleBy ? 'verify_not_stopped' : 'verify_exact')
+      }
+      if (!exactGroup(record, group, id)) throw failVerification('verify_exact')
+      if (now() >= settleBy) throw failVerification('verify_not_stopped')
+    }
+    if (record.current_state?.status === 'pending') throw failVerification('verify_not_stopped')
   }
+  if (!(expected ? matchesLogPilot(record, { ...expected, id }, params.leaseId) : matchesSaladGroup(record, approved))) {
+    throw failVerification('verify_config')
+  }
+  if (record.current_state?.status !== 'stopped') throw failVerification('verify_not_stopped')
+  let inventory
+  try {
+    inventory = await request('GET', '/instances', 200, undefined,
+      recovery ? AbortSignal.timeout(1_500) : undefined)
+  } catch {
+    throw failVerification('verify_inventory')
+  }
+  if (!emptyStopped(record, inventory?.instances)) throw failVerification('verify_inventory')
   if (recovery === 'create_conflict') {
     const createdAt = typeof record.create_time === 'string' ? Date.parse(record.create_time) : NaN
     if (!expected || !Number.isSafeInteger(leaseStartedAt) || !Number.isFinite(createdAt) ||
@@ -318,6 +346,10 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
       ...(params && { params, tokens }) })
     if (typeof id === 'string' && uuid.test(id)) output('GROUP_ID ' + id)
   } catch (error) {
+    if (action === 'lookup') {
+      output('ALERT SALAD_STEP6_CLEANUP_LOOKUP_FAILED manual-check')
+      return 1
+    }
     if (typeof error?.groupId === 'string' && uuid.test(error.groupId)) output('GROUP_ID ' + error.groupId)
     const reason = createFailureReasons.has(error?.reason) ? error.reason : 'create_failed'
     output('FAIL SALAD_PILOT_GROUP' + (action === 'create' ? ' ' + reason : ''))

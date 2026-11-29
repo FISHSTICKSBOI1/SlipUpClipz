@@ -108,6 +108,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
   output = console.log, enrollmentMode, logAttestation, profile = 'step3', ...connection }) {
   let stage = 'setup'
   let retiring = false
+  let deferStopFallback = false
   const capture = {}
   const evidence = { instance_id: null, machine_id: null, phases: [] }
   const run = action === 'run'
@@ -254,9 +255,10 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       stage = 'stop'
       // Confirm the binding again before mutating a name-addressed resource.
       const drainDeadline = monotonic() + drainLimit
+      let beforeStop
       while (true) {
         try {
-          await readTarget(AbortSignal.timeout(timeUntil(drainDeadline)))
+          beforeStop = await readTarget(AbortSignal.timeout(timeUntil(drainDeadline)))
           break
         } catch (error) {
           const status = httpStatus(error)
@@ -277,11 +279,14 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
           const status = evidence.stopHttpStatus
           if ((status >= 400 && status < 500 && status !== 429) || attempt === 4 || monotonic() >= drainDeadline) {
             output('STOP_NOT_CONFIRMED http=' + status)
-            output(fallback)
+            // For emergency Stop on a pending or stopped group, let retirement checks
+            // determine whether portal action is needed. A failed check still reports fallback.
+            deferStopFallback = !run && status === 400 && ['pending', 'stopped'].includes(beforeStop.current_state?.status)
+            if (!deferStopFallback) output(fallback)
             break
           }
           await wait(Math.min(pollInterval, timeUntil(drainDeadline)))
-          await readTarget(AbortSignal.timeout(timeUntil(drainDeadline)))
+          beforeStop = await readTarget(AbortSignal.timeout(timeUntil(drainDeadline)))
         }
       }
       stage = 'drain'
@@ -632,7 +637,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
   } catch (error) {
     output(`FAIL ${label} stage=${stage} http=${httpStatus(error)}`)
     // Print the fallback whenever the group may exist in a started state (any stage after preflight).
-    if (retiring || !run || !['setup', 'preflight'].includes(stage)) output(fallback)
+    if (retiring || (!deferStopFallback && (!run || !['setup', 'preflight'].includes(stage)))) output(fallback)
     return 1
   }
 }
