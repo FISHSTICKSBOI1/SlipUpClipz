@@ -1644,3 +1644,9 @@ The building blocks are done, but the **control-host composition** for a live ru
   4. **Owner:** decide on Phase 4: one live attempt with image v5 and the step 5 procedure plus `-Step6` and a desktop click, about $0.01–0.03.
 - **Codex runtime note:** after switching Codex accounts, the plugin's shared `app-server-broker` keeps the old token. Restart the Claude app or stop that broker, then check `codex-companion setup --json`.
 - **Working rules:** the owner updated `Projects/CLAUDE.md` on 2026-11-27. Claude acts as commander and architect only; Codex does implementation, debugging, tests, docs and first-pass reviews. If Codex is out of usage, pause instead of taking over.
+
+## Step 6 phase 4 corrections — `b204206d` (2026-11-28)
+
+- All five review findings resolved via owner-approved **Option A2** (host-held pending request; admission, 5-min reference grant and credit reservation at mTLS assignment; Create/Start gated on confirmed pending; 10-min read-only loopback retrieval after retirement bounded by retention/consent; same-key retry; receipt only after committed capture with read-only recovery). Codex implemented; Claude reviewed security hunks.
+- **Claude verification:** `npm run test:cloud` **364/364, 0 skipped** (includes Step 6 PostgreSQL/mTLS settlement and packaged Step 6 rehearsal); `packaged-smoke` **PASS**; `tsc -b` clean; desktop/Local AI 253/254 (only `electron/aiWorkerControl.integration.test.ts`, which needs the installed GPU engine; no electron/ai/src/shared files changed).
+- **Next exact action:** owner decision on Phase 4 (one live attempt, pinned v5, $0.01–0.03). Details in `_slipup/handoffs/01-cloud-ai.md`.
