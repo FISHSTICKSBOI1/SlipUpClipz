@@ -30,13 +30,14 @@ export function renderWebsite(outputDir, App) {
     const html = template
       .replace('</head>', () => `${page.slice(0, rootStart)}\n  </head>`)
       .replace(rootPlaceholder, () => page.slice(rootStart))
-    const file = route === '/404' ? '404.html' : path.join(decodeURIComponent(route), 'index.html')
-    return { file: path.join(outputDir, file), html }
+    // Netlify serves these HTML files at their extensionless URLs.
+    const file = route === '/' ? 'index.html' : `${decodeURIComponent(route.slice(1))}.html`
+    return { route, file: path.join(outputDir, file), html }
   })
 
-  for (const { file, html } of pages) {
+  for (const { route, file, html } of pages) {
     mkdirSync(path.dirname(file), { recursive: true })
-    writeFileSync(file, html, 'utf8')
+    writeFileSync(file, html, { encoding: 'utf8', flag: route === '/' ? 'w' : 'wx' })
   }
 }
 

@@ -482,7 +482,7 @@ test('every sitemap route ships readable HTML, internal links, and unique head m
 
   for (const url of urls) {
     const route = url.pathname
-    const response = await request.get(route === '/' ? route : `${route}/`)
+    const response = await request.get(route, { maxRedirects: 0 })
     expect(response.status(), route).toBe(200)
     const [head, body] = (await response.text()).split('</head>')
     const title = [...head.matchAll(/<title>([^<]+)<\/title>/g)]
@@ -494,6 +494,7 @@ test('every sitemap route ships readable HTML, internal links, and unique head m
     expect([...head.matchAll(/<link rel="canonical" href="([^"]+)"/g)].map(([, href]) => href), route)
       .toEqual([`https://slipupclipz.com${route}`])
     expect(head, route).toContain('name="google-adsense-account" content="ca-pub-6146146272181708"')
+    expect(body, route).toContain(`data-prerendered-path="${route}"`)
     expect(body, route).toMatch(/<main\b[^>]*>[\s\S]*?<h1\b[^>]*>\S/)
     expect(body, route).toMatch(/<a\b[^>]* href="\/help"/)
   }
@@ -546,7 +547,7 @@ test('gallery hydrates with reduced motion and responds to a preference change',
 test('checkout status appears after hydration without replacing the prerendered page', async ({ page }) => {
   const errors: Error[] = []
   page.on('pageerror', error => errors.push(error))
-  await page.goto('/pricing/?purchase=success')
+  await page.goto('/pricing?purchase=success')
   await expect(page.getByText(/Checkout complete\. Once payment is confirmed/)).toBeVisible()
   await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', 'https://slipupclipz.com/pricing')
   await expect(page.locator('head title')).toHaveCount(1)
