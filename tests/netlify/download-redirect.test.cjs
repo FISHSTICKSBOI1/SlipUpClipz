@@ -1,6 +1,8 @@
+const { execFileSync } = require('node:child_process')
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { describe, it } = require('node:test')
+const { pathToFileURL } = require('node:url')
 const assert = require('node:assert/strict')
 
 function redirectRules(source) {
@@ -52,5 +54,34 @@ describe('download redirect', () => {
     assert.ok(spaIndex > downloadIndex)
     assert.match(rules[downloadIndex], /\/\.netlify\/functions\/download-latest/)
     assert.match(rules[downloadIndex], /302!/)
+    assert.match(rules[spaIndex], /^\/\*\s+\/index\.html\s+200$/)
   })
+})
+
+it('publishes the AdSense and crawler files with every indexable route', async () => {
+  const root = join(__dirname, '../..')
+  execFileSync(process.execPath, [join(root, 'scripts/build-website.mjs')], { cwd: root })
+  const readOutput = (file) => readFileSync(join(root, 'dist-website', file), 'utf8')
+
+  assert.equal(readOutput('ads.txt').replaceAll('\r\n', '\n'), 'google.com, pub-6146146272181708, DIRECT, f08c47fec0942fa0\n')
+  assert.equal(readOutput('robots.txt').replaceAll('\r\n', '\n'), 'User-agent: *\nAllow: /\n\nSitemap: https://slipupclipz.com/sitemap.xml\n')
+  const html = readOutput('index.html')
+  const head = html.match(/<head>[\s\S]*?<\/head>/)?.[0] ?? ''
+  assert.match(head, /<meta name="google-adsense-account" content="ca-pub-6146146272181708">/)
+  assert.doesNotMatch(html, /adsbygoogle/)
+
+  const { tsImport } = require('tsx/esm/api')
+  const { HELP_ARTICLES } = await tsImport('../../website/src/data/helpArticles.ts', pathToFileURL(__filename).href)
+  const pagePaths = [
+    '/', '/features', '/how-it-works', '/pricing', '/download', '/help', '/contact',
+    '/faq', '/changelog', '/privacy', '/terms', '/refund', '/cookies',
+  ]
+  const expectedUrls = [
+    ...pagePaths,
+    ...HELP_ARTICLES.map(({ slug }) => `/help/${encodeURIComponent(slug)}`),
+  ].map((routePath) => `https://slipupclipz.com${routePath}`)
+  const sitemap = readOutput('sitemap.xml')
+  assert.match(sitemap, /<urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9">/)
+  const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1])
+  assert.deepEqual(urls.sort(), expectedUrls.sort())
 })
