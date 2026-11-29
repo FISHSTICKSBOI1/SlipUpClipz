@@ -4,6 +4,7 @@
 
 const { readFile } = require('node:fs/promises')
 const readline = require('node:readline')
+const { setTimeout: delay } = require('node:timers/promises')
 const {
   matchesSaladGroup, emptyStopped, groupName, uuid, gpu3090,
 } = require('../../netlify/lib/cloud-ai/provider/salad-shared.cjs')
@@ -16,6 +17,9 @@ const origin = 'https://api.salad.com'
 const image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f'
 const probeNames = ['startup_probe', 'readiness_probe', 'liveness_probe']
 const credential = /^[\x21-\x7e]{1,512}$/
+const createFailureReasons = new Set([
+  'create_ambiguous_absent', 'create_conflict', 'verify_failed', 'pending_required', 'create_failed',
+])
 const profiles = {
   step2: { image, command: ['/opt/qwen/venv/bin/python', '-B', '/opt/qwen/salad_host_preflight.py'] },
   step3: {
@@ -103,14 +107,30 @@ function saladApi({ key, base = origin, allowTestLoopback = false, group }) {
       redirect: 'error', cache: 'no-store', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     })
     if (response.status === expected && expected === 200) return response.json()
+    if (response.status !== expected) {
+      await response.body?.cancel().catch(() => {})
+      throw Object.assign(Error('Salad response'), { status: response.status })
+    }
     await response.body?.cancel()
-    if (response.status !== expected) throw Object.assign(Error('Salad response'), { status: response.status })
   }
 }
 
 function exactGroup(record, group, id) {
   return record?.name === group && uuid.test(record.id ?? '') && (id === undefined || record.id === id) &&
     record.organization_name === organization && record.project_name === project
+}
+
+async function recoverCreatedGroup(request) {
+  const window = AbortSignal.timeout(5_000)
+  for (let attempt = 0; attempt < 3 && !window.aborted; attempt++) {
+    try {
+      const signal = AbortSignal.any([window, AbortSignal.timeout(1_500)])
+      return await request('GET', '', 200, undefined, signal)
+    } catch (error) {
+      if (error.status !== undefined && error.status !== 404 && error.status < 500) break
+      if (attempt < 2) await delay(250, undefined, { signal: window }).catch(() => {})
+    }
+  }
 }
 
 function approvedGroup(profile, probes, step5ImageOverride) {
@@ -166,6 +186,8 @@ async function manageGroup({ action, group, profile = 'step2', probes, reader, p
     expected = profile === 'step5' ? step5Target(params, hashes, undefined, step5ImageOverride) : step4Target(params, hashes)
   }
   const request = saladApi({ ...connection, group })
+  let recovery
+  let leaseStartedAt
   if (action === 'create') {
     if (!credential.test(reader?.username ?? '') || !credential.test(reader?.password ?? '')) {
       throw Error('registry reader credential')
@@ -183,17 +205,37 @@ async function manageGroup({ action, group, profile = 'step2', probes, reader, p
       ...expected.environment, ...Object.fromEntries(step4TokenNames.map(name => [name, tokens[name]])),
     }
     if (profile === 'step5') step5Admission(params, now())
-    if (params?.profile === 'step6' && !confirmPending?.()) throw Error('pending_required')
-    await request('POST', null, 201, body)
+    if (params?.profile === 'step6' && !confirmPending?.()) {
+      throw Object.assign(Error('pending_required'), { reason: 'pending_required' })
+    }
+    leaseStartedAt = params?.preparedAt ?? now()
+    try {
+      await request('POST', null, 201, body)
+    } catch (error) {
+      if (error.status === 409) recovery = 'create_conflict'
+      else if (error.status === undefined || error.status >= 500) recovery = 'create_ambiguous_absent'
+      else throw error
+    }
   }
-  const record = await request('GET', '', 200)
+  const record = recovery ? await recoverCreatedGroup(request) : await request('GET', '', 200)
   // The group UUID is not secret; the watchdog needs it even if verification below fails.
   const id = typeof record?.id === 'string' && uuid.test(record.id) && record.name === group ? record.id : null
-  const inventory = await request('GET', '/instances', 200)
-  if (!exactGroup(record, group) ||
-      !(expected ? matchesLogPilot(record, { ...expected, id }, params.leaseId) : matchesSaladGroup(record, approved)) ||
-      !emptyStopped(record, inventory?.instances)) {
-    throw Object.assign(Error('Salad group verification'), { groupId: id })
+  const failVerification = reason => Object.assign(Error('Salad group verification'), { groupId: id, reason })
+  if (!record && recovery) throw failVerification(recovery)
+  if (!exactGroup(record, group)) throw failVerification('verify_failed')
+  try {
+    const inventory = await request('GET', '/instances', 200, undefined,
+      recovery ? AbortSignal.timeout(1_500) : undefined)
+    if (!(expected ? matchesLogPilot(record, { ...expected, id }, params.leaseId) : matchesSaladGroup(record, approved)) ||
+        !emptyStopped(record, inventory?.instances)) throw Error('verification')
+  } catch {
+    throw failVerification(recovery === 'create_conflict' ? recovery : 'verify_failed')
+  }
+  if (recovery === 'create_conflict') {
+    const createdAt = typeof record.create_time === 'string' ? Date.parse(record.create_time) : NaN
+    if (!expected || !Number.isSafeInteger(leaseStartedAt) || !Number.isFinite(createdAt) ||
+        createdAt < leaseStartedAt || createdAt > now() ||
+        (profile === 'step5' && createdAt >= params.admissionExpiresAt)) throw failVerification(recovery)
   }
   return id
 }
@@ -222,9 +264,32 @@ function readDpapiSecret(record, expectedName) {
 }
 
 async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output = console.log,
-  readReader = readReaderDpapi, confirmPending } = {}) {
+  readReader = readReaderDpapi, readManagement = readDpapiSecret, confirmPending,
+  lookupDelay = delay, lookupTimeout = AbortSignal.timeout } = {}) {
+  const [action, group, ...options] = args
   try {
-    const [action, group, ...options] = args
+    // Cleanup lookup reports identity only. It must never grant Create or Start admission.
+    if (action === 'lookup') {
+      const [flag, record] = options
+      if (options.length !== 2 || flag !== '--management-dpapi' || !record) throw Error('usage')
+      const key = readManagement(record, 'salad-pilot-api-key.dpapi')
+      const request = saladApi({ key, group })
+      const window = lookupTimeout(90_000)
+      while (!window.aborted) {
+        try {
+          const signal = AbortSignal.any([window, AbortSignal.timeout(1_500)])
+          const found = await request('GET', '', 200, undefined, signal)
+          if (!exactGroup(found, group)) break
+          output('GROUP_ID ' + found.id)
+          return 0
+        } catch (error) {
+          if (error.status !== undefined && error.status !== 404 && error.status < 500) break
+        }
+        if (!window.aborted) await lookupDelay(3_000, undefined, { signal: window }).catch(() => {})
+      }
+      output('ALERT SALAD_PILOT_GROUP_ABSENT_AFTER_CREATE_FAILURE manual-check')
+      return 1
+    }
     const profileIndex = options.indexOf('--profile')
     if (profileIndex < 0 || !['create', 'read'].includes(action) || !groupName.test(group)) throw Error('usage')
     const [, profile] = options.splice(profileIndex, 2)
@@ -243,7 +308,7 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
       if (params.group !== group) throw Error('step4 group')
       step4Environment(params)
     }
-    const key = managementRecord ? readDpapiSecret(managementRecord, 'salad-pilot-api-key.dpapi')
+    const key = managementRecord ? readManagement(managementRecord, 'salad-pilot-api-key.dpapi')
       : await prompt('Salad management key: ')
     const reader = action !== 'create' ? undefined : dpapi ? readReader(readerRecord) : {
       username: await prompt('GHCR reader username: '), password: await prompt('GHCR read-only token: '),
@@ -254,7 +319,8 @@ async function runCli(args, { prompt = maskedPrompt, run = manageGroup, output =
     if (typeof id === 'string' && uuid.test(id)) output('GROUP_ID ' + id)
   } catch (error) {
     if (typeof error?.groupId === 'string' && uuid.test(error.groupId)) output('GROUP_ID ' + error.groupId)
-    output('FAIL SALAD_PILOT_GROUP')
+    const reason = createFailureReasons.has(error?.reason) ? error.reason : 'create_failed'
+    output('FAIL SALAD_PILOT_GROUP' + (action === 'create' ? ' ' + reason : ''))
     return 1
   }
   output('PASS SALAD_PILOT_GROUP')

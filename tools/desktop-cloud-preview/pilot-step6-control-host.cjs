@@ -10,6 +10,7 @@ const { runCli: runSupervisor } = require('./salad-step3-supervisor.cjs')
 const { listenStep6Session } = require('../../netlify/lib/cloud-ai/step6-desktop.cjs')
 const { step5Admission, step5Windows } = require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 const { recoverReceipt } = require('./step6-receipt-recovery.cjs')
+const { uuid } = require('../../netlify/lib/cloud-ai/provider/salad-shared.cjs')
 
 async function runStep6([action, directory, ...args]) {
   if (action === 'prepare') return runCli([action, directory, ...args], { profile: 'step6' })
@@ -47,17 +48,18 @@ async function runStep6([action, directory, ...args]) {
       await delay(100)
     }
     if (!confirmed()) return 1
+    const management = ['--management-dpapi', join(dev, 'salad-pilot-api-key.dpapi')]
+    const output = line => {
+      if (line.startsWith('GROUP_ID ') && uuid.test(line.slice(9))) groupId = line.slice(9)
+      console.log(line)
+    }
     const status = await createGroup(['create', params.group, paramsFile, '--profile', 'step5', '--reader-dpapi',
-      join(dev, 'ghcr-salad-pilot-reader.dpapi'), '--management-dpapi', join(dev, 'salad-pilot-api-key.dpapi')], {
-      confirmPending: confirmed,
-      output(line) {
-        const match = /^GROUP_ID ([a-f0-9-]{36})$/.exec(line)
-        if (match) groupId = match[1]
-        console.log(line)
-      },
-    })
+      join(dev, 'ghcr-salad-pilot-reader.dpapi'), ...management], { confirmPending: confirmed, output })
+    const verifiedCreate = status === 0 && !!groupId
+    // Forward lookup output, including the manual-check alert, without granting admission.
+    if (!groupId) await createGroup(['lookup', params.group, ...management], { output })
     if (groupId) writeFileSync(join(root, 'group-id.txt'), groupId + '\n', { flag: 'wx', mode: 0o600 })
-    if (status !== 0 || !groupId || !confirmed()) return 1
+    if (!verifiedCreate || !confirmed()) return 1
     const admission = step5Admission(params, Date.now())
     writeFileSync(join(root, 'run-admission.json'), JSON.stringify(admission) + '\n', { flag: 'wx', mode: 0o600 })
     session.pending.observe({ admissionDeadline: admission.deadline })

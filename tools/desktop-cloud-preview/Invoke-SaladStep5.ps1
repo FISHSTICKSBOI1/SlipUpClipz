@@ -56,9 +56,9 @@ function Get-GroupId {
     if ($groupId -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'group id' }
     return $groupId
 }
-function Invoke-Supervisor([string]$Action, [string]$OutDir) {
+function Invoke-Supervisor([string]$Action, [string]$OutDir, [string]$GroupId) {
     $p = Read-Params
-    $groupId = Get-GroupId
+    if (!$GroupId) { $GroupId = Get-GroupId }
     if ($Action -eq 'run') { [void][IO.Directory]::CreateDirectory($OutDir) }
     $arguments = @($Action,$p.group,$groupId,$p.leaseId,[string]$MaxMinutes,
         ([IO.Path]::Combine($run, 'retirement-private.pem')),([IO.Path]::Combine($run, 'retirement-public.pem')),
@@ -72,10 +72,10 @@ function Invoke-Supervisor([string]$Action, [string]$OutDir) {
     }
     return [int]$LASTEXITCODE
 }
-function Invoke-Emergency([string]$OutDir) {
+function Invoke-Emergency([string]$OutDir, [string]$GroupId) {
     try { [IO.File]::WriteAllText([IO.Path]::Combine($run, 'emergency-requested'), 'emergency') }
     catch { Write-Host 'ALERT SALAD_STEP5_EMERGENCY_SIGNAL_UNAVAILABLE' }
-    return (Invoke-Supervisor 'emergency-stop' $OutDir)
+    return (Invoke-Supervisor 'emergency-stop' $OutDir $GroupId)
 }
 
 try {
@@ -94,7 +94,8 @@ try {
             if ($Step6) { throw 'Step 6 creates the group during Run after desktop confirmation' }
             $p = Read-Params
             $groupFile = [IO.Path]::Combine($run, 'group-id.txt')
-            if ([IO.File]::Exists($groupFile) -or [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $p.admissionExpiresAt) {
+            if ([IO.File]::Exists($groupFile) -or [IO.File]::Exists([IO.Path]::Combine($run, 'emergency-requested')) -or
+                [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge $p.admissionExpiresAt) {
                 throw 'create window'
             }
             # Saved DPAPI records for the Salad management key and GHCR reader; only the two fresh
@@ -106,7 +107,22 @@ try {
             $out | Out-Host
             $id = @($out | Where-Object { $_ -cmatch '^GROUP_ID [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' }) |
                 Select-Object -First 1
-            if ($id) { [IO.File]::WriteAllText($groupFile, $id.Substring(9)) }
+            if ($code -eq 0 -and $id) {
+                [IO.File]::WriteAllText($groupFile, $id.Substring(9))
+            } else {
+                $code = 1
+                if (!$id) {
+                    $out = & node $groupTool lookup $p.group '--management-dpapi' `
+                        ([IO.Path]::Combine($dev, 'salad-pilot-api-key.dpapi'))
+                    # Surface the manual-check alert even when lookup returns no ID.
+                    $out | Out-Host
+                    $id = @($out | Where-Object { $_ -cmatch '^GROUP_ID [0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' }) |
+                        Select-Object -First 1
+                }
+                if ($id) {
+                    $null = Invoke-Emergency ([IO.Path]::Combine($run, 'emergency')) $id.Substring(9)
+                }
+            }
         }
         'Run' {
             if ($Step6) {

@@ -50,7 +50,7 @@ async function withPackagedPreview(run) {
   }
 }
 
-async function launchPreview(archive, args, { inherit = false, signal, onOutput } = {}) {
+async function launchPreview(archive, args, { inherit = false, signal, onOutput, windowsHide = true } = {}) {
   const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
   delete env.NODE_OPTIONS
@@ -58,7 +58,7 @@ async function launchPreview(archive, args, { inherit = false, signal, onOutput 
   delete env.NODE_TLS_REJECT_UNAUTHORIZED
   for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NODE_USE_ENV_PROXY', 'ELECTRON_NO_SANDBOX']) delete env[name]
   const child = spawn(require('electron'), [archive, ...args], {
-    env, stdio: inherit ? 'inherit' : ['ignore', 'pipe', 'pipe'], signal, windowsHide: true,
+    env, stdio: inherit ? 'inherit' : ['ignore', 'pipe', 'pipe'], signal, windowsHide,
   })
   let stdout = '', stderr = ''
   child.stdout?.on('data', chunk => { stdout += chunk; onOutput?.(chunk.toString()) })
@@ -79,7 +79,8 @@ if (require.main === module) {
   withPackagedPreview((archive, scratch) => {
     if (args.length === 3 && args[0] === 'step6') {
       const [mode, session, ca] = args
-      return launchPreview(archive, [join(dirname(resolve(session)), 'desktop-profile'), mode, resolve(session), resolve(ca)], { inherit: true })
+      return launchPreview(archive, [join(dirname(resolve(session)), 'desktop-profile'), mode, resolve(session), resolve(ca)],
+        { inherit: true, windowsHide: false })
     }
     if (args.length) throw Error('Usage: packaged-smoke.cjs [step6 SESSION_FILE CA_FILE]')
     return launchPreview(archive, [join(scratch, 'profile')], { inherit: true, signal: AbortSignal.timeout(35_000) })
