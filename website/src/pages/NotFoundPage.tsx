@@ -11,6 +11,7 @@ export function NotFoundPage() {
         title="Page not found"
         description="The page you are looking for does not exist or may have moved."
         path="/404"
+        noindex
       />
       <section className="site-container flex flex-col items-center py-24 text-center sm:py-32">
         <BrandMark />

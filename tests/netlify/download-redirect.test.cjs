@@ -46,15 +46,15 @@ describe('download redirect', () => {
     }
   })
 
-  it('sends /download/latest to the installer function before the SPA catch-all', () => {
+  it('sends /download/latest to the installer function before the 404 catch-all', () => {
     const rules = redirectRules(readFileSync(join(__dirname, '../../website/public/_redirects'), 'utf8'))
     const downloadIndex = rules.findIndex((line) => line.startsWith('/download/latest'))
-    const spaIndex = rules.findIndex((line) => line.startsWith('/*'))
+    const notFoundIndex = rules.findIndex((line) => line.startsWith('/*'))
     assert.ok(downloadIndex >= 0)
-    assert.ok(spaIndex > downloadIndex)
+    assert.ok(notFoundIndex > downloadIndex)
     assert.match(rules[downloadIndex], /\/\.netlify\/functions\/download-latest/)
     assert.match(rules[downloadIndex], /302!/)
-    assert.match(rules[spaIndex], /^\/\*\s+\/index\.html\s+200$/)
+    assert.match(rules[notFoundIndex], /^\/\*\s+\/404\.html\s+404$/)
   })
 })
 

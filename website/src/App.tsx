@@ -1,4 +1,5 @@
-import { Route, Routes } from 'react-router-dom'
+import { useRef, useSyncExternalStore } from 'react'
+import { Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { Layout } from './components/Layout'
 import { ChangelogPage } from './pages/ChangelogPage'
 import { ContactPage } from './pages/ContactPage'
@@ -16,10 +17,29 @@ import { PrivacyPage } from './pages/PrivacyPage'
 import { RefundPage } from './pages/RefundPage'
 import { TermsPage } from './pages/TermsPage'
 import { SITE } from './config/site'
+import { getArticleBySlug } from './data/helpArticles'
 
-export function App() {
+const subscribe = () => () => {}
+
+function HelpArticleRoute() {
+  const { slug = '' } = useParams()
+  return getArticleBySlug(slug) ? <HelpArticlePage /> : <NotFoundPage />
+}
+
+export function App({ prerenderedPath }: { prerenderedPath?: string }) {
+  const location = useLocation()
+  const requestedPath = useRef(location.pathname)
+  const hydrated = useSyncExternalStore(subscribe, () => true, () => false)
+  const onPrerendered404 = prerenderedPath === '/404' && location.pathname === requestedPath.current
+  // Match the static document on the first render. Query-dependent content uses the live URL after hydration.
+  const routeLocation = {
+    ...location,
+    pathname: !hydrated || onPrerendered404 ? prerenderedPath ?? location.pathname : location.pathname,
+    search: hydrated ? location.search : '',
+  }
+
   return (
-    <Routes>
+    <Routes location={routeLocation}>
       <Route element={<Layout />}>
         <Route path={SITE.paths.home} element={<HomePage />} />
         <Route path={SITE.paths.features} element={<FeaturesPage />} />
@@ -27,7 +47,7 @@ export function App() {
         <Route path={SITE.paths.pricing} element={<PricingPage />} />
         <Route path={SITE.paths.download} element={<DownloadPage />} />
         <Route path={SITE.paths.help} element={<HelpPage />} />
-        <Route path={`${SITE.paths.help}/:slug`} element={<HelpArticlePage />} />
+        <Route path={`${SITE.paths.help}/:slug`} element={<HelpArticleRoute />} />
         <Route path={SITE.paths.contact} element={<ContactPage />} />
         <Route path={SITE.paths.faq} element={<FaqPage />} />
         <Route path={SITE.paths.changelog} element={<ChangelogPage />} />

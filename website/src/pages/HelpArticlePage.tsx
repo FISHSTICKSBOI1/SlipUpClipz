@@ -22,6 +22,7 @@ const CATEGORY_SHOT: Record<HelpCategoryId, ShotKey> = {
 }
 
 const SLUG_SHOT: Record<string, ShotKey> = {
+  'capture-trim-replay-first-clip': 'clips',
   'first-time-guided-tour': 'onboarding',
   'choosing-replay-audio-source': 'clips',
   'setting-the-clip-hotkey': 'clips',
@@ -52,6 +53,8 @@ export function HelpArticlePage() {
 
   const category = HELP_CATEGORIES.find((c) => c.id === article.category)
   const shot = SLUG_SHOT[article.slug] ?? CATEGORY_SHOT[article.category]
+  const guide = article.guideSlug ? getArticleBySlug(article.guideSlug) : undefined
+  const sections = article.sections ?? [{ title: '', steps: article.steps }]
 
   return (
     <>
@@ -74,32 +77,42 @@ export function HelpArticlePage() {
             {article.title}
           </h1>
           <p className="mt-4 text-base text-slate-400">{article.summary}</p>
+          {guide ? (
+            <p className="mt-4 text-sm text-slate-400">
+              Full guide{' · '}
+              <Link to={`${SITE.paths.help}/${guide.slug}`} className="text-glow-magenta hover:underline">
+                {guide.title}
+              </Link>
+            </p>
+          ) : null}
         </header>
 
-        <div className="mt-8 max-w-3xl">
-          {article.slug === 'ai-voice' ? (
-            <p className="panel px-5 py-4 text-sm leading-relaxed text-slate-300">
-              AI Voice Clip Cloning is included with Pro on the Windows installer for v
-              {SITE.currentVersion}. The current Microsoft Store release does not include it. Install
-              the voice engine from Settings after you activate Pro. The walkthrough screenshots are
-              on the{' '}
-              <Link to={SITE.paths.features} className="text-glow-magenta hover:underline">
-                Features
-              </Link>{' '}
-              page.
-            </p>
-          ) : article.omitScreenshot ? null : (
+        {!article.omitScreenshot ? (
+          <div className="mt-8 max-w-3xl">
             <ScreenshotFrame shot={shot} alt={`SlipUpClipz — ${article.screenshotLabel}`} />
-          )}
+          </div>
+        ) : null}
+
+        <div className="mt-10 max-w-3xl space-y-8">
+          {sections.map(({ title, steps }) => (
+            <div key={title}>
+              {title ? <h2 className="mb-4 font-display text-lg font-semibold text-white">{title}</h2> : null}
+              <ol className="list-decimal space-y-4 pl-5 text-sm leading-relaxed text-slate-300 sm:text-base">
+                {steps.map((step) => (
+                  <li key={step} className="pl-2">{step}</li>
+                ))}
+              </ol>
+            </div>
+          ))}
         </div>
 
-        <ol className="mt-10 max-w-3xl list-decimal space-y-4 pl-5 text-sm leading-relaxed text-slate-300 sm:text-base">
-          {article.steps.map((step) => (
-            <li key={step} className="pl-2">
-              {step}
-            </li>
-          ))}
-        </ol>
+        {article.slug === 'ai-voice-cloning' ? (
+          <p className="mt-8 text-sm text-slate-400">
+            <Link to={`${SITE.paths.features}#ai-voice`} className="text-glow-magenta hover:underline">
+              View the AI Clone walkthrough screenshots
+            </Link>
+          </p>
+        ) : null}
 
         {article.tips?.length ? (
           <div className="mt-8 max-w-3xl rounded-xl border border-ink-border bg-ink-raised/70 p-5">

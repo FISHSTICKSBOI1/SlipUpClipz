@@ -16,13 +16,22 @@ export type HelpArticle = {
   tips?: string[]
   screenshotLabel: string
   omitScreenshot?: boolean
+  sections?: { title: string; steps: string[] }[]
+  guideSlug?: string
+}
+
+type HelpGuide = HelpArticle & { sections: NonNullable<HelpArticle['sections']> }
+
+function defineGuide(guide: Omit<HelpGuide, 'steps'>): HelpGuide {
+  // The support knowledge export uses the same steps as the article page.
+  return { ...guide, steps: guide.sections.flatMap(({ steps }) => steps) }
 }
 
 export const HELP_CATEGORIES: { id: HelpCategoryId; title: string; description: string }[] = [
   {
     id: 'getting-started',
     title: 'Getting started',
-    description: 'Install, tour, mic, replay source, and Clip hotkey.',
+    description: 'Install SlipUpClipz and take the first-launch tour.',
   },
   {
     id: 'clipping',
@@ -56,7 +65,152 @@ export const HELP_CATEGORIES: { id: HelpCategoryId; title: string; description: 
   },
 ]
 
+export const HELP_GUIDES = [
+  defineGuide({
+    slug: 'capture-trim-replay-first-clip',
+    category: 'getting-started',
+    title: 'Capture, trim and replay your first clip',
+    summary: 'Choose what the replay buffer records, save a test clip, and play it from a soundboard pad.',
+    screenshotLabel: 'Clips page with the replay buffer and clip library',
+    sections: [
+      {
+        title: 'Choose a replay source',
+        steps: [
+          'Open Clips and find Replay audio source. Choose System audio to save the playback mix coming through your headphones or speakers. If you can hear your game and Discord together, both can be part of that playback mix.',
+          'Choose Microphone to capture your own voice and pick the microphone you want SlipUpClipz to record. The replay buffer records one source at a time. For your first clip, choose whether you want to hear your mic or the playback mix.',
+        ],
+      },
+      {
+        title: 'Capture and check a test clip',
+        steps: [
+          'Start the replay buffer. While it listens, say a short phrase for a microphone test or play some audio for a system test. The rolling buffer keeps the most recent audio available for Clip to save.',
+          'Click Clip or press the assigned Clip hotkey after the sound you want to keep. To change the shortcut, select the Clip hotkey control and press the keys you want to use. Open the saved clip in the library and play it back to check the recording.',
+        ],
+      },
+      {
+        title: 'Trim the clip',
+        steps: [
+          'Open the clip in the waveform editor. Drag the start and end handles to keep the part you want, then preview the selection and save it. Pro Cut can also remove a section from the middle and save the edit as a new clip.',
+        ],
+      },
+      {
+        title: 'Play it from the soundboard',
+        steps: [
+          'Drop the trimmed clip onto a soundboard pad and click the pad to hear it. Assign a pad hotkey if you want to replay it from the keyboard. Use the pad’s volume control to adjust that clip, and enable global hotkeys in Settings if you want to trigger it while your game has focus.',
+        ],
+      },
+    ],
+  }),
+  defineGuide({
+    slug: 'route-discord-audio-and-fix-echo',
+    category: 'discord',
+    title: 'Route mic and soundboard audio into Discord and fix echo',
+    summary: 'Send your microphone and pads through VB-Audio Virtual Cable, then check what you and your teammates hear.',
+    screenshotLabel: 'Audio device and routing settings',
+    sections: [
+      {
+        title: 'Set up the cable and mixer',
+        steps: [
+          'Install VB-Audio Virtual Cable from the official VB-Audio site and reboot if prompted. Check Windows sound devices for CABLE Input and CABLE Output. Connect your headphones and select them for Windows playback.',
+          'In the SlipUpClipz Live Audio Mixer, choose your physical microphone for voice chat and set the routed output to VB-Cable (CABLE Input). This sends your live microphone and soundboard pads into the cable. If you use a processed microphone, select your physical mic as its source in the app that creates that processed device.',
+        ],
+      },
+      {
+        title: 'Select Discord’s input and test both sources',
+        steps: [
+          'In Discord, open User Settings → Voice & Video and set Input Device to CABLE Output (VB-Audio Virtual Cable). SlipUpClipz sends the mix to CABLE Input, and Discord receives it from CABLE Output. If you also route the mix into a game, select CABLE Output as that game’s microphone.',
+          'Speak, then play a pad while you watch Discord’s input meter. Confirm both are audible in a private call. If a clip is louder than your voice, lower its per-pad volume and test again. If neither source reaches Discord, recheck CABLE Output there and the routed output in SlipUpClipz.',
+        ],
+      },
+      {
+        title: 'Remove echo or doubled audio',
+        steps: [
+          'If you hear yourself twice, use headphones and turn off Hear Myself on the Soundboard. In Windows sound settings, turn off Listen to this device for your microphone. If you want to hear your processed mic through Hear Myself, turn off any Discord mic test or monitoring while you use it.',
+          'If teammates hear you twice, check that Discord and any game receiving the mix each use only CABLE Output as their mic. If the wrong mic feeds the cable, choose the correct device under Microphone for voice chat in SlipUpClipz, then turn the voice-chat preset on again.',
+        ],
+      },
+    ],
+  }),
+  defineGuide({
+    slug: 'fix-silent-clips-system-audio-and-hotkeys',
+    category: 'clipping',
+    title: 'Fix silent clips, missing system audio and hotkeys',
+    summary: 'Use the on-screen Clip control to separate capture problems from shortcut problems, then test the source that is missing.',
+    screenshotLabel: 'Clips page with the replay buffer and Clip control',
+    sections: [
+      {
+        title: 'Check whether Clip saves a file',
+        steps: [
+          'Open Clips, confirm that a replay source is selected and check that the buffer is listening. Give it a second to collect audio, then click the on-screen Clip control while your chosen source is active. If nothing appears in the library, restart SlipUpClipz, start the buffer and repeat the test.',
+          'If the button saves a clip, play it back. If it is silent, test the selected audio source using the steps below. If you can hear the clip and the hotkey still fails, check its binding and global hotkey settings.',
+        ],
+      },
+      {
+        title: 'Fix a silent microphone clip',
+        steps: [
+          'In Windows microphone privacy settings, allow microphone access. In SlipUpClipz, select the actual headset or desk microphone by name, and check that Replay audio source is set to microphone. Speak while watching the input meter, then record and play back a fresh clip.',
+        ],
+      },
+      {
+        title: 'Restore game or Discord playback in clips',
+        steps: [
+          'Select system or loopback audio as the replay source if it is available. Play something you can hear, such as music or a Discord call, while the buffer listens. Save a fresh clip and check for that sound in playback.',
+          'If the test is silent, try turning off exclusive mode for the playback device in Windows sound settings and repeat it. If loopback capture is unavailable, try capturing a virtual cable mix or switch to Microphone for a mic-only clip.',
+        ],
+      },
+      {
+        title: 'Get the Clip or pad hotkey working',
+        steps: [
+          'Confirm the shortcut is assigned on the Clip control or the soundboard pad. Try it with SlipUpClipz focused, then enable global hotkeys in Settings and test it with the game or Discord focused. If that app uses the same keys, assign an unused combination and test again. Global hotkeys are available on Free.',
+        ],
+      },
+      {
+        title: 'If the editor cannot decode a clip',
+        steps: [
+          'Try opening a fresh capture. For an imported clip, test a known-good MP3 or WAV. Close other apps that might have the file open, then restart SlipUpClipz and try opening the clip again.',
+        ],
+      },
+    ],
+  }),
+  defineGuide({
+    slug: 'ai-voice-cloning',
+    category: 'ai-voice',
+    title: 'Local AI Voice Clip Cloning setup and recovery',
+    summary: 'Check the Windows installer and NVIDIA GPU requirements, set up the local voice engine, and recover if it fails.',
+    screenshotLabel: 'AI Clone dialog',
+    omitScreenshot: true,
+    sections: [
+      {
+        title: 'Check the installer and GPU',
+        steps: [
+          'Install the v0.1.6 Windows installer and activate Pro. Use the direct installer for this feature, since the current Microsoft Store release leaves it out. In Settings, install the voice engine as a separate download after activating Pro.',
+          'The local engine requires a compatible NVIDIA GPU. Compatibility varies by card, and generation uses the GPU while it runs. English is the tested language for AI Voice Clip Cloning.',
+        ],
+      },
+      {
+        title: 'Set the reference and new line',
+        steps: [
+          'In Clips, choose AI Clone. Use a clear reference recording between 0.8 and 7 seconds from a speaker who has given permission. Enter the reference transcript and the new line you want spoken, then confirm the speaker’s permission in the dialog.',
+        ],
+      },
+      {
+        title: 'Generate, preview and save',
+        steps: [
+          'Generate one clip and listen to the preview before saving. Use the preview to judge how closely it sounds like the reference. Generate Again repeats the same request. When you have a take you want, choose Save AI clip to library. The new clip sits alongside the original in your library and is ready to use on a pad.',
+        ],
+      },
+      {
+        title: 'Recover from an engine failure',
+        steps: [
+          'If the engine fails, use Restart AI Engine in the AI Clone dialog, then try generating the clip again. If you close the dialog while generation is running, SlipUpClipz asks you to confirm before it stops.',
+        ],
+      },
+    ],
+  }),
+]
+
 export const HELP_ARTICLES: HelpArticle[] = [
+  ...HELP_GUIDES,
   {
     slug: 'installing-slipupclipz',
     category: 'getting-started',
@@ -89,106 +243,90 @@ export const HELP_ARTICLES: HelpArticle[] = [
   },
   {
     slug: 'choosing-your-microphone',
+    guideSlug: 'capture-trim-replay-first-clip',
     category: 'getting-started',
     title: 'Choosing your microphone',
     summary: 'Pick the physical mic SlipUpClipz should listen to.',
     screenshotLabel: 'Microphone device picker',
     steps: [
-      'Open Settings or the audio controls in Soundboard.',
-      'Select your real microphone device (not the virtual cable).',
-      'Speak briefly and confirm input levels move.',
+      'For replay clipping, select your microphone by name under Replay audio source in Clips. For voice chat, select it in the Soundboard audio controls. Speak briefly and confirm the input meter moves.',
     ],
   },
   {
     slug: 'choosing-replay-audio-source',
+    guideSlug: 'capture-trim-replay-first-clip',
     category: 'getting-started',
     title: 'Choosing replay audio source',
     summary: 'Decide what the rolling buffer records.',
     screenshotLabel: 'Replay audio source control on Clips',
     steps: [
-      'Open the Clips page.',
-      'Find Replay audio source next to the recorder.',
-      'Choose microphone, system/game audio, or the combination your setup supports.',
-      'Start the buffer and test a short clip.',
+      'In Clips, choose Microphone for your own voice or System audio for playback. The replay buffer records one source at a time.',
     ],
   },
   {
     slug: 'setting-the-clip-hotkey',
+    guideSlug: 'capture-trim-replay-first-clip',
     category: 'getting-started',
     title: 'Setting the Clip hotkey',
     summary: 'Bind a global or in-app shortcut to capture the buffer.',
     screenshotLabel: 'Clip hotkey control',
     steps: [
-      'Open the Clips page.',
-      'Click the Clip hotkey control and press your preferred keys.',
-      'Confirm the new binding is shown.',
-      'With the buffer listening, press the hotkey to capture a clip.',
+      'On the Clips page, select the Clip hotkey control and press your preferred keys. Test the shortcut with the replay buffer listening.',
     ],
   },
   {
     slug: 'clip-button-does-nothing',
+    guideSlug: 'fix-silent-clips-system-audio-and-hotkeys',
     category: 'clipping',
     title: 'Clip button does nothing',
     summary: 'Fix a Clip action that never creates a clip.',
     screenshotLabel: 'Recorder panel while listening',
     steps: [
-      'Confirm the replay buffer status shows it is listening.',
-      'Check that a microphone or system source is selected.',
-      'Try the on-screen Clip control as well as the hotkey.',
-      'Restart SlipUpClipz and test again with a short spoken phrase.',
+      'Confirm the replay buffer is listening, wait a second for it to collect audio and try the on-screen Clip control.',
     ],
-    tips: ['If the buffer was just started, wait a second so there is audio to capture.'],
   },
   {
     slug: 'clip-has-no-audio',
+    guideSlug: 'fix-silent-clips-system-audio-and-hotkeys',
     category: 'clipping',
     title: 'Clip has no audio',
     summary: 'Clips save but play back silent.',
     screenshotLabel: 'Silent waveform in trimmer',
     steps: [
-      'Verify Windows privacy settings allow microphone access.',
-      'Make sure the correct input device is selected in SlipUpClipz.',
-      'If capturing system audio, confirm that source is producing sound.',
-      'Re-record a test clip while watching input meters.',
+      'Check which replay source is selected and record a fresh clip while that source is producing sound.',
     ],
   },
   {
     slug: 'could-not-decode-clip',
+    guideSlug: 'fix-silent-clips-system-audio-and-hotkeys',
     category: 'clipping',
     title: 'Could not decode clip for editing',
     summary: 'The trimmer cannot open a captured or imported file.',
     screenshotLabel: 'Decode error state',
     steps: [
-      'Try capturing a fresh clip instead of an older file.',
-      'For imports, use a standard MP3 or WAV file.',
-      'Close other apps that might lock the audio file.',
-      'Restart SlipUpClipz and open the clip again.',
+      'Try opening a fresh capture in the editor, or test with a known-good MP3 or WAV if you imported the file.',
     ],
   },
   {
     slug: 'wrong-microphone-selected',
+    guideSlug: 'fix-silent-clips-system-audio-and-hotkeys',
     category: 'clipping',
     title: 'Wrong microphone selected',
     summary: 'Audio is coming from an unexpected device.',
     screenshotLabel: 'Device list with wrong mic highlighted',
     steps: [
-      'Open audio device settings in SlipUpClipz.',
-      'Select your headset or desk mic by name.',
-      'Avoid selecting VB-Cable as the capture mic unless you intend to.',
-      'Test with Hear Myself or a short clip.',
+      'For clipping, select your headset or desk microphone by name in SlipUpClipz and record a short test clip.',
     ],
   },
   {
     slug: 'system-audio-not-captured',
+    guideSlug: 'fix-silent-clips-system-audio-and-hotkeys',
     category: 'clipping',
     title: 'System audio is not captured',
     summary: 'Game or Discord output never appears in clips.',
     screenshotLabel: 'Replay source set to system audio',
     steps: [
-      'Set the replay source to include system/loopback audio if available.',
-      'Play known audio (music or a Discord call) while the buffer listens.',
-      'On some setups you may need exclusive-mode off in Windows sound settings.',
-      'If loopback is unsupported, capture mic-only or use a virtual cable mix.',
+      'Select System audio if available, play something you can hear while the buffer listens, and save a test clip.',
     ],
   },
   {
@@ -206,15 +344,13 @@ export const HELP_ARTICLES: HelpArticle[] = [
   },
   {
     slug: 'hotkey-does-not-work',
+    guideSlug: 'fix-silent-clips-system-audio-and-hotkeys',
     category: 'soundboard',
     title: 'Hotkey does not work',
     summary: 'Keyboard shortcuts do not fire pads or Clip.',
     screenshotLabel: 'Hotkey binding dialog',
     steps: [
-      'Confirm the hotkey is assigned on the pad or Clip control.',
-      'Global hotkeys are included on the Free plan. Enable them in Settings if the shortcut should work while another app is focused.',
-      'In-app hotkeys still work while SlipUpClipz is the focused window.',
-      'Avoid conflicting shortcuts used by your game or Discord.',
+      'Check the pad or Clip binding and enable global hotkeys in Settings if the shortcut needs to work while another app has focus.',
     ],
   },
   {
@@ -256,76 +392,68 @@ export const HELP_ARTICLES: HelpArticle[] = [
   },
   {
     slug: 'installing-vb-audio-virtual-cable',
+    guideSlug: 'route-discord-audio-and-fix-echo',
     category: 'discord',
     title: 'Installing VB-Audio Virtual Cable',
     summary: 'Add a virtual device for Discord and game voice routing.',
     screenshotLabel: 'VB-Audio Cable download page',
     steps: [
-      'Download VB-Audio Virtual Cable from the official VB-Audio site.',
-      'Install it and reboot if Windows asks you to.',
-      'Confirm “CABLE Input” and “CABLE Output” appear in Windows sound devices.',
+      'Install VB-Audio Virtual Cable from the official VB-Audio site, then confirm CABLE Input and CABLE Output appear in Windows sound devices.',
     ],
   },
   {
     slug: 'selecting-virtual-device-in-slipupclipz',
+    guideSlug: 'route-discord-audio-and-fix-echo',
     category: 'discord',
     title: 'Selecting the virtual device in SlipUpClipz',
     summary: 'Send mic + soundboard into the cable.',
     screenshotLabel: 'Virtual output device picker',
     steps: [
-      'Open audio output / routing settings in SlipUpClipz.',
-      'Choose VB-Cable (or your virtual device) as the routed output.',
-      'Enable the mix so microphone and pads both feed the virtual device.',
+      'In the SlipUpClipz Live Audio Mixer, choose VB-Cable (CABLE Input) as the routed output for the mic and pads.',
     ],
   },
   {
     slug: 'selecting-virtual-microphone-in-discord',
+    guideSlug: 'route-discord-audio-and-fix-echo',
     category: 'discord',
     title: 'Selecting the virtual microphone in Discord',
     summary: 'Point Discord at the cable so friends hear your mix.',
     screenshotLabel: 'Discord voice settings input device',
     steps: [
-      'Open Discord → User Settings → Voice & Video.',
-      'Set Input Device to CABLE Output (VB-Audio Virtual Cable).',
-      'Speak and play a pad while watching Discord’s input meter.',
+      'In Discord, open User Settings → Voice & Video and set Input Device to CABLE Output (VB-Audio Virtual Cable).',
     ],
   },
   {
     slug: 'mixing-live-mic-and-soundboard',
+    guideSlug: 'route-discord-audio-and-fix-echo',
     category: 'discord',
     title: 'Mixing live microphone and soundboard',
     summary: 'Keep talking while pads play into the same virtual mic.',
     screenshotLabel: 'Mixer controls',
     steps: [
-      'Confirm your real mic is selected as the SlipUpClipz input.',
-      'Confirm the virtual cable is the routed output.',
-      'Balance pad volumes so clips do not overpower your voice.',
-      'Test in a private Discord call before ranked games.',
+      'Select your microphone in the Live Audio Mixer, then send the mix to CABLE Input so Discord can receive both your voice and the pads.',
     ],
   },
   {
     slug: 'using-hear-myself',
+    guideSlug: 'route-discord-audio-and-fix-echo',
     category: 'discord',
     title: 'Using Hear Myself',
-    summary: 'Monitor your processed voice and pads locally.',
+    summary: 'Monitor your processed voice in headphones.',
     screenshotLabel: 'Hear Myself toggle',
     steps: [
-      'Enable Hear Myself in Soundboard controls.',
-      'Wear headphones to avoid speaker feedback.',
-      'Adjust monitoring level until it is comfortable.',
+      'Enable Hear Myself on the Soundboard to hear your microphone in your headphones and adjust the monitoring level.',
     ],
   },
   {
     slug: 'troubleshooting-echo-or-doubled-audio',
+    guideSlug: 'route-discord-audio-and-fix-echo',
     category: 'discord',
     title: 'Troubleshooting echo or doubled audio',
     summary: 'Stop hearing yourself twice in Discord or locally.',
     screenshotLabel: 'Discord echo cancellation settings',
     steps: [
-      'Use headphones instead of open speakers.',
-      'Disable Discord’s input monitoring if you already use Hear Myself.',
-      'Make sure Discord is not also capturing your real mic in parallel.',
-      'Turn off extra monitoring paths in Windows “Listen to this device”.',
+      'Use headphones and check Hear Myself, Discord mic monitoring, and Listen to this device in Windows for extra monitoring paths.',
     ],
   },
   {
@@ -455,27 +583,6 @@ export const HELP_ARTICLES: HelpArticle[] = [
       'Search your email for the original purchase or license message.',
       'Try activating again from Settings → License.',
       'Contact Support with your purchase email and approximate order date.',
-    ],
-  },
-  {
-    slug: 'ai-voice-cloning',
-    category: 'ai-voice',
-    title: 'AI Voice Clip Cloning',
-    summary: 'Local English voice cloning for Pro on the Windows installer. Not included in the current Microsoft Store release.',
-    screenshotLabel: 'AI Clone dialog',
-    omitScreenshot: true,
-    steps: [
-      'Install the v0.1.6 Windows installer and activate Pro. The current Microsoft Store release does not include AI Voice Clip Cloning.',
-      'Open Clips and choose AI Clone.',
-      'Use a reference recording between 0.8 and 7 seconds. Clone a voice only when that speaker has given permission.',
-      'English is the language this feature has been tested with.',
-      'Generate one clip, preview it, and save it to your library. Generate Again repeats that same request.',
-      'Install the voice engine from Settings when Pro asks for it. The engine is a separate download and needs a compatible NVIDIA GPU.',
-    ],
-    tips: [
-      'A short, clear reference usually works better than a noisy one. The app does not promise the result will match the original voice.',
-      'Generating uses the GPU while it runs. If the engine fails, restart it from the dialog. Closing during generation asks before it stops.',
-      'Voice effects and Hear Myself are separate from AI Voice Clip Cloning, and they are included on the Free plan.',
     ],
   },
 ]

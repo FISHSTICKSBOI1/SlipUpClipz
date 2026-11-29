@@ -1,0 +1,61 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { createElement, StrictMode } from 'react'
+import { renderToString } from 'react-dom/server'
+import { StaticRouter } from 'react-router-dom'
+import { build } from 'vite'
+
+const rootPlaceholder = '<div id="root"></div>'
+
+export function renderWebsite(outputDir, App) {
+  const template = readFileSync(path.join(outputDir, 'index.html'), 'utf8')
+  const sitemap = readFileSync(path.join(outputDir, 'sitemap.xml'), 'utf8')
+  const routes = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(([, url]) => new URL(url).pathname)
+  if (!routes.length || !template.includes(rootPlaceholder)) {
+    throw new Error('Prerendering requires the built HTML template and a nonempty sitemap')
+  }
+
+  const pages = [...routes, '/404'].map((route) => {
+    const page = renderToString(
+      createElement('div', { id: 'root', 'data-prerendered-path': route },
+        createElement(StrictMode, null,
+          createElement(StaticRouter, { location: route }, createElement(App)),
+        ),
+      ),
+    )
+    // React emits hoisted metadata and image preloads before the root element.
+    const rootStart = page.indexOf('<div id="root"')
+    if (rootStart < 0) throw new Error(`Missing prerendered root for ${route}`)
+    const html = template
+      .replace('</head>', () => `${page.slice(0, rootStart)}\n  </head>`)
+      .replace(rootPlaceholder, () => page.slice(rootStart))
+    const file = route === '/404' ? '404.html' : path.join(decodeURIComponent(route), 'index.html')
+    return { file: path.join(outputDir, file), html }
+  })
+
+  for (const { file, html } of pages) {
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, html, 'utf8')
+  }
+}
+
+export async function prerenderWebsite(root) {
+  const outputDir = path.join(root, 'dist-website')
+  const serverDir = mkdtempSync(path.join(outputDir, '.prerender-'))
+  try {
+    await build({
+      configFile: path.join(root, 'website/vite.config.ts'),
+      build: {
+        ssr: path.join(root, 'website/src/App.tsx'),
+        outDir: serverDir,
+        copyPublicDir: false,
+        rollupOptions: { output: { entryFileNames: 'app.mjs' } },
+      },
+    })
+    const { App } = await import(pathToFileURL(path.join(serverDir, 'app.mjs')).href)
+    renderWebsite(outputDir, App)
+  } finally {
+    rmSync(serverDir, { recursive: true, force: true })
+  }
+}
