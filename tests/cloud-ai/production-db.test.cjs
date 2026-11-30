@@ -22,6 +22,7 @@ test('production manifest pins the ordered shared database migrations', () => {
   assert.deepEqual(production.map(f => f.version), [
     '001_cloud_ai.sql', '003_private_references.sql', '005_shared_gpu.sql', '006_shared_gpu_controller_grants.sql',
     '013_contract_v12.sql',
+    '014_private_media.sql',
   ])
   assert.equal(production[0].checksum, migrationFiles()[0].checksum)
 })
@@ -306,6 +307,77 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       await repo.sweep({at,workerId:randomUUID()})
       assert.deepEqual(await repo.balance({owner:'crash'}),{available:1,reserved:0})
       assert.equal(await count("SELECT count(*) AS n FROM cloud_ai.purchase_events WHERE account_id='crash'"),1)
+    })
+    await t.test('runtime media is encrypted, readable across instances, and erased with a permanent fence', async () => {
+      const { createCloudAiRuntimeFromEnv } = require('../../netlify/lib/cloud-ai/runtime.cjs')
+      const { digest } = require('../../netlify/lib/cloud-ai/reference-storage.cjs')
+      const { wav } = require('./fixtures.cjs')
+      const key=Buffer.alloc(32,73)
+      const runtime=createCloudAiRuntimeFromEnv({...env,CLOUD_AI_MEDIA_KEY:key.toString('base64')})
+      const reader=createPostgresRepository({config,mediaKey:key,privateReferences:true})
+      repos.push(runtime,reader)
+      const accountId=await runtime.resolveAccount('auth0|encrypted-media')
+      const identity={accountId,scopes:['cloud-ai:generate']}
+      const audio=wav(), mediaHash=digest(audio), requestHash='c'.repeat(64)
+      await migrator.query(`INSERT INTO cloud_ai.consents VALUES ($1,$2,$3,'voice-cloning','verified','test',clock_timestamp()+interval '1 minute')`,
+        ['encrypted-consent',accountId,mediaHash])
+      await migrator.query('INSERT INTO cloud_ai.reference_consent_scopes VALUES($1,$2)', ['encrypted-consent',requestHash])
+      const grant=await runtime.handleCloudAi({httpMethod:'POST',path:'/cloud-ai/references',
+        body:JSON.stringify({consentId:'encrypted-consent',sha256:mediaHash,requestDigest:requestHash})},identity)
+      assert.equal(grant.statusCode,200,grant.body)
+      const {referenceId}=JSON.parse(grant.body)
+      const uploadPath=`/cloud-ai/references/${referenceId}`
+      const u=(await admin.query('SELECT write_id,expires_at FROM cloud_ai.reference_uploads WHERE reference_id=$1',[referenceId])).rows[0]
+      const target={referenceId,owner:accountId,writeId:u.write_id,objectKey:`tmp/references/${referenceId}`}
+      const stage=await runtime.handleCloudAi({httpMethod:'POST',path:uploadPath,
+        body:audio.toString('base64'),isBase64Encoded:true},identity)
+      assert.equal(stage.statusCode,200,stage.body)
+      const stored=async ()=>(await admin.query('SELECT ciphertext,fence_id FROM cloud_ai.private_media_objects WHERE object_key=$1',
+        [target.objectKey])).rows[0]
+      const {ciphertext}=await stored()
+      assert.equal(ciphertext.length,audio.length+28)
+      assert.notDeepEqual(ciphertext.subarray(12,-16),audio)
+      assert.deepEqual(await reader.privateAudio.read(target),audio)
+      await assert.rejects(reader.privateAudio.read({...target,owner:randomUUID()}),{code:'output_unavailable'})
+      await assert.rejects(reader.acknowledgeReference(target),{code:'reference_cleanup_unconfirmed'})
+      const released=await runtime.handleCloudAi({httpMethod:'DELETE',path:uploadPath},identity)
+      assert.equal(released.statusCode,200,released.body)
+      const erased=await stored()
+      assert.equal(erased.ciphertext,null)
+      assert.ok(erased.fence_id)
+      assert.equal((await admin.query('SELECT state FROM cloud_ai.reference_uploads WHERE reference_id=$1',[referenceId])).rows[0].state,'deleted')
+      await assert.rejects(reader.privateAudio.read(target),{code:'output_unavailable'})
+      await assert.rejects(reader.privateAudio.put(target,audio,{expiresAt:u.expires_at.getTime()}),{code:'storage_forbidden'})
+      const job=await runtime.handleCloudAi({httpMethod:'POST',path:'/cloud-ai/jobs',
+        body:JSON.stringify({idempotencyKey:randomUUID(),referenceId,consentId:'encrypted-consent',text:'test',refText:'test'})},identity)
+      assert.equal(job.statusCode,503)
+      assert.equal(await count(`SELECT count(*) AS n FROM cloud_ai.ledger_entries WHERE account_id='${accountId}'`),0)
+    })
+    await t.test('output bytes use the same encrypted store and expiry and erasure fences', async () => {
+      const { createBrokerOutputMedia } = require('../../netlify/lib/cloud-ai/private-audio.cjs')
+      const { wav } = require('./fixtures.cjs')
+      const reader=createPostgresRepository({config,mediaKey:Buffer.alloc(32,74),privateReferences:true})
+      repos.push(reader)
+      const media=createBrokerOutputMedia(reader.privateAudio)
+      await grant('synthetic-output-credit','synthetic-output')
+      const outputJob=await repo.admit(await admission('synthetic-output','synthetic-output-job'))
+      const workerId=randomUUID()
+      const running=await repo.claim({id:outputJob.id,workerId,policy,at})
+      assert.equal(await repo.markDispatch({id:outputJob.id,executionId:running.executionId,workerId,at}),true)
+      assert.equal(await repo.complete({id:outputJob.id,at,ack:{
+        executionId:running.executionId,terminal:true,durable:true,fenced:true,
+      }}),true)
+      const write=await repo.beginWrite({id:outputJob.id,policy,at})
+      const target={owner:'synthetic-output',writeId:write.id,objectKey:write.objectKey}
+      const expiresAt=Date.now()+1000
+      const audio=wav()
+      assert.equal((await media.putOutput(outputJob.id,audio,expiresAt,target)).durable,true)
+      assert.deepEqual(await media.readOutput(outputJob.id,target),audio)
+      await new Promise(done=>setTimeout(done,Math.max(0,expiresAt-Date.now()+25)))
+      await assert.rejects(media.readOutput(outputJob.id,target),{code:'output_unavailable'})
+      await media.deleteOutput(outputJob.id,target)
+      assert.equal(await count(`SELECT count(*) AS n FROM cloud_ai.private_media_objects WHERE write_id='${write.id}'
+        AND ciphertext IS NULL AND fence_id IS NOT NULL`),1)
     })
   } catch (error) {
     primary = error
