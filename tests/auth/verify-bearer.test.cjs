@@ -20,12 +20,12 @@ function makeKey(kid, modulusLength = 2048) {
 const key = makeKey('current')
 const nextKey = makeKey('next')
 const weakKey = makeKey('weak', 1024)
-const encodeJson = value => Buffer.from(JSON.stringify(value)).toString('base64url')
+const encode = value => Buffer.from(value).toString('base64url')
 
-function makeToken({ claims, header, signingKey = key, signer } = {}) {
+function makeToken({ claims, header, payloadJson, headerJson, signingKey = key, signer } = {}) {
   const payload = { iss: issuer, aud: audience, sub: subject, iat: timeSec, exp: timeSec + 300, ...claims }
   const joseHeader = { alg: 'RS256', kid: signingKey.jwk.kid, typ: 'JWT', ...header }
-  const input = `${encodeJson(joseHeader)}.${encodeJson(payload)}`
+  const input = `${encode(headerJson ?? JSON.stringify(joseHeader))}.${encode(payloadJson ?? JSON.stringify(payload))}`
   const data = Buffer.from(input)
   const signature = signer ? signer(data) : sign('RSA-SHA256', data, signingKey.privateKey)
   return `${input}.${signature.toString('base64url')}`
@@ -65,7 +65,7 @@ function unavailable(error) {
     error.code === 'cloud_unavailable' && error.message === 'cloud_unavailable'
 }
 
-test('verifies an RS256 token and resolves its subject, merging and deduplicating scopes', async () => {
+test('verifies an RS256 token and resolves its subject with scopes from the scope claim alone', async () => {
   const auth = setup({}, async sub => {
     assert.equal(sub, subject)
     return accountId
@@ -73,7 +73,7 @@ test('verifies an RS256 token and resolves its subject, merging and deduplicatin
   const token = makeToken({
     claims: {
       aud: ['urn:another-api', audience],
-      scope: ' balance:read  cloud-ai:generate ',
+      scope: ' balance:read  cloud-ai:generate balance:read ',
       permissions: ['cloud-ai:generate', 'consents:write', '', 42, null],
     },
     header: { typ: 'at+jwt' },
@@ -81,18 +81,24 @@ test('verifies an RS256 token and resolves its subject, merging and deduplicatin
   assert.deepEqual(await auth.verifyToken(token), {
     accountId,
     subject,
-    scopes: ['balance:read', 'cloud-ai:generate', 'consents:write'],
+    scopes: ['balance:read', 'cloud-ai:generate'],
     expiresAt: (timeSec + 300) * 1000,
   })
-  assert.equal((await auth.verifyToken(makeToken({ header: { typ: undefined } }))).accountId, accountId)
-  assert.deepEqual(auth.counters, { fetch: 1, resolve: 2 })
+  for (const scope of [undefined, '', ['balance:read']]) {
+    const permissionOnly = makeToken({ claims: { scope, permissions: ['consents:write'] }, header: { typ: undefined } })
+    const identity = await auth.verifyToken(permissionOnly)
+    assert.equal(identity.accountId, accountId)
+    assert.deepEqual(identity.scopes, [])
+  }
+  assert.deepEqual(auth.counters, { fetch: 1, resolve: 4 })
 })
 
 test('enforces the NumericDate and lifetime boundaries with clock skew', async () => {
   const auth = setup()
-  await auth.verifyToken(makeToken({ claims: { iat: timeSec + 60, nbf: timeSec + 60, exp: timeSec + 960 } }))
-  await auth.verifyToken(makeToken({ claims: { iat: timeSec - 900, exp: timeSec - 59 } }))
-  await assert.rejects(auth.verifyToken(makeToken({ claims: { iat: timeSec - 900, exp: timeSec - 60 } })),
+  await auth.verifyToken(makeToken({ claims: { iat: timeSec + 30, nbf: timeSec + 30, exp: timeSec + 930 } }))
+  await auth.verifyToken(makeToken({ claims: { nbf: timeSec + 30, exp: timeSec + 30 } }))
+  await auth.verifyToken(makeToken({ claims: { iat: timeSec - 900, exp: timeSec - 29 } }))
+  await assert.rejects(auth.verifyToken(makeToken({ claims: { iat: timeSec - 900, exp: timeSec - 30 } })),
     authError('token_expired'))
 
   const strict = setup({ clockSkewSec: 0, maxLifetimeSec: 120 })
@@ -102,17 +108,19 @@ test('enforces the NumericDate and lifetime boundaries with clock skew', async (
 })
 
 for (const [name, claims] of Object.entries({
-  'future nbf': { nbf: timeSec + 61 },
-  'future iat': { iat: timeSec + 61 },
+  'future nbf': { nbf: timeSec + 31 },
+  'future iat': { iat: timeSec + 31 },
   'lifetime over 15 minutes': { exp: timeSec + 901 },
   'wrong issuer': { iss: issuer.slice(0, -1) },
   'wrong audience string': { aud: 'urn:another-api' },
   'wrong audience array': { aud: ['urn:another-api'] },
+  'mixed-type audience array': { aud: [audience, 42] },
   'missing expiry': { exp: undefined },
   'nonnumeric expiry': { exp: String(timeSec + 300) },
   'missing issued-at time': { iat: undefined },
   'expiry before issuance': { exp: timeSec - 1 },
   'invalid nbf': { nbf: null },
+  'nbf after expiry': { nbf: timeSec + 20, exp: timeSec + 19 },
   'empty subject': { sub: '' },
   'overlong subject': { sub: 's'.repeat(256) },
 })) {
@@ -143,6 +151,26 @@ test('rejects prohibited JOSE fields, missing kid and unsupported typ before loa
   ]
   for (const header of headers) await assert.rejects(auth.verifyToken(makeToken({ header })), authError())
   assert.deepEqual(auth.counters, { fetch: 0, resolve: 0 })
+})
+
+test('rejects duplicate top-level JOSE header members, including escaped equivalents', async () => {
+  const auth = setup()
+  const headerJson = `{"alg":"RS256","kid":"${key.jwk.kid}","k\\u0069d":"${key.jwk.kid}"}`
+  await assert.rejects(auth.verifyToken(makeToken({ headerJson })), authError())
+  assert.deepEqual(auth.counters, { fetch: 0, resolve: 0 })
+})
+
+test('rejects duplicate top-level payload members and accepts nested objects and string punctuation', async () => {
+  const auth = setup()
+  const claims = { iss: issuer, aud: audience, sub: subject, iat: timeSec, exp: timeSec + 300 }
+  const prefix = JSON.stringify(claims).slice(0, -1)
+  const duplicate = `${prefix}, "scope":"read", "scope":"write"}`
+  const extra = JSON.stringify('value with ":{[\\]}')
+  const nested = `${prefix}, "extra":[{"same":true,"same":false}, ${extra}]}`
+
+  await assert.rejects(auth.verifyToken(makeToken({ payloadJson: duplicate })), authError())
+  assert.equal(auth.counters.resolve, 0)
+  assert.equal((await auth.verifyToken(makeToken({ payloadJson: nested }))).accountId, accountId)
 })
 
 test('rejects RS256 signatures from the wrong key', async () => {
@@ -204,16 +232,71 @@ test('coalesces initial requests and refreshes cached keys at the ten-minute TTL
   assert.equal(auth.counters.fetch, 2)
 })
 
-test('covers JWKS failures on initial loads and forced refreshes without exposing details', async () => {
+test('coalesces a failed initial JWKS fetch and retries five seconds after failure', async () => {
   const token = makeToken()
   const auth = setup({ fetchJwks: async call => {
     if (call === 2) return { keys: [key.jwk] }
+    auth.advance(2_000)
     throw new Error(token)
   } })
+  await Promise.all([
+    assert.rejects(auth.verifyToken(token), unavailable),
+    assert.rejects(auth.verifyToken(token), unavailable),
+  ])
+  auth.advance(4_999)
   await assert.rejects(auth.verifyToken(token), unavailable)
+  assert.deepEqual(auth.counters, { fetch: 1, resolve: 0 })
+  auth.advance(1)
   await auth.verifyToken(token)
-  await assert.rejects(auth.verifyToken(makeToken({ header: { kid: 'unknown' } })), unavailable)
-  assert.deepEqual(auth.counters, { fetch: 3, resolve: 1 })
+  assert.deepEqual(auth.counters, { fetch: 2, resolve: 1 })
+})
+
+test('uses fresh cached keys during a failed forced refresh and backs off for unknown kids', async () => {
+  const auth = setup({ fetchJwks: async call => {
+    if (call === 1) return { keys: [key.jwk] }
+    if (call === 2) throw new Error('key service unavailable')
+    return { keys: [nextKey.jwk] }
+  } })
+  const token = makeToken()
+  const rotated = makeToken({ signingKey: nextKey })
+  await auth.verifyToken(token)
+  await assert.rejects(auth.verifyToken(rotated), unavailable)
+  auth.advance(4_999)
+  await assert.rejects(auth.verifyToken(rotated), unavailable)
+  await auth.verifyToken(token)
+  assert.deepEqual(auth.counters, { fetch: 2, resolve: 2 })
+  auth.advance(1)
+  await auth.verifyToken(rotated)
+  await assert.rejects(auth.verifyToken(token), authError())
+  assert.deepEqual(auth.counters, { fetch: 3, resolve: 3 })
+})
+
+test('uses stale JWKS keys after refresh failure for at most one hour past the original TTL', async () => {
+  const auth = setup({ fetchJwks: async call => {
+    if (call === 1) return { keys: [key.jwk] }
+    if (call === 4) return { keys: [nextKey.jwk] }
+    throw new Error('key service unavailable')
+  } })
+  const token = makeToken({ claims: { exp: timeSec + 900 } })
+  const rotated = makeToken({ signingKey: nextKey, claims: { exp: timeSec + 900 } })
+  await auth.verifyToken(token)
+  auth.advance(600_000)
+  await Promise.all([auth.verifyToken(token), assert.rejects(auth.verifyToken(rotated), unavailable)])
+  auth.advance(4_999)
+  await auth.verifyToken(token)
+  await assert.rejects(auth.verifyToken(rotated), unavailable)
+  assert.deepEqual(auth.counters, { fetch: 2, resolve: 3 })
+
+  auth.advance(3_595_000)
+  const claims = { iat: timeSec + 4_199, exp: timeSec + 4_499 }
+  const stale = makeToken({ claims })
+  await auth.verifyToken(stale)
+  auth.advance(1)
+  await assert.rejects(auth.verifyToken(stale), unavailable)
+  assert.deepEqual(auth.counters, { fetch: 3, resolve: 4 })
+  auth.advance(4_999)
+  await auth.verifyToken(makeToken({ claims, signingKey: nextKey }))
+  assert.deepEqual(auth.counters, { fetch: 4, resolve: 5 })
 })
 
 test('rejects missing, garbled, duplicate or oversized Authorization headers and tokens', async () => {

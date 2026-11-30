@@ -6,6 +6,8 @@ const MAX_HEADER_BYTES = 8 * 1024
 const MAX_TOKEN_LENGTH = 4096
 const JWKS_TTL_MS = 10 * 60 * 1000
 const JWKS_REFRESH_COOLDOWN_MS = 30 * 1000
+const JWKS_FAILURE_BACKOFF_MS = 5_000
+const JWKS_STALE_IF_ERROR_MS = 60 * 60 * 1000
 const FORBIDDEN_HEADERS = ['jku', 'x5u', 'jwk', 'x5c', 'crit']
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const utf8 = new TextDecoder('utf-8', { fatal: true })
@@ -28,10 +30,22 @@ class AuthUnavailableError extends Error {
   }
 }
 
-function bearerParts(headers) {
-  const authorization = Object.entries(headers ?? {}).filter(([name]) => name.toLowerCase() === 'authorization')
-  const value = authorization[0]?.[1]
+function authorizationValues(headers) {
+  return Object.entries(headers ?? {})
+    .filter(([name]) => name.toLowerCase() === 'authorization')
+    .map(([, value]) => value)
+}
+
+function bearerParts(headers, multiValueHeaders) {
+  const authorization = authorizationValues(headers)
+  const [value] = authorization
   if (authorization.length !== 1 || typeof value !== 'string' || Buffer.byteLength(value) > MAX_HEADER_BYTES) {
+    throw new AuthError()
+  }
+  const multiAuthorization = authorizationValues(multiValueHeaders)
+  const [values] = multiAuthorization
+  if (multiAuthorization.length &&
+      (multiAuthorization.length !== 1 || !Array.isArray(values) || values.length !== 1 || values[0] !== value)) {
     throw new AuthError()
   }
 
@@ -48,8 +62,19 @@ function decodeSegment(segment) {
 
 function parseObject(segment) {
   try {
-    const value = JSON.parse(utf8.decode(decodeSegment(segment)))
-    if (value && typeof value === 'object' && !Array.isArray(value)) return value
+    const source = utf8.decode(decodeSegment(segment))
+    const value = JSON.parse(source)
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      // Each member in validated JSON has one colon. Skip strings and nested values.
+      let depth = 0
+      let memberCount = 0
+      for (const [token] of source.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\]:]/g)) {
+        if (token === '{' || token === '[') depth++
+        if (token === '}' || token === ']') depth--
+        if (token === ':' && depth === 1) memberCount++
+      }
+      if (memberCount === Object.keys(value).length) return value
+    }
   } catch {
     // Decoder errors can contain portions of the input.
   }
@@ -77,10 +102,11 @@ function importSigningKey(jwk) {
 
 // now returns milliseconds since the Unix epoch. JWT NumericDates are in seconds.
 function createVerifyBearer({ issuer, audience, jwksUrl, fetchJwks = requestJwks, now = Date.now,
-  clockSkewSec = 60, maxLifetimeSec = 900 }) {
+  clockSkewSec = 30, maxLifetimeSec = 900 }) {
   let keys = new Map()
   let keysExpireAt = -Infinity
   let nextForcedRefresh = -Infinity
+  let retryJwksAt = -Infinity
   let inFlight
 
   async function loadKeys() {
@@ -94,30 +120,41 @@ function createVerifyBearer({ issuer, audience, jwksUrl, fetchJwks = requestJwks
       }
       keys = updated
       keysExpireAt = now() + JWKS_TTL_MS
+      retryJwksAt = -Infinity
     } catch {
+      retryJwksAt = now() + JWKS_FAILURE_BACKOFF_MS
+      nextForcedRefresh = retryJwksAt
       throw new AuthUnavailableError()
     }
   }
 
-  function refreshKeys() {
-    inFlight ??= loadKeys().finally(() => { inFlight = undefined })
+  function refreshKeys(force = false) {
+    const at = now()
+    if (at < retryJwksAt) throw new AuthUnavailableError()
+    if (inFlight) return inFlight
+    if (force && at < nextForcedRefresh) return
+    if (force) nextForcedRefresh = at + JWKS_REFRESH_COOLDOWN_MS
+    inFlight = loadKeys().finally(() => { inFlight = undefined })
     return inFlight
   }
 
   async function findKey(kid) {
-    if (now() >= keysExpireAt) await refreshKeys()
-    if (keys.has(kid)) return keys.get(kid)
-    if (inFlight) {
-      await inFlight
-    } else if (now() >= nextForcedRefresh) {
-      nextForcedRefresh = now() + JWKS_REFRESH_COOLDOWN_MS
-      await refreshKeys()
+    const at = now()
+    try {
+      if (at >= keysExpireAt) await refreshKeys()
+      if (!keys.has(kid)) await refreshKeys(true)
+      const key = keys.get(kid)
+      if (!key && now() < retryJwksAt) throw new AuthUnavailableError()
+      return key
+    } catch (error) {
+      const key = keys.get(kid)
+      if (key && now() < keysExpireAt + JWKS_STALE_IF_ERROR_MS) return key
+      throw error
     }
-    return keys.get(kid)
   }
 
-  return async function verifyBearer(headers, { resolveAccount }) {
-    const [protectedHeader, payload, signature] = bearerParts(headers)
+  return async function verifyBearer(headers, { resolveAccount, multiValueHeaders }) {
+    const [protectedHeader, payload, signature] = bearerParts(headers, multiValueHeaders)
     const header = parseObject(protectedHeader)
     if (header.alg !== 'RS256' || (header.typ !== undefined && header.typ !== 'JWT' && header.typ !== 'at+jwt') ||
         typeof header.kid !== 'string' || !header.kid || FORBIDDEN_HEADERS.some(name => Object.hasOwn(header, name))) {
@@ -130,22 +167,19 @@ function createVerifyBearer({ issuer, audience, jwksUrl, fetchJwks = requestJwks
       throw new AuthError()
     }
 
-    const { iss, aud, exp, iat, nbf, sub, scope, permissions } = parseObject(payload)
+    const { iss, aud, exp, iat, nbf, sub, scope } = parseObject(payload)
     const at = now() / 1000
-    const audienceMatches = aud === audience || (Array.isArray(aud) && aud.includes(audience))
+    const audienceMatches = typeof aud === 'string' ? aud === audience :
+      Array.isArray(aud) && aud.every(value => typeof value === 'string') && aud.includes(audience)
     if (iss !== issuer || !audienceMatches || typeof sub !== 'string' || !sub.length || sub.length > 255 ||
         !Number.isFinite(exp) || !Number.isFinite(iat) || exp <= iat || exp - iat > maxLifetimeSec ||
-        iat > at + clockSkewSec || (nbf !== undefined && (!Number.isFinite(nbf) || nbf > at + clockSkewSec))) {
+        iat > at + clockSkewSec ||
+        (nbf !== undefined && (!Number.isFinite(nbf) || nbf > exp || nbf > at + clockSkewSec))) {
       throw new AuthError()
     }
     if (exp <= at - clockSkewSec) throw new AuthError('token_expired')
 
     const scopes = new Set(typeof scope === 'string' ? scope.split(' ').filter(Boolean) : [])
-    if (Array.isArray(permissions)) {
-      for (const permission of permissions) {
-        if (typeof permission === 'string' && permission) scopes.add(permission)
-      }
-    }
 
     let accountId
     try {
