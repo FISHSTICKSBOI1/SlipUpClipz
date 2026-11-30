@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, rename, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 
-export type RecoveryEntry = { body: string; jobId?: string; cancelPending?: true }
+export type RecoveryEntry = { body?: string; jobId?: string; cancelPending?: true; cancelRetryAt?: number; uploadExpiresAt?: number }
 export type CloudRecovery = {
   read: (account: string) => Promise<RecoveryEntry | null>
   write: (account: string, entry: RecoveryEntry) => Promise<void>
@@ -20,17 +20,23 @@ const id = /^[a-zA-Z0-9_-]{1,100}$/
 function validate(input: unknown): RecoveryEntry {
   if (!input || typeof input !== 'object') throw new Error('Invalid recovery entry')
   const value = input as RecoveryEntry
-  if (typeof value.body !== 'string' || Buffer.byteLength(value.body) > 4096
+  if ((value.body === undefined ? !value.jobId : typeof value.body !== 'string' || Buffer.byteLength(value.body) > 4096)
     || (value.jobId !== undefined && (typeof value.jobId !== 'string' || !id.test(value.jobId)))
-    || (value.cancelPending !== undefined && (value.cancelPending !== true || !value.jobId))) {
+    || (value.cancelPending !== undefined && (value.cancelPending !== true || !value.jobId))
+    || (value.cancelRetryAt !== undefined && (!value.cancelPending || !Number.isSafeInteger(value.cancelRetryAt) || value.cancelRetryAt <= 0))
+    || (value.uploadExpiresAt !== undefined && (!value.body || !Number.isSafeInteger(value.uploadExpiresAt) || value.uploadExpiresAt <= 0))) {
     throw new Error('Invalid recovery entry')
   }
-  const { idempotencyKey, referenceId, consentId, text, refText } = JSON.parse(value.body)
-  if ([idempotencyKey, referenceId, consentId].some(key => typeof key !== 'string' || !id.test(key))
-    || typeof text !== 'string' || !text.trim() || text.length > 500
-    || typeof refText !== 'string' || !refText.trim() || refText.length > 300
-    || Object.keys(JSON.parse(value.body)).length !== 5) throw new Error('Invalid recovery request')
-  return { body: value.body, jobId: value.jobId, cancelPending: value.cancelPending }
+  if (value.body !== undefined) {
+    const request = JSON.parse(value.body)
+    const { idempotencyKey, referenceId, consentId, text, refText } = request
+    if ([idempotencyKey, referenceId, consentId].some(key => typeof key !== 'string' || !id.test(key))
+      || typeof text !== 'string' || !text.trim() || text.length > 500
+      || typeof refText !== 'string' || !refText.trim() || refText.length > 300
+      || Object.keys(request).length !== 5) throw new Error('Invalid recovery request')
+  }
+  return { body: value.body, jobId: value.jobId, cancelPending: value.cancelPending,
+    cancelRetryAt: value.cancelRetryAt, uploadExpiresAt: value.uploadExpiresAt }
 }
 
 /**
@@ -89,7 +95,6 @@ export function createCloudRecovery(directory: string, encryption: Encryption): 
       }
     },
     async clear(account) {
-      checkEncryption()
       await unlink(filename(account)).catch(error => {
         if (error.code !== 'ENOENT') throw error
       })

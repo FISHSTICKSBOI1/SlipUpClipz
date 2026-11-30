@@ -1,0 +1,52 @@
+:root {
+  color-scheme: dark;
+  font: 15px/1.5 'Segoe UI', system-ui, sans-serif;
+  color: #e5e9f5;
+  background: #090b12;
+  accent-color: #a994ff;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+main { max-width: 720px; margin: auto; padding: 24px; }
+h1, h2, p { margin: 0; }
+h1 { font-size: 25px; }
+h2 { font-size: 19px; }
+header, nav, .account, .actions, .reference { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+header { justify-content: space-between; margin-bottom: 16px; }
+nav { gap: 2px; padding: 3px; background: #15182a; border-radius: 10px; }
+nav button { border-color: transparent; background: transparent; }
+nav span { padding: 5px 12px; border-radius: 7px; background: #34265f; }
+section, form, details { margin-bottom: 13px; padding: 16px; border: 1px solid #2b324a; border-radius: 12px; background: #121626; }
+section p { margin-bottom: 10px; }
+.account > div { margin-right: auto; }
+.account p { margin: 0; color: #aeb8d2; }
+.account .placeholder { width: 100%; margin-top: 4px; color: #f4cd80; }
+.error { color: #fecaca; background: #341d29; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+button, a[download] {
+  padding: 5px 11px;
+  border: 1px solid #465476;
+  border-radius: 7px;
+  background: #222b43;
+  color: #f0f2ff;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+}
+button:hover:not(:disabled), a[download]:hover { background: #303b58; }
+button:disabled { opacity: .53; cursor: default; }
+:focus-visible { outline: 2px solid #c8b6ff; outline-offset: 2px; }
+form { display: grid; gap: 10px; }
+form button, form label { justify-self: start; }
+#consent-text { white-space: pre-wrap; }
+.attestation { display: flex; align-items: flex-start; gap: 8px; }
+.attestation input { margin: 5px 0 0; flex: none; }
+.hint, #reference-name { color: #aeb8d2; font-size: 13px; overflow-wrap: anywhere; }
+textarea { width: 100%; resize: vertical; padding: 8px; border: 1px solid #465476; border-radius: 7px; background: #090b12; color: inherit; font: inherit; }
+#submit, #sign-in { background: #5d3abb; border-color: #9778ec; }
+#job h2 { margin-bottom: 5px; }
+audio { display: block; width: 100%; margin: 12px 0; }
+a[download] { display: inline-block; }
+summary { cursor: pointer; }
+details .actions, #deletion { margin-top: 12px; }
