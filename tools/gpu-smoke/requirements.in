@@ -1,0 +1,9 @@
+# Resolve and hash-lock on Linux x86-64 Python 3.11 before rental.
+# Use reviewed official CUDA 12.6 wheels for this matched pair.
+torch==2.11.0+cu126
+torchaudio==2.11.0+cu126
+qwen-tts==0.1.1
+transformers==4.57.3
+accelerate==1.12.0
+numpy==2.4.6
+soundfile==0.14.0

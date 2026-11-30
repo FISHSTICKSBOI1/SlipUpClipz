@@ -1,11 +1,20 @@
 node_modules
 ai/logs/
+ai/.venv/
+ai/outputs/
+__pycache__/
 dist
 dist-electron
 *.local
 release/
 release-msix/
 release-build/
+release-local-test/
+release-rc/
+release-rc2/
+release-rc3/
+release-store-1.0.6.0/
+release-v0.1.6/
 dist-website/
 *.pfx
 *.cer
@@ -15,3 +24,8 @@ dist-website/
 # Isolated website browser QA output
 test-results/
 playwright-report/
+# Local source backup, not the project tree
+/SlipUpClipz-Code/
+/SlipUpClipz-Code.zip
+# Stray file written by an asar extract; the app entry is dist-electron/main.js
+/main.js

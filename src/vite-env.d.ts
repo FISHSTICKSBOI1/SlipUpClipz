@@ -58,6 +58,7 @@ type HotkeySyncResult = {
 interface ElectronAPI {
   isElectron: boolean
   platform: NodeJS.Platform
+  distribution?: 'website' | 'microsoft-store'
   ai: {
     health: () => Promise<{ ready: boolean; message?: string }>
     transcribe: (payload: { audioWav: Uint8Array; consent: boolean }) => Promise<{ text: string; noSpeech: boolean; unclear: boolean; truncated: boolean }>

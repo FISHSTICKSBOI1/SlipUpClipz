@@ -1,0 +1,9 @@
+12:46:16 AM rcv 12:46:17 AM inst=b9a388f2 mach=c76ffa92 {"non_root":true,"purpose":"host_preflight_only","cgroup_root_writable_by_probe":false,"cgroup_v2_visible":false,"independent_execution_fencing_verified":false,"instance_compute_inventory_available":t
+12:46:16 AM rcv 12:46:17 AM inst=b9a388f2 mach=c76ffa92 {"salad_identity":{"error":"imds_fetch_failed_http_500"}}
+12:46:16 AM rcv 12:46:17 AM inst=b9a388f2 mach=c76ffa92 {"rehearsal":"forwarders_ready"}
+12:46:16 AM rcv 12:46:17 AM inst=b9a388f2 mach=c76ffa92 {"slipup_enrollment_key":"<long>","v":1,"lease":"f4a633b7-ee7b-4f21-8558-a40f1e706680"}
+12:48:31 AM rcv 12:48:32 AM inst=b9a388f2 mach=c76ffa92 {"rehearsal":"enrolled"}
+12:48:32 AM rcv 12:48:32 AM inst=b9a388f2 mach=c76ffa92 {"tls":"TLSv1.3","rehearsal":"mtls_accepted"}
+12:48:34 AM rcv 12:48:35 AM inst=b9a388f2 mach=c76ffa92 {"rehearsal":"assigned"}
+12:49:03 AM rcv 12:49:05 AM inst=b9a388f2 mach=c76ffa92 {"gen_seconds":27.597,"rehearsal":"generated","duration_s":1.92}
+12:53:24 AM rcv 12:53:25 AM inst=b9a388f2 mach=c76ffa92 {"code":"deadline","rehearsal":"job_failed"}

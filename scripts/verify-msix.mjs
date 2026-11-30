@@ -19,7 +19,8 @@ function fail(message) {
 }
 
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version
-const appxPath = path.join(root, 'release-msix', `SlipUpClipz-${version}.appx`)
+const outputDir = process.env.MSIX_OUTPUT_DIR || 'release-msix'
+const appxPath = path.join(root, outputDir, `SlipUpClipz-${version}.appx`)
 if (!existsSync(appxPath)) {
   fail(`Missing ${appxPath}. Run npm run package:msix first.`)
 }
@@ -104,6 +105,35 @@ try {
   }
   if (pin.model !== 'Qwen/Qwen3-TTS-12Hz-0.6B-Base') {
     fail(`Unexpected model pin: ${pin.model}`)
+  }
+
+  const { readdirSync, statSync } = require('node:fs')
+  const forbidden = []
+  const stack = [unpackDir]
+  while (stack.length) {
+    const dir = stack.pop()
+    for (const name of readdirSync(dir)) {
+      const full = path.join(dir, name)
+      const stat = statSync(full)
+      if (stat.isDirectory()) {
+        stack.push(full)
+        continue
+      }
+      const lower = name.toLowerCase()
+      if (
+        lower === 'python.exe' ||
+        lower.endsWith('.safetensors') ||
+        lower.endsWith('.pth') ||
+        lower.endsWith('.pt') ||
+        lower.endsWith('.onnx') ||
+        lower.includes('qwen')
+      ) {
+        forbidden.push(path.relative(unpackDir, full))
+      }
+    }
+  }
+  if (forbidden.length) {
+    fail(`Store package contains AI runtime or model files: ${forbidden.slice(0, 8).join(', ')}`)
   }
 
   console.log('[verify:msix] OK')
