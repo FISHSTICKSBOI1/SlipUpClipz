@@ -34,6 +34,7 @@
     "@netlify/blobs": "^10.7.9",
     "electron-store": "^11.0.2",
     "electron-updater": "^6.8.9",
+    "pg": "8.23.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-router-dom": "^7.6.3",
@@ -63,7 +64,13 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/pg/**",
+      "!node_modules/pg-*/**",
+      "!node_modules/pgpass/**",
+      "!node_modules/postgres-*/**",
+      "!node_modules/split2/**",
+      "!node_modules/xtend/**"
     ],
     "directories": {
       "output": "release",
