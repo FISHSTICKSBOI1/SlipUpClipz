@@ -6,7 +6,7 @@ const { isIP } = require('node:net')
 const { X509Certificate } = require('node:crypto')
 const { inspect } = require('node:util')
 const { checkServerIdentity } = require('node:tls')
-const { Client } = require('./node_modules/pg')
+const { Client } = require('pg')
 const allowed = ['HOST', 'PORT', 'NAME', 'SCHEMA', 'USER', 'PASSWORD', 'TLS', 'CA_FILE']
 class DatabaseConfigError extends Error {
   constructor(purpose, stage, category) {

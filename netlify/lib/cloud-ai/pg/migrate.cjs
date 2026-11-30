@@ -2,7 +2,7 @@
 const { readFileSync, readdirSync } = require('node:fs')
 const path = require('node:path')
 const { createHash } = require('node:crypto')
-const { Client } = require('../node_modules/pg')
+const { Client } = require('pg')
 const { loadMigrationDatabaseConfig, loadProductionDatabaseConfig } = require('../database-config.cjs')
 const directory = path.resolve(__dirname, '../../../../db/cloud-ai/migrations')
 function readMigration(version, file) {
