@@ -78,14 +78,13 @@ test('metadata-only CLI requires neither credential reads nor database connectio
   const { spawnSync } = require('node:child_process')
   const script = require.resolve('../../scripts/verify-cloud-ai-database.cjs')
   const source = `
-    const fs = require('node:fs'), path = require('node:path');
+    const fs = require('node:fs');
     const originalRead = fs.readFileSync;
     fs.readFileSync = function(file, ...args) {
       if (String(file).endsWith('.env')) throw new Error('Credential read forbidden');
       return originalRead.call(this, file, ...args);
     };
-    const { Client } = require('./netlify/lib/cloud-ai/node_modules/pg');
-    Client.prototype.connect = () => { throw new Error('Connection forbidden'); };
+    require('node:net').Socket.prototype.connect = () => { throw new Error('Connection forbidden'); };
     fs.statSync = () => ({ isFile: () => true });
     require(${JSON.stringify(script)}).main(['--check-files']).then(code => process.exitCode = code);
   `
@@ -96,22 +95,96 @@ test('metadata-only CLI requires neither credential reads nor database connectio
   assert.equal(result.stderr, '')
 })
 
-test('server database modules and driver are absent from client import graphs and root dependencies', () => {
+test('client imports and Electron packaging exclude the server database while root pg uses the server pin', async () => {
   const { readdirSync, readFileSync } = require('node:fs')
   const path = require('node:path')
+  const ts = require('typescript')
   const root = path.resolve(__dirname, '../..')
-  function inspect(dir) {
-    for (const item of readdirSync(dir, { withFileTypes: true })) {
-      const file = path.join(dir, item.name)
-      if (item.isDirectory()) inspect(file)
-      else if (/\.(?:ts|tsx|js|cjs|mjs)$/.test(file)) {
-        assert.doesNotMatch(readFileSync(file, 'utf8'), /database-(?:config|verify)|(?:require\(|from\s*)['"]pg['"]/, file)
+  const pg = require(require.resolve('pg', { paths: [root, path.join(root, 'netlify/lib/cloud-ai')] }))
+  assert.equal(require('./pg-driver.cjs'), pg)
+  assert.equal(require('../../tools/desktop-cloud-preview/pg-driver.cjs'), pg)
+  const readJson = relative => JSON.parse(readFileSync(path.join(root, relative), 'utf8'))
+  const serverPin = readJson('netlify/lib/cloud-ai/package.json').dependencies.pg
+  const lock = readJson('netlify/lib/cloud-ai/package-lock.json')
+  assert.equal(serverPin, '8.23.1')
+  assert.equal(lock.packages[''].dependencies.pg, serverPin)
+  assert.equal(lock.packages['node_modules/pg'].version, serverPin)
+  const pkg = readJson('package.json')
+  for (const group of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
+    const declared = pkg[group]?.pg
+    if (declared !== undefined) assert.equal(declared, serverPin, `package.json ${group}.pg`)
+  }
+
+  const config = path.join(root, 'tsconfig.app.json')
+  const { options } = ts.getParsedCommandLineOfConfigFile(config, {}, ts.sys)
+  const cache = ts.createModuleResolutionCache(root, ts.sys.useCaseSensitiveFileNames ? s => s : s => s.toLowerCase(), options)
+  const sourceFile = /\.(?:[cm]?[jt]s|[jt]sx)$/
+  const directDatabaseImport = /database-(?:config|verify)|(?:require\(|from\s*)['"]pg['"]/
+  const visited = new Set()
+  function walk(file) {
+    if (visited.has(file)) return
+    visited.add(file)
+    const source = readFileSync(file, 'utf8')
+    assert.doesNotMatch(source, directDatabaseImport, file)
+    for (const { fileName: specifier } of ts.preProcessFile(source, true, true).importedFiles) {
+      const imported = specifier.replaceAll('\\', '/')
+      const resolved = ts.resolveModuleName(specifier, file, options, ts.sys, cache).resolvedModule?.resolvedFileName
+      for (const target of [imported, resolved?.replaceAll('\\', '/') ?? '']) {
+        assert.doesNotMatch(target, /(?:^|\/)pg-driver(?:\.cjs)?$/, file)
+        assert.doesNotMatch(target, /^(?:pg|pg-pool|pg-native)(?:\/|$)|(?:^|\/)node_modules\/(?:@types\/)?pg(?:\/|$)/, file)
+        assert.doesNotMatch(target, /(?:^|\/)netlify\/lib\/cloud-ai\/(?:pg(?:\/|$)|database-[^/]+|runtime(?:\.|$))/, file)
       }
+      if (!resolved || !sourceFile.test(resolved)) continue
+      const relative = path.relative(root, resolved).replaceAll('\\', '/')
+      if (!relative.startsWith('../') && !path.isAbsolute(relative) && !relative.split('/').includes('node_modules'))
+        walk(resolved)
     }
   }
-  for (const dir of ['src', 'electron', 'website/src', 'netlify/functions']) inspect(path.join(root, dir))
+  function inspect(dir, inspectFile) {
+    for (const item of readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, item.name)
+      if (item.isDirectory()) inspect(file, inspectFile)
+      else if (sourceFile.test(file)) inspectFile(file)
+    }
+  }
+  for (const dir of ['src', 'electron', 'website/src']) inspect(path.join(root, dir), walk)
+  inspect(path.join(root, 'netlify/functions'), file => assert.doesNotMatch(readFileSync(file, 'utf8'), directDatabaseImport, file))
   assert.doesNotMatch(readFileSync(path.join(root, 'vite.config.ts'), 'utf8'), /database-(?:config|verify)/)
-  const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
-  assert.equal(pkg.dependencies.pg, undefined)
-  assert.equal(pkg.devDependencies.pg, undefined)
+
+  const { getConfig } = require('app-builder-lib/out/util/config/config')
+  const { getFileMatchers, getMainFileMatchers, getNodeModuleFileMatcher } = require('app-builder-lib/out/fileMatcher')
+  const build = await getConfig(root)
+  const output = path.resolve(root, build.directories?.output ?? 'dist')
+  const packager = { projectDir: root, config: build, buildResourcesDir: build.directories?.buildResources ?? 'build',
+    debugLogger: { isEnabled: false } }
+  const expand = value => value
+  const contains = (dir, file) => file === dir || file.startsWith(dir + path.sep)
+  const forbidden = ['netlify/lib/cloud-ai', 'node_modules/pg'].map(dir => path.resolve(root, dir))
+  const rootLock = readJson('package-lock.json')
+  const shipsPg = ['dependencies', 'optionalDependencies', 'peerDependencies'].some(group => pkg[group]?.pg !== undefined) ||
+    Object.entries(rootLock.packages).some(([name, entry]) => /(?:^|\/)node_modules\/pg$/.test(name) && !entry.dev)
+
+  for (const platform of [build.win ?? {}, build.mac ?? {}, build.linux ?? {}]) {
+    const matchers = getMainFileMatchers(root, output, expand, platform, { info: packager }, output, false)
+    for (const key of ['extraFiles', 'extraResources']) {
+      matchers.push(...getFileMatchers(build, key, output, {
+        macroExpander: expand, customBuildOptions: platform, globalOutDir: output, defaultSrc: root,
+      }) ?? [])
+    }
+    for (const matcher of matchers) {
+      for (const target of forbidden) {
+        assert.equal(contains(target, matcher.from), false, `Electron fileset starts in ${matcher.from}`)
+        if (contains(matcher.from, target))
+          assert.equal(matcher.createFilter()(target, { isDirectory: () => true }), false, `Electron includes ${target}`)
+      }
+    }
+    if (shipsPg) {
+      // Electron Builder copies production dependencies separately from the app files allowlist.
+      const deps = getNodeModuleFileMatcher(root, output, expand, platform, packager)
+      const moduleFile = path.join('node_modules', 'pg', 'package.json')
+      assert.equal(deps.isEmpty() || deps.createFilter()(path.join(root, moduleFile), {
+        isDirectory: () => false, moduleFullFilePath: moduleFile,
+      }), false, 'Electron production dependencies include pg')
+    }
+  }
 })

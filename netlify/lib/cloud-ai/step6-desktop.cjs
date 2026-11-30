@@ -3,7 +3,7 @@
 const { randomBytes, timingSafeEqual } = require('node:crypto')
 const { writeFileSync, unlinkSync, rmSync } = require('node:fs')
 const { join } = require('node:path')
-const { Pool } = require('./node_modules/pg')
+const { Pool } = require('pg')
 const { createCloudService } = require('./service.cjs')
 const { CloudError, ACTIVE } = require('./domain.cjs')
 const { listenPilotDesktop } = require('./pilot-loopback.cjs')

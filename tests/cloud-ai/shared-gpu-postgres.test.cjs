@@ -14,7 +14,7 @@ const { createRequire } = require('node:module')
 const bin = process.env.SLIPUP_CLOUD_TEST_PG_BIN
 test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps consent and settlement fenced',
   { skip: !bin, timeout: 90000 }, async t => {
-    const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+    const { Client, Pool } = require('./pg-driver.cjs')
     const { createPostgresRepository } = require('../../netlify/lib/cloud-ai/pg/repository.cjs')
     const { createCloudService } = require('../../netlify/lib/cloud-ai/service.cjs')
     const { requestDigest } = require('../../netlify/lib/cloud-ai/references.cjs')
