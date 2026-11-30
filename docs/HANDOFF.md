@@ -1688,3 +1688,10 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Evidence:** `%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step6-attempt4-SUCCESS\` (transcript, run evidence/receipt, enrollment timing, settlement receipt, verified WAV, connector logs/heartbeat/observer).
 - **Attempt-3 conclusion:** live `/complete` takes ~1.3 s, so the attempt-3 timeout was most likely tunnel loss (connector and window vanished; launcher killed before its cleanup ran — its connector yml was left behind).
 - **Next exact action:** owner decides the next production track; no GPU run and no Step 7 until then. See `_slipup/handoffs/01-cloud-ai.md`.
+
+## Step 7C/7D — production contract and PostgreSQL (2026-11-29) — `c445c31f`
+
+- **7C:** 00 assigned ownership and published `C:/Users/FISHS/Projects/_slipup/contracts/cloud-ai.md` (now v1.2): 01 owns handlers, ledger, consent enforcement, retention, deletion API; 05 owns Auth0, `verifyBearer`, `netlify/functions/cloud-ai-*` entrypoints, env, Postgres provisioning and legal pages; 04 owns entitlement and calls `grantCredits`; 03 owns the desktop client (Auth0 PKCE, ≤15 min tokens). Salad support inquiry is owner-managed (see `_slipup/handoffs/01-cloud-ai.md`).
+- **7D (Codex; Claude reviewed, one correction round):** production roles bootstrap, migration runner (role checks, advisory lock, plan mode, checksums), migration 013, verify-full/pooler-safe runtime config, `grantCredits`/`reverseGrant` with exactly-once and order-independent netting, `resolveAccount`, `handleCloudAi`, provider capability port, runbook `docs/CLOUD_AI_PRODUCTION_DB.md`.
+- **Claude verification (local disposable PostgreSQL 17 only):** production-db **11/11**; `npm run test:cloud` **406/406, 0 skipped**; `tsc -b` clean; packaged smoke PASS. No live DB, deploy, GPU or real audio.
+- **Owner decisions pending:** Postgres provider (Neon proposed), credit SKUs/amounts, Pro allowance, partial refunds, debt vs clamp, retention and rate-limit values.
