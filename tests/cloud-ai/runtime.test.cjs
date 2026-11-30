@@ -17,8 +17,12 @@ const job = { httpMethod: 'POST', path: '/cloud-ai/jobs', body: JSON.stringify({
   idempotencyKey: randomUUID(), referenceId: randomUUID(), consentId: randomUUID(), text: 'test', refText: 'test',
 }) }
 
-test('runtime is lazy and unavailable job and capacity requests issue zero database operations', async t => {
-  const connections = t.mock.method(Pool.prototype, 'connect', () => assert.fail('unexpected database connection'))
+test('runtime is lazy and checks only consent revocation before rejecting an unavailable job', async t => {
+  const queries = []
+  const connections = t.mock.method(Pool.prototype, 'connect', async () => ({
+    async query(sql) { queries.push(sql); return { rows: [] } },
+    release() {},
+  }))
   const reads = []
   const env = new Proxy(config, { get(values, key) {
     reads.push(key)
@@ -28,12 +32,18 @@ test('runtime is lazy and unavailable job and capacity requests issue zero datab
   t.after(() => runtime.close())
   assert.deepEqual(reads, [])
   assert.equal(connections.mock.callCount(), 0)
-  for (const event of [job, { httpMethod: 'GET', path: '/cloud-ai/capacity' }, { httpMethod: 'POST', path: '/cloud-ai/capacity' }]) {
+  for (const event of [{ httpMethod: 'GET', path: '/cloud-ai/capacity' }, { httpMethod: 'POST', path: '/cloud-ai/capacity' }]) {
     const response = await runtime.handleCloudAi(event, identity)
     assert.equal(response.statusCode, 503)
     assert.deepEqual(JSON.parse(response.body), { error: 'capacity_unavailable' })
   }
   assert.equal(connections.mock.callCount(), 0)
+  const response = await runtime.handleCloudAi(job, identity)
+  assert.equal(response.statusCode,503)
+  assert.deepEqual(JSON.parse(response.body),{error:'capacity_unavailable'})
+  assert.equal(connections.mock.callCount(),1)
+  assert.equal(queries.length,4)
+  assert.match(queries[2],/^SELECT 1 FROM cloud_ai.consents/)
   assert.equal(reads.filter(key => key === 'CLOUD_AI_MEDIA_KEY').length, 1)
   assert.equal(reads.includes('CLOUD_AI_ENABLED'), false)
   assert.equal(runtime.close(), runtime.close())
@@ -65,7 +75,7 @@ test('runtime graph loads no Salad, pilot, or local-only broker modules', () => 
     const assert=require('node:assert/strict')
     const {createCloudAiRuntimeFromEnv}=require(${JSON.stringify(runtimePath)})
     const runtime=createCloudAiRuntimeFromEnv(${JSON.stringify(config)})
-    runtime.handleCloudAi(${JSON.stringify(job)},${JSON.stringify(identity)}).then(async response=>{
+    runtime.handleCloudAi({httpMethod:'GET',path:'/cloud-ai/capacity'},${JSON.stringify(identity)}).then(async response=>{
       assert.equal(response.statusCode,503)
       const cloudModules=Object.keys(require.cache).filter(file=>/[\\\\/]cloud-ai[\\\\/]/.test(file))
       assert.equal(cloudModules.some(file=>/salad-|pilot|step[56]-|private-audio-local/.test(file)),false)

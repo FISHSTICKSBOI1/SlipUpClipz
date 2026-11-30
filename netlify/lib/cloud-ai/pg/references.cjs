@@ -16,9 +16,12 @@ function postgresReferences(tx, one, date, confirmReferenceErasure, productionCo
       const { owner, consentId, sha256, requestDigest, referenceId, writeId, at, expiresAt } = input
       await c.query('SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1 FOR KEY SHARE', [owner])
       if (productionContract && await one(c, `SELECT 1 WHERE ${deleting('$1')}`, [owner])) fail('cloud_access_denied', 403)
+      if (productionContract) await c.query('SELECT cloud_ai.bind_speaker_attestation($1,$2,$3,$4)',
+        [consentId,owner,sha256,requestDigest])
       await c.query('SELECT cloud_ai.lock_consent($1)', [consentId])
       const record = await one(c, `SELECT c.*,s.request_digest FROM cloud_ai.consents c
-        JOIN cloud_ai.reference_consent_scopes s USING(consent_id) WHERE c.consent_id=$1`, [consentId])
+        ${productionContract?'LEFT JOIN':'JOIN'} cloud_ai.reference_consent_scopes s USING(consent_id) WHERE c.consent_id=$1`, [consentId])
+      if (productionContract && record?.account_id === owner && record.status === 'revoked') fail('consent_revoked',403)
       if (!record || !verifiedConsent({ owner: record.account_id, referenceSha256: record.reference_sha256,
         status: record.status, scope: record.scope, evidenceId: record.evidence_id, expiresAt: record.expires_at.getTime() },
       owner, sha256, at) || record.request_digest !== requestDigest) fail('verified_permission_required', 403)
@@ -34,8 +37,11 @@ function postgresReferences(tx, one, date, confirmReferenceErasure, productionCo
     startReference: ({ owner, referenceId, sha256, at }) => tx(async c => {
       const r = upload(await one(c, `SELECT * FROM cloud_ai.reference_uploads
         WHERE reference_id=$1 AND account_id=$2 FOR UPDATE`, [referenceId, owner]))
-      if (!r || r.sha256 !== sha256 || r.expiresAt <= at) fail('invalid_reference')
+      if (!r) fail('invalid_reference')
       await c.query('SELECT cloud_ai.lock_consent($1)', [r.consentId])
+      if (productionContract && await one(c, `SELECT 1 FROM cloud_ai.consents
+        WHERE consent_id=$1 AND account_id=$2 AND status='revoked'`, [r.consentId,owner])) fail('consent_revoked',403)
+      if (r.sha256 !== sha256 || r.expiresAt <= at) fail('invalid_reference')
       const consent = await one(c, `SELECT 1 FROM cloud_ai.consents WHERE consent_id=$1 AND status='verified'
         AND expires_at>clock_timestamp() AND $2::timestamptz>clock_timestamp()
         AND NOT ${deleting('cloud_ai.consents.account_id')}`, [r.consentId, date(r.expiresAt)])

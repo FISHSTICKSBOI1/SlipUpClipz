@@ -44,6 +44,7 @@ const productionManifest = [
   ['shared-gpu-migrations/006_shared_gpu_controller_grants.sql', '5e427e669cbef020e233dd39f2eb0b4e554c438eda0a39ad77a437ed3a4ca22a'],
   ['production-migrations/013_contract_v12.sql', '918834c18c528ef8ae6ceb92ada02a209efcd32f60f74de36016c90e29750bf1'],
   [path.join(__dirname, 'migrations/014_private_media.sql'), '3ea58735b38639728c212bd98080f01911ed8427190c3d8864f3aaecdfed4a56'],
+  ['production-migrations/015_consent_contract.sql', 'cdf171e0b918ab414c91cb94db7a3062cdbe57718ec64837d2beae0558d4a064'],
 ]
 function productionMigrationFiles() {
   let previous = 0

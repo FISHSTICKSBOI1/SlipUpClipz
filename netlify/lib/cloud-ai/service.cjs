@@ -84,7 +84,12 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   function text(v,n){if(typeof v!=='string'||!v.trim()||v.length>n)fail('invalid_request');return v.trim()}
   async function createJob(token,input){
     const owner=await principal(token)
-    if(unavailable)fail('capacity_unavailable',503)
+    const checkRevocation=verifiedPrincipals.has(token) && port.checkConsentRevocation
+    if(unavailable){
+      if(checkRevocation && typeof input?.consentId==='string' && /^[A-Za-z0-9_-]{1,100}$/.test(input.consentId))
+        await checkRevocation({owner,consentId:input.consentId})
+      fail('capacity_unavailable',503)
+    }
     const request={key:identifier(input?.idempotencyKey),referenceId:identifier(input?.referenceId),consentId:identifier(input?.consentId),text:text(input?.text,500),refText:text(input?.refText,300)}
     syntheticPilot?.assertPrompt(owner,request)
     const fingerprint=createHash('sha256').update(JSON.stringify(request)).digest('hex')
@@ -93,6 +98,7 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     return await replay() ?? reserve()
 
     async function reserve(){
+      if(checkRevocation)await checkRevocation({owner,consentId:request.consentId})
       const ref=references
         ? await port.inspectStagedReference({owner,referenceId:request.referenceId,at:now()})
         : await bounded(signal=>media.inspectReference(request.referenceId,owner,{signal}),policy.storageTimeoutMs,'storage_timeout')
@@ -100,6 +106,7 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
         // A concurrent admission may have already completed and removed its reference.
         const admitted=await replay()
         if(admitted)return admitted
+        if(checkRevocation)await checkRevocation({owner,consentId:request.consentId})
         fail('invalid_reference')
       }
       const referenceRequestDigest=references && requestDigest(request)
@@ -285,6 +292,15 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     return Object.freeze({
       createJob:bind(createJob),getJob:bind(getJob),findJob:bind(findJob),cancelJob:bind(cancelJob),
       readOutput:bind(readOutput),balance:bind(balance),
+      ...(port.recordConsent && port.revokeConsent && {
+        recordConsent(input){
+          const version=input?.consentVersion
+          if(input?.speakerAttestation!==true || typeof version!=='string' ||
+            !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(version))fail('invalid_request')
+          return port.recordConsent({owner:accountId,version})
+        },
+        revokeConsent: consentId=>port.revokeConsent({owner:accountId,consentId:identifier(consentId)}),
+      }),
       ...(unavailable && {
         requestCapacity:()=>fail('capacity_unavailable',503),
         capacityStatus:()=>fail('capacity_unavailable',503),

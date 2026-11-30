@@ -12,7 +12,7 @@ function identifier(value) {
 function view(job) {
   return { id: job.id, status: job.status, reservedCredits: ACTIVE.has(job.status) ? job.cost : 0,
     chargedCredits: job.status === 'succeeded' ? job.cost : 0, error: job.error,
-    createdAt: job.createdAt, outputExpiresAt: job.outputExpiresAt }
+    createdAt: job.createdAt, updatedAt: job.updatedAt ?? job.finishedAt ?? job.createdAt, outputExpiresAt: job.outputExpiresAt }
 }
 function verifiedConsent(c, owner, sha256, at) {
   return c && c.owner === owner && c.referenceSha256 === sha256 && c.status === 'verified' &&

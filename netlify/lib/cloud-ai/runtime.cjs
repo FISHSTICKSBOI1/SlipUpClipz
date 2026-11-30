@@ -52,7 +52,8 @@ function createCloudAiRuntimeFromEnv(env = process.env) {
       const response = await handle(event, identity)
       if (response.statusCode >= 200 && response.statusCode < 300) {
         const release = event.httpMethod === 'DELETE' &&
-          (event.path === '/cloud-ai/account/data' || event.path.startsWith('/cloud-ai/references/'))
+          (event.path === '/cloud-ai/account/data' || event.path.startsWith('/cloud-ai/references/') ||
+            event.path.startsWith('/cloud-ai/consents/'))
         if (release || Date.now() >= nextSweepAt) {
           if (!sweeping) {
             nextSweepAt = Date.now() + 60000

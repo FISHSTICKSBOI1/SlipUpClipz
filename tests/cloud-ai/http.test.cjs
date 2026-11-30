@@ -2,7 +2,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { randomUUID } = require('node:crypto')
 const { createCloudHandler, createVerifiedCloudHandler } = require('../../netlify/lib/cloud-ai/http.cjs')
-const { createCloudService } = require('../../netlify/lib/cloud-ai/service.cjs')
+const { createCloudService, CloudError } = require('../../netlify/lib/cloud-ai/service.cjs')
 const { fixture } = require('./fixtures.cjs')
 
 test('HTTP boundary is disabled by default and never exposes administrative operations', async () => {
@@ -82,4 +82,79 @@ test('account deletion returns 202 and does not require generation scope', async
   const result = await handle({ path: '/cloud-ai/account/data', httpMethod: 'DELETE' }, { accountId, scopes: [] })
   assert.equal(result.statusCode, 202)
   assert.deepEqual(JSON.parse(result.body), { requestId, state: 'requested' })
+})
+
+test('verified route table and response fields conform to contract v1.2', async () => {
+  const id=randomUUID(), key=randomUUID(), accountId=randomUUID(), input={consentVersion:'v1.2',speakerAttestation:true}
+  const queued={id,status:'queued',createdAt:10,updatedAt:20,reservedCredits:1,chargedCredits:0}
+  const terminal={...queued,status:'succeeded',updatedAt:30,reservedCredits:0,chargedCredits:1,outputExpiresAt:300}
+  const operations={
+    balance:()=>({available:3,reserved:1}),
+    recordConsent:value=>{assert.deepEqual(value,input);return {consentId:id,expiresAt:90,private:'hidden'}},
+    revokeConsent:value=>assert.equal(value,id),
+    authorizeReference:()=>({referenceId:id,expiresAt:80,consentId:'hidden'}),
+    stageReference:(value,bytes)=>{assert.equal(value,id);assert.deepEqual(bytes,Buffer.from('data'))},
+    releaseUnclaimed:value=>assert.equal(value,id),
+    createJob:()=>({...queued,writeId:'hidden'}),
+    getJob:()=>({...queued,error:'provider_detail_secret'}),
+    findJob:value=>{assert.equal(value,key);return terminal},
+    cancelJob:()=>terminal,
+    readOutput:()=>Buffer.from('test'),
+    requestAccountDeletion:()=>({requestId:id,state:'requested'}),
+  }
+  const handle=createVerifiedCloudHandler({enabled:true,service:{forVerifiedAccount(owner){
+    assert.equal(owner,accountId)
+    return operations
+  }}})
+  const routes=[
+    ['GET','/balance',{},false,200,{available:3,reserved:1}],
+    ['POST','/consents',{body:JSON.stringify(input)},false,200,{consentId:id,expiresAt:90}],
+    ['DELETE',`/consents/${id}`,{},false,200,{revoked:true}],
+    ['POST','/references',{body:'{}'},true,200,{referenceId:id,uploadExpiresAt:80}],
+    ['POST',`/references/${id}`,{body:'ZGF0YQ==',isBase64Encoded:true},true,200,{staged:true}],
+    ['DELETE',`/references/${id}`,{},true,200,{released:true}],
+    ['POST','/jobs',{body:JSON.stringify({idempotencyKey:key})},true,200,queued],
+    ['GET',`/jobs/${id}`,{},true,200,{...queued,error:'cloud_unavailable'}],
+    ['GET','/jobs',{queryStringParameters:{idempotencyKey:key}},true,200,terminal],
+    ['DELETE',`/jobs/${id}`,{},true,200,terminal],
+    ['GET',`/jobs/${id}/audio`,{},true,200,Buffer.from('test')],
+    ['DELETE','/account/data',{},false,202,{requestId:id,state:'requested'}],
+  ]
+  for(const [httpMethod,path,fields,scoped,status,expected] of routes){
+    const event={httpMethod,path:'/cloud-ai'+path,...fields}
+    if(scoped)assert.equal((await handle(event,{accountId,scopes:[]})).statusCode,403)
+    const result=await handle(event,{accountId,scopes:scoped?['cloud-ai:generate']:[]})
+    assert.equal(result.statusCode,status,`${httpMethod} ${path}`)
+    assert.equal(result.headers['Cache-Control'],'no-store')
+    assert.equal(result.headers['X-Content-Type-Options'],'nosniff')
+    if(Buffer.isBuffer(expected)){
+      assert.equal(result.headers['Content-Type'],'audio/wav')
+      assert.equal(result.headers['Content-Length'],String(expected.length))
+      assert.deepEqual(Buffer.from(result.body,'base64'),expected)
+    }else{
+      assert.equal(result.headers['Content-Type'],'application/json')
+      assert.deepEqual(JSON.parse(result.body),expected)
+      assert.equal(result.headers['Retry-After'],expected.status==='queued'?'1':undefined)
+    }
+  }
+  const oversized=await handle({httpMethod:'POST',path:'/cloud-ai/consents',body:'x'.repeat(1025)},{accountId,scopes:[]})
+  assert.equal(oversized.statusCode,413)
+  assert.deepEqual(JSON.parse(oversized.body),{error:'body_too_large'})
+})
+
+test('verified errors use only contract statuses and codes with Retry-After on 429', async () => {
+  const identity={accountId:randomUUID(),scopes:[]}
+  const examples=[
+    ['invalid_request',400,'invalid_body'],['verified_permission_required',403,'consent_required'],
+    ['consent_revoked',403,'consent_revoked'],['database_unavailable',503,'cloud_unavailable'],
+    ['storage_timeout',503,'storage_unavailable'],['rate_limited',429,'rate_limited'],
+    ['concurrency_limited',429,'rate_limited'],['private_backend_error',503,'cloud_unavailable'],
+  ]
+  for(const [internal,status,expected] of examples){
+    const service={forVerifiedAccount:()=>({balance(){throw new CloudError(internal,418)}})}
+    const response=await createVerifiedCloudHandler({service,enabled:true})({httpMethod:'GET',path:'/cloud-ai/balance'},identity)
+    assert.equal(response.statusCode,status)
+    assert.deepEqual(JSON.parse(response.body),{error:expected})
+    assert.equal(response.headers['Retry-After'],status===429?'60':undefined)
+  }
 })
