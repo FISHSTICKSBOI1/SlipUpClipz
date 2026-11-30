@@ -32,18 +32,20 @@ function defaultConfig() {
 }
 function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, privateReferences=false,
   confirmReferenceErasure, sharedGpu=false, sharedGpuControllerPool, step6Provider, creditIntake,
-  productionContract=config.transactionSettings !== undefined, mediaKey, limits:limitOverrides }={}) {
+  productionContract=config.transactionSettings !== undefined, mediaKey, limits:limitOverrides, additionalGrantSource }={}) {
   const limits=Object.freeze({...DEFAULT_LIMITS,...limitOverrides})
   if(Object.values(limits).some(n=>!Number.isInteger(n)||n<1||n>2147483647))fail('invalid_request')
   const step6=step6For(step6Provider)
   if(step6Provider!==undefined&&(!step6||!privateReferences||sharedGpu))throw Error('invalid_step6_pilot_configuration')
   if(config.user!=='cloud_ai_app'||config.database!=='slipupclipz_cloud_ai')throw Error('Invalid runtime database role')
+  if(additionalGrantSource && (!productionContract || config.ssl !== false || !['127.0.0.1','::1'].includes(config.host)))
+    throw Error('invalid_credit_source_configuration')
   if(mediaKey!==undefined&&(!productionContract||!privateReferences||confirmReferenceErasure||
     !Buffer.isBuffer(mediaKey)||mediaKey.length!==32))throw Error('Invalid runtime media configuration')
   const one=async(c,sql,args=[])=> (await c.query(sql,args)).rows[0]
   const consentSQL=productionContract ? `(${verifiedConsentSQL} AND NOT EXISTS
     (SELECT 1 FROM cloud_ai.account_deletion_requests d WHERE d.account_id=j.account_id))` : verifiedConsentSQL
-  const purchases=require('./purchases.cjs').purchaseOperations({tx,one,account,number,date,creditIntake,
+  const purchases=require('./purchases.cjs').purchaseOperations({tx,one,account,number,date,creditIntake,additionalGrantSource,
     emitEvent:productionContract ? emitEvent : undefined})
   const settings=transactionSettings(config)
   const localSettings=['SET LOCAL search_path TO pg_catalog',
@@ -55,8 +57,8 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
       'SELECT cloud_ai.confirm_db_reference_erasure($1,$2) AS erased',[referenceId,writeId])).erased)
     : confirmReferenceErasure
   pool.on('error',()=>{}) // Never emit driver messages containing customer values.
-  async function tx(fn, connectionPool=pool){
-    for(let attempt=0;attempt<3;attempt++){
+  async function tx(fn, connectionPool=pool, attempts=3){
+    for(let attempt=0;attempt<attempts;attempt++){
       let c,broken=false
       const onClientError=()=>{broken=true}
       try{
@@ -70,7 +72,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
         return result
       }
       catch(e){if(c)try{await c.query('ROLLBACK')}catch{broken=true}
-        if(['40001','40P01'].includes(e.code)&&attempt<2)continue
+        if(['40001','40P01'].includes(e.code)&&attempt+1<attempts)continue
         if(e instanceof CloudError)throw e
         throw new CloudError('database_unavailable',503)
       }finally{if(c){c.off?.('error',onClientError);c.release(broken)}}
@@ -172,7 +174,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     ...(privateReferences ? postgresReferences(tx,one,date,confirmErasure,productionContract,limits) : {}),
     ...(privateAudio && {privateAudio}),
     ...(productionContract && {
-      ...deliveryOperations(tx,one),
+      ...deliveryOperations(tx,one,fn=>tx(fn,pool,1)),
       ...(privateAudio && maintenanceOperations({tx,one,date,settle,permitted,lockJob,consentSQL})),
       recordConsent: ({owner,version})=>tx(async c=>{
         await account(c,owner)

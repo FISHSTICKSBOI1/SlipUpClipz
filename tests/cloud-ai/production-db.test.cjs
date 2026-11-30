@@ -26,6 +26,7 @@ test('production manifest pins the ordered shared database migrations', () => {
     '015_consent_contract.sql',
     '016_api_hardening.sql',
     '017_outbox_pull.sql',
+    '018_outbox_receipts.sql',
   ])
   assert.equal(production[0].checksum, migrationFiles()[0].checksum)
 })
@@ -662,6 +663,77 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
         { code: 'unregistered_outbox_consumer' })
       await ack(tail.events[0].eventId)
       assert.deepEqual(await read(), { events: [], nextCursor: null })
+    })
+
+    await t.test('outbox receipts commit atomically, roll back failures, and serialize concurrent callbacks', async () => {
+      const consumer = 'entitlements'
+      const owner = 'receipt-test'
+      const { grantId } = await grant('outbox-receipt', owner)
+      const { events } = await runtime.readOutbox({ consumer })
+      const { eventId } = events.find(event => event.payload.grantId === grantId)
+      const options = { consumer, eventId }
+      const state = async () => (await admin.query(`SELECT a.spending_frozen,s.acknowledged_at IS NOT NULL AS acked,
+        EXISTS(SELECT FROM cloud_ai.outbox_receipts r WHERE r.consumer=s.consumer AND r.event_id=s.event_id) AS receipt
+        FROM cloud_ai.accounts a CROSS JOIN cloud_ai.event_subscriptions s WHERE a.account_id=$1
+          AND s.consumer=$2 AND s.event_id=$3`, [owner, consumer, eventId])).rows[0]
+      const update = tx => tx.query('UPDATE cloud_ai.accounts SET spending_frozen=true WHERE account_id=$1', [owner])
+      const untouched = { spending_frozen: false, acked: false, receipt: false }
+      await assert.rejects(runtime.withOutboxReceipt(options, async tx => {
+        await update(tx)
+        throw new Error('consumer failed')
+      }), { code: 'outbox_processing_failed' })
+      assert.deepEqual(await state(), untouched)
+      assert.ok((await runtime.readOutbox({ consumer })).events.some(event => event.eventId === eventId))
+      await assert.rejects(runtime.withOutboxReceipt(options, tx => tx.query('SELECT 1; COMMIT')),
+        { code: 'outbox_processing_failed' })
+
+      let entered, proceed, savedTransaction, calls = 0
+      const ready = new Promise(resolve => { entered = resolve })
+      const hold = new Promise(resolve => { proceed = resolve })
+      const callback = async tx => {
+        calls++
+        savedTransaction = tx
+        await update(tx)
+        entered()
+        await hold
+        return 'processed'
+      }
+      const first = runtime.withOutboxReceipt(options, callback)
+      let second
+      try {
+        await Promise.race([ready, first.then(() => assert.fail('callback exited early'))])
+        second = runtime.withOutboxReceipt(options, callback)
+        assert.deepEqual(await state(), untouched)
+      } finally { proceed() }
+      assert.deepEqual(await Promise.all([first, second]), [{ skipped: false, result: 'processed' }, { skipped: true }])
+      assert.equal(calls, 1)
+      assert.deepEqual(await state(), { spending_frozen: true, acked: true, receipt: true })
+      assert.equal((await runtime.readOutbox({ consumer })).events.some(event => event.eventId === eventId), false)
+      await assert.rejects(savedTransaction.query('SELECT 1'), { code: 'outbox_transaction_closed' })
+
+      await admin.query('UPDATE cloud_ai.event_subscriptions SET acknowledged_at=NULL WHERE event_id=$1', [eventId])
+      const never = () => assert.fail('callback ran for replay or foreign event')
+      assert.deepEqual(await runtime.withOutboxReceipt(options, never), { skipped: true })
+      assert.equal((await state()).acked, true)
+      const { rows: [{ event_id: foreign }] } = await admin.query(
+        "SELECT event_id FROM cloud_ai.account_events WHERE kind='data.deleted' LIMIT 1")
+      for (const invalid of [foreign, randomUUID()])
+        await assert.rejects(runtime.withOutboxReceipt({ consumer, eventId: invalid }, never), { code: 'outbox_event_not_found' })
+      await assert.rejects(runtime.withOutboxReceipt({ consumer: '05', eventId }, never), { code: 'unregistered_outbox_consumer' })
+
+      const app = await open('cloud_ai_app')
+      await assert.rejects(app.query('UPDATE cloud_ai.outbox_receipts SET recorded_at=recorded_at'), { code: '42501' })
+      await assert.rejects(app.query('DELETE FROM cloud_ai.outbox_receipts'), { code: '42501' })
+    })
+
+    await t.test('production grantCredits rejects dev before resolving a SKU', async () => {
+      const { createCloudAiRuntimeFromEnv } = require('../../netlify/lib/cloud-ai/runtime.cjs')
+      const production = createCloudAiRuntimeFromEnv(hardenedEnv, {
+        creditIntake: { resolveSku: () => assert.fail('dev reached the catalog resolver'), resolveReversal: () => null },
+      })
+      repos.push(production)
+      await assert.rejects(production.grantCredits({ source: 'dev', purchaseEventId: 'dev:seed_' + 'a'.repeat(48),
+        sku: 'dev-seed', accountId: 'receipt-test', credits: 1, occurredAt: at }), { code: 'invalid_purchase' })
     })
 
     await t.test('24-hour overdue deletion alerts once across overlapping maintenance runs', async () => {

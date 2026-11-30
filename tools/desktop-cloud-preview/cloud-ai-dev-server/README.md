@@ -1,6 +1,6 @@
 # Cloud AI local development server
 
-Section 03 runs this server as a separate process from the cloud-lifecycle checkout. Section 05 can use the same process to exercise the v1.4 HTTPS contract. The desktop checkout needs no branch merge or server code.
+Section 03 runs this server as a separate process from the cloud-lifecycle checkout. Section 05 can use the same process to exercise the v1.6 HTTPS contract. The desktop checkout needs no branch merge or server code.
 
 ## Start the server
 
@@ -14,7 +14,7 @@ node tools/desktop-cloud-preview/cloud-ai-dev-server/server.cjs --credits 10 --d
 
 The server prints one JSON line when ready. Use `baseUrl` as the HTTPS origin and append contract paths such as `/cloud-ai/balance`. Pin the PEM at `caPath` for this origin in the test client. A new run generates a new CA and signing key. Keep production trust settings and the system CA store out of the dev setup. Use `--port 8443` if the desktop configuration needs a fixed port. To use IPv6 loopback, pass `--bind ::1 --db-host ::1`. Use the default IPv4 origin if your HTTPS client cannot validate IPv6 IP subject alternative names.
 
-The readiness record also includes `tokenKeyPath`, `subject`, `audience`, `referencePath`, `referenceSha256`, `seededCredits`, and `creditSource`. The default seeded account is `dev|desktop`, with 10 credits. The dev adapter labels the seed `dev` and uses a zero-price Stripe **test** catalog entry with a `stripe:dev_seed_…` purchase ID to exercise the production `grantCredits` and ledger path.
+The readiness record also includes `tokenKeyPath`, `subject`, `audience`, `referencePath`, `referenceSha256`, `seededCredits`, and `creditSource`. The default seeded account is `dev|desktop`, with 10 credits. The dev adapter calls `grantCredits` with source `dev` and a `dev:seed_…` purchase ID. It registers the matching test catalog entry in the disposable database. The printed `creditSource` comes from the persisted purchase row. Production accepts the Stripe and Microsoft Store sources.
 
 The tool refuses production mode, enabled production Cloud AI, nonnumeric or non-loopback hosts, and externally configured database URLs. It owns its own password-protected PostgreSQL 17 cluster and applies the production schema through the pinned migrator. Press Ctrl+C in the server terminal to close the listener and remove the disposable cluster, keys, and fixture.
 

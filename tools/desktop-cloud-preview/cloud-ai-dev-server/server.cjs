@@ -13,7 +13,7 @@ const { createBrokerOutputMedia } = require('../../../netlify/lib/cloud-ai/priva
 const { createCloudService } = require('../../../netlify/lib/cloud-ai/service.cjs')
 const { loadConfig, urlHost, LOCAL_SUBJECT, DEV_AUDIENCE } = require('./config.cjs')
 const { createLocalKey, createBearerVerifier } = require('./bearer.cjs')
-const { openPostgres, devCreditIntake, grantDevCredits } = require('./postgres.cjs')
+const { openPostgres, devCreditIntake, devGrantSource, grantDevCredits } = require('./postgres.cjs')
 const { createMockProvider, syntheticWav } = require('./mock-provider.cjs')
 const { createTls } = require('./tls.cjs')
 
@@ -81,11 +81,15 @@ async function startDevServer({ argv = [], env = process.env, signal } = {}) {
     pg = await openPostgres({ root, bin: config.bin, host: config.dbHost, credits: config.credits, signal })
     try {
       repository = createPostgresRepository({ config: loadProductionDatabaseConfig('runtime', { env: pg.env }),
-        mediaKey: pg.mediaKey, privateReferences: true, creditIntake: devCreditIntake() })
+        mediaKey: pg.mediaKey, privateReferences: true, creditIntake: devCreditIntake(), additionalGrantSource: devGrantSource })
     } finally { pg.mediaKey.fill(0) }
     const verifyBearer = createBearerVerifier({ publicKey, auth0: config.auth0, resolveAccount: repository.resolveAccount })
     const subject = config.auth0?.subject ?? LOCAL_SUBJECT
-    await grantDevCredits(repository, { source: 'dev', accountId: await repository.resolveAccount(subject), credits: config.credits })
+    const { grantId } = await grantDevCredits(repository, {
+      source: 'dev', accountId: await repository.resolveAccount(subject), credits: config.credits,
+    })
+    const creditSource = await pg.readGrantSource(grantId)
+    if (creditSource !== 'dev') throw new Error('invalid_dev_seed_source')
     const provider = createMockProvider({ delayMs: config.delayMs, failGeneration: config.failGeneration, shutdown,
       readReference: request => service.readReferenceForExecution(request) })
     const service = createCloudService({ repository, provider, referenceStorage: repository.privateAudio,
@@ -158,7 +162,7 @@ async function startDevServer({ argv = [], env = process.env, signal } = {}) {
     timer = setInterval(sweep, 2000)
     timer.unref()
     return { baseUrl: origin.origin, caPath: tls.caPath, tokenKeyPath, referencePath,
-      referenceSha256, audience: DEV_AUDIENCE, subject, seededCredits: config.credits, creditSource: 'dev', close }
+      referenceSha256, audience: DEV_AUDIENCE, subject, seededCredits: config.credits, creditSource, close }
   } catch (error) {
     await close()
     throw error

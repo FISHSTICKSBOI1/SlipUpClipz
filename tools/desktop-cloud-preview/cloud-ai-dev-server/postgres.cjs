@@ -15,6 +15,9 @@ const database = 'slipupclipz_cloud_ai'
 const sku = 'dev-seed'
 const application = 'slipupclipz-local-dev'
 const secret = () => randomBytes(24).toString('hex')
+const devGrantSource = Object.freeze({
+  source: 'dev', vendor: 'dev', acceptsId: id => /^dev:seed_[a-f0-9]{48}$/.test(id),
+})
 
 async function withClient(config, work) {
   const client = new Client({ ...config, ssl: false, connectionTimeoutMillis: 3000 })
@@ -90,10 +93,17 @@ async function openPostgres({ root, bin, host, credits, signal }) {
     }
     signal?.throwIfAborted()
     await migrateProduction({ env })
-    await withClient({ host, port, user: 'cloud_ai_migrator', password: migrationSecret, database }, client =>
-      client.query(`INSERT INTO cloud_ai.catalog_skus(vendor,environment,application_id,vendor_product_id,currency,
-        amount_minor,credits,active) VALUES('stripe','test',$1,$2,'USD',0,$3,true)`, [application, sku, credits]))
-    return { env, mediaKey, close }
+    await withClient({ host, port, user: 'cloud_ai_migrator', password: migrationSecret, database }, async client => {
+      // Extend only the freshly created disposable cluster. Production keeps its original vendor constraint.
+      await client.query(`ALTER TABLE cloud_ai.catalog_skus DROP CONSTRAINT catalog_skus_vendor_check,
+        ADD CHECK (vendor IN ('stripe','microsoft-store') OR (vendor='dev' AND environment='test'))`)
+      await client.query(`INSERT INTO cloud_ai.catalog_skus(vendor,environment,application_id,vendor_product_id,currency,
+        amount_minor,credits,active) VALUES('dev','test',$1,$2,'USD',0,$3,true)`, [application, sku, credits])
+    })
+    const readGrantSource = grantId => withClient({ host, port, user: 'cloud_ai_app', password: appSecret, database },
+      async client => (await client.query('SELECT vendor FROM cloud_ai.purchase_events WHERE purchase_event_id=$1',
+        [grantId])).rows[0]?.vendor)
+    return { env, mediaKey, close, readGrantSource }
   } catch (error) {
     mediaKey.fill(0)
     await close()
@@ -101,13 +111,11 @@ async function openPostgres({ root, bin, host, credits, signal }) {
   }
 }
 
-// This dev-only adapter uses the v1.4 Stripe test representation for a zero-price
-// synthetic source, so production grantCredits and its ledger path stay intact.
 function devCreditIntake() {
   return {
     resolveSku: ({ source, sku: productId, purchaseEventId }) =>
-      source === 'stripe' && productId === sku && /^stripe:dev_seed_[a-f0-9]{48}$/.test(purchaseEventId)
-        ? { vendor: 'stripe', environment: 'test', applicationId: application, productId,
+      source === devGrantSource.source && productId === sku && devGrantSource.acceptsId(purchaseEventId)
+        ? { vendor: devGrantSource.vendor, environment: 'test', applicationId: application, productId,
           quantity: 1, currency: 'USD', amountMinor: 0 } : null,
     resolveReversal: () => null,
   }
@@ -115,8 +123,8 @@ function devCreditIntake() {
 
 function grantDevCredits(repository, { source, accountId, credits }) {
   if (source !== 'dev') throw new Error('dev_credit_source_required')
-  return repository.grantCredits({ source: 'stripe', purchaseEventId: 'stripe:dev_seed_' + secret(),
+  return repository.grantCredits({ source, purchaseEventId: 'dev:seed_' + secret(),
     accountId, sku, credits, occurredAt: Date.now() })
 }
 
-module.exports = { openPostgres, devCreditIntake, grantDevCredits }
+module.exports = { openPostgres, devCreditIntake, devGrantSource, grantDevCredits }

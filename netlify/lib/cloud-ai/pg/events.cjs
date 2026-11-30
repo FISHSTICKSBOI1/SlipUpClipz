@@ -4,6 +4,7 @@ const { fail } = require('../domain.cjs')
 
 const consumerName = 'entitlements'
 const creditKinds = "e.kind IN ('credits.granted','credits.reversed')"
+const belongs = `e.event_id=s.event_id AND s.consumer=$1 AND s.event_id=$2 AND ${creditKinds}`
 const isEventId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
 
 async function emitEvent(c, kind, accountId, subjectId, occurredAt, credits = null) {
@@ -18,6 +19,12 @@ function requireConsumer(consumer) {
   if (consumer !== consumerName) fail('unregistered_outbox_consumer', 403)
 }
 
+function eventArgs(consumer, eventId) {
+  requireConsumer(consumer)
+  if (!isEventId(eventId)) fail('outbox_event_not_found', 404)
+  return [consumer, eventId]
+}
+
 function envelope(row) {
   const { event_id: eventId, kind: type, occurred_at, account_id: accountId, subject_id: id,
     purchase_key: purchaseEventId, reason, credits } = row
@@ -26,7 +33,10 @@ function envelope(row) {
     payload: { accountId, purchaseEventId, ...details, credits: Number(credits) } }
 }
 
-function deliveryOperations(tx, one) {
+function deliveryOperations(tx, one, receiptTx) {
+  const acknowledge = (c, args) => one(c, `UPDATE cloud_ai.event_subscriptions s SET acknowledged_at=clock_timestamp()
+    FROM cloud_ai.account_events e WHERE ${belongs} AND s.acknowledged_at IS NULL RETURNING s.event_id`, args)
+
   return {
     async readOutbox({ consumer, cursor = null, limit = 20 } = {}) {
       requireConsumer(consumer)
@@ -56,15 +66,40 @@ function deliveryOperations(tx, one) {
       })
     },
     async ackOutbox({ consumer, eventId } = {}) {
-      requireConsumer(consumer)
-      if (!isEventId(eventId)) fail('outbox_event_not_found', 404)
+      const args = eventArgs(consumer, eventId)
       await tx(async c => {
-        const args = [consumer, eventId]
-        const belongs = `e.event_id=s.event_id AND s.consumer=$1 AND s.event_id=$2 AND ${creditKinds}`
-        const changed = await one(c, `UPDATE cloud_ai.event_subscriptions s SET acknowledged_at=clock_timestamp()
-          FROM cloud_ai.account_events e WHERE ${belongs} AND s.acknowledged_at IS NULL RETURNING s.event_id`, args)
+        const changed = await acknowledge(c, args)
         if (!changed && !await one(c, `SELECT s.event_id FROM cloud_ai.event_subscriptions s
           JOIN cloud_ai.account_events e ON ${belongs}`, args)) fail('outbox_event_not_found', 404)
+      })
+    },
+    async withOutboxReceipt({ consumer, eventId } = {}, processEvent) {
+      const args = eventArgs(consumer, eventId)
+      if (typeof processEvent !== 'function') fail('invalid_outbox_callback')
+      return receiptTx(async c => {
+        const subscription = await one(c, `SELECT s.event_id FROM cloud_ai.event_subscriptions s
+          JOIN cloud_ai.account_events e ON ${belongs} FOR UPDATE OF s`, args)
+        if (!subscription) fail('outbox_event_not_found', 404)
+        // Read after acquiring the subscription lock so a concurrent receipt is visible.
+        const receipt = await one(c, `SELECT 1 FROM cloud_ai.outbox_receipts WHERE consumer=$1 AND event_id=$2`, args)
+        if (receipt) {
+          await acknowledge(c, args)
+          return { skipped: true }
+        }
+        let active = true, result
+        try {
+          result = await processEvent(Object.freeze({ async query(sql, values) {
+            if (!active) fail('outbox_transaction_closed')
+            if (typeof sql !== 'string' || !/^\s*(?:SELECT|WITH|INSERT|UPDATE|DELETE)\b/i.test(sql))
+              fail('invalid_outbox_statement')
+            return c.query({ text: sql, values, queryMode: 'extended' })
+          } }))
+        } catch {
+          fail('outbox_processing_failed', 503)
+        } finally { active = false }
+        await c.query('INSERT INTO cloud_ai.outbox_receipts(consumer,event_id) VALUES($1,$2)', args)
+        await acknowledge(c, args)
+        return { skipped: false, result }
       })
     },
   }

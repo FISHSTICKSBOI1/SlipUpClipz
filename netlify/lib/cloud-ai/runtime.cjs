@@ -102,6 +102,7 @@ function createCloudAiRuntimeFromEnv(env = process.env, { telemetry = defaultSin
     async maintain(options) { return initialize().repository.maintain(options) },
     async readOutbox(options) { return initialize().repository.readOutbox(options) },
     async ackOutbox(options) { return initialize().repository.ackOutbox(options) },
+    async withOutboxReceipt(options, callback) { return initialize().repository.withOutboxReceipt(options, callback) },
     async grantCredits(options) {
       const { repository } = initialize()
       if (!repository.grantCredits) throw new CloudError('cloud_unavailable', 503)

@@ -2,12 +2,13 @@
 const { createHash,randomUUID }=require('node:crypto')
 const { fail,identifier }=require('../domain.cjs')
 const fields=['vendor','environment','applicationId','purchaseLineId','eventId','productId','currency']
-function validate(r){
-  if(!r||r.status!=='paid'||!['stripe','microsoft-store'].includes(r.vendor)||!['test','sandbox','live'].includes(r.environment)||
+function validate(r,additionalVendor){
+  if(!r||r.status!=='paid'||(!['stripe','microsoft-store'].includes(r.vendor)&&
+    !(additionalVendor&&r.vendor===additionalVendor&&r.environment==='test'))||!['test','sandbox','live'].includes(r.environment)||
     fields.some(k=>typeof r[k]!=='string'||!r[k]||r[k].length>200)||!Number.isSafeInteger(r.quantity)||r.quantity<1||r.quantity>2147483647||!Number.isSafeInteger(r.amountMinor)||r.amountMinor<0)fail('invalid_purchase')
   identifier(r.owner)
 }
-function purchaseOperations({tx,one,account,number,date,creditIntake,emitEvent}){
+function purchaseOperations({tx,one,account,number,date,creditIntake,emitEvent,additionalGrantSource}){
   const reversalPolicy=creditIntake?.reversalPolicy ?? 'debt'
   if(!['debt','clamp'].includes(reversalPolicy))throw new Error('invalid_credit_intake_configuration')
   const line=r=>[r.vendor,r.environment,r.applicationId,r.purchaseLineId]
@@ -47,7 +48,7 @@ function purchaseOperations({tx,one,account,number,date,creditIntake,emitEvent})
       VALUES($1,$2,$3,'purchase',$4,$5)`,[`purchase:${p.purchase_event_id}`,p.account_id,p.purchase_event_id,credits,date(at)])
   }
   async function grant(c,r,at,store=false,intake){
-    validate(r);if(r.vendor==='microsoft-store'&&!store)fail('fulfillment_required',409)
+    validate(r,intake?.additionalVendor);if(r.vendor==='microsoft-store'&&!store)fail('fulfillment_required',409)
     await lock(c,r)
     let p=await one(c,`SELECT * FROM cloud_ai.purchase_events WHERE vendor=$1 AND environment=$2 AND application_id=$3 AND purchase_line_id=$4`,line(r)),applied=false
     if(p){if((intake&&p.intake_key!==r.purchaseLineId)||p.account_id!==r.owner||p.vendor_product_id!==r.productId||p.quantity!==r.quantity||
@@ -164,10 +165,13 @@ function purchaseOperations({tx,one,account,number,date,creditIntake,emitEvent})
   return {
     ...operations,
     async grantCredits({ purchaseEventId, source, accountId:owner, sku, credits, occurredAt } = {}) {
-      if (!validPurchaseId(purchaseEventId,source) || !validExternalId(sku) ||
+      const standard = source==='stripe'||source==='msstore'
+      const extra = !standard&&additionalGrantSource?.source===source ? additionalGrantSource : undefined
+      const validId = extra ? validExternalId(purchaseEventId)&&extra.acceptsId(purchaseEventId) : validPurchaseId(purchaseEventId,source)
+      if (!validId || !validExternalId(sku) ||
           !Number.isSafeInteger(credits) || credits<1 || !Number.isSafeInteger(occurredAt))fail('invalid_purchase')
       identifier(owner)
-      const won=purchaseEventId.endsWith(':won')
+      const won=source==='stripe'&&purchaseEventId.endsWith(':won')
       const existing=await tx(c=>findGrant(c,purchaseEventId))
       if(existing){
         if(existing.account_id!==owner||number(existing.credits)!==credits)fail('purchase_conflict',409)
@@ -175,7 +179,8 @@ function purchaseOperations({tx,one,account,number,date,creditIntake,emitEvent})
       }
       const mapping=await resolveSku({source,sku,purchaseEventId,accountId:owner})
       const original=mapping?.originalPurchaseEventId
-      if(!mapping || mapping.vendor!==(source==='stripe'?'stripe':'microsoft-store') ||
+      const vendor=extra?.vendor??(source==='stripe'?'stripe':'microsoft-store')
+      if(!mapping || mapping.vendor!==vendor || (extra&&mapping.environment!=='test') ||
         (won ? !validPurchaseId(original,'stripe')||original.endsWith(':won') : original!==undefined) ||
         (source==='msstore'&&mapping.fulfilled!==true))fail('invalid_purchase')
       const receipt={...mapping,owner,credits,purchaseLineId:purchaseEventId,eventId:purchaseEventId,status:'paid'}
@@ -202,7 +207,7 @@ function purchaseOperations({tx,one,account,number,date,creditIntake,emitEvent})
         const pending=(await c.query(`SELECT * FROM cloud_ai.purchase_reversals WHERE purchase_line_id=$1 AND intake_reason IS NOT NULL`,
           [original??purchaseEventId])).rows
         for(const reversal of pending)assertSamePurchase(reversal,receipt)
-        const result=await grant(c,receipt,occurredAt,source==='msstore',{original})
+        const result=await grant(c,receipt,occurredAt,source==='msstore',{original,additionalVendor:extra?.vendor})
         await reinstate(c,original??purchaseEventId,occurredAt)
         return {grantId:result.purchaseEventId,duplicate:!result.applied}
       })

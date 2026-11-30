@@ -135,16 +135,23 @@ test('production runtime and Netlify functions have no import of the dev server 
     const { createCloudAiRuntimeFromEnv } = require(target)
     Object.assign(process.env, {
       NODE_ENV: 'production', CLOUD_AI_ENABLED: 'true', CLOUD_AI_PROVIDER: 'mock',
-      CLOUD_AI_MOCK_PROVIDER: 'true', CLOUD_AI_DEV_SERVER: 'true',
+      CLOUD_AI_MOCK_PROVIDER: 'true', CLOUD_AI_DEV_SERVER: 'true', CLOUD_AI_CREDIT_SOURCE: 'dev',
       CLOUD_AI_DATABASE_URL: 'postgresql://cloud_ai_app:fake@127.0.0.1:5432/slipupclipz_cloud_ai',
       CLOUD_AI_DB_TLS: 'loopback-only', CLOUD_AI_MEDIA_KEY: Buffer.alloc(32).toString('base64'),
     })
-    const runtime = createCloudAiRuntimeFromEnv(process.env, { telemetry() {} })
+    const runtime = createCloudAiRuntimeFromEnv(process.env, {
+      telemetry() {},
+      creditIntake: { resolveSku() { assert.fail('dev reached the SKU resolver') }, resolveReversal() {} },
+      additionalGrantSource: { source: 'dev', vendor: 'dev', acceptsId: () => true },
+    })
     runtime.handleCloudAi({ httpMethod: 'GET', path: '/cloud-ai/capacity' }, {
       accountId: '12345678-1234-1234-1234-123456789abc', scopes: ['cloud-ai:generate'],
     }).then(async response => {
       assert.equal(response.statusCode, 503)
       assert.deepEqual(JSON.parse(response.body), { error: 'capacity_unavailable' })
+      await assert.rejects(runtime.grantCredits({ source: 'dev', purchaseEventId: 'dev:seed_' + 'a'.repeat(48),
+        sku: 'dev-seed', accountId: '12345678-1234-1234-1234-123456789abc', credits: 1, occurredAt: Date.now() }),
+      { code: 'invalid_purchase' })
       assert.ok(!Object.keys(require.cache).some(path => /cloud-ai-dev-server/.test(path)))
       await runtime.close()
     }).catch(error => { console.error(error); process.exitCode = 1 })
