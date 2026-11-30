@@ -43,54 +43,61 @@ for (const { name, available, pro, allowed } of [
   })
 }
 
-function outboxFixture(events, { beforeCommit, onAck, config = devConfig } = {}) {
+function outboxFixture(events, { config = devConfig } = {}) {
   const receipts = new Set()
+  const acknowledged = new Set()
   const effects = []
   const calls = []
   const deps = {
     config,
     async readOutbox(query) {
       calls.push(['read', query])
-      return { events, nextCursor: 'next-page' }
+      return { events: events.filter(({ eventId }) => !acknowledged.has(eventId)), nextCursor: 'next-page' }
     },
-    async transactEvent(eventId, work) {
-      let processed = false
-      const pendingEffects = []
-      const result = await work({
-        hasProcessed: async () => receipts.has(eventId),
-        applyGrant: async (event) => { pendingEffects.push(['grant', event]) },
-        applyReversal: async (event, policy) => { pendingEffects.push(['reversal', event, policy]) },
-        markProcessed: async () => { processed = true },
-      })
-      await beforeCommit?.()
-      if (processed) {
-        receipts.add(eventId)
-        effects.push(...pendingEffects)
-        calls.push(['commit', eventId])
+    async withOutboxReceipt(query, work) {
+      calls.push(['withOutboxReceipt', query])
+      const { eventId } = query
+      if (receipts.has(eventId)) {
+        acknowledged.add(eventId)
+        return { skipped: true }
       }
-      return result
+
+      const pendingEffects = []
+      calls.push(['callback', eventId])
+      const result = await work(Object.freeze({
+        async query(operation, values) {
+          pendingEffects.push([operation, ...values])
+        },
+      }))
+      effects.push(...pendingEffects)
+      receipts.add(eventId)
+      acknowledged.add(eventId)
+      return { skipped: false, result }
     },
-    async ackOutbox(query) {
-      await onAck?.(query)
-      calls.push(['ack', query])
+    async applyGrant(tx, event) {
+      await tx.query('grant', [event])
+    },
+    async applyReversal(tx, event, policy) {
+      await tx.query('reversal', [event, policy])
     },
   }
-  return { deps, receipts, effects, calls }
+  return { deps, receipts, acknowledged, effects, calls }
 }
 
 test('polls as entitlements, handles both event types and deduplicates a repeated delivery', async () => {
   const { deps, effects, calls } = outboxFixture([grant, grant, reversal])
 
   assert.deepEqual(await consumeEntitlementOutbox(deps, { cursor: 'start', limit: 12 }), {
-    nextCursor: 'next-page', processed: 2, duplicates: 1, skipped: 0, acknowledged: 2,
+    nextCursor: 'next-page', processed: 2, duplicates: 1, skipped: 0, acknowledged: 3,
   })
   assert.deepEqual(effects, [['grant', grant], ['reversal', reversal, 'clamp']])
   assert.deepEqual(calls, [
     ['read', { consumer: 'entitlements', cursor: 'start', limit: 12 }],
-    ['commit', grant.eventId],
-    ['ack', { consumer: 'entitlements', eventId: grant.eventId }],
-    ['commit', reversal.eventId],
-    ['ack', { consumer: 'entitlements', eventId: reversal.eventId }],
+    ['withOutboxReceipt', { consumer: 'entitlements', eventId: grant.eventId }],
+    ['callback', grant.eventId],
+    ['withOutboxReceipt', { consumer: 'entitlements', eventId: grant.eventId }],
+    ['withOutboxReceipt', { consumer: 'entitlements', eventId: reversal.eventId }],
+    ['callback', reversal.eventId],
   ])
 })
 
@@ -102,68 +109,73 @@ test('passes the injected debt policy to reversal processing', async () => {
   assert.deepEqual(effects, [['reversal', reversal, 'debt']])
 })
 
-test('leaves a failed event unacknowledged and retries it after rollback', async () => {
-  let failed = true
-  const { deps, effects, receipts, calls } = outboxFixture([grant, reversal], {
-    beforeCommit() {
-      if (failed) throw Error(`commit failure for ${accountId}`)
-    },
-  })
+test('surfaces a callback failure, rolls back without acknowledging, and processes redelivery once', async () => {
+  const { deps, effects, receipts, acknowledged } = outboxFixture([grant])
+  const applyGrant = deps.applyGrant
+  deps.applyGrant = async (tx, event) => {
+    await applyGrant(tx, event)
+    throw Error('grant callback failed')
+  }
 
   await assert.rejects(consumeEntitlementOutbox(deps), { message: 'entitlements_outbox_processing_failed' })
   assert.equal(receipts.size, 0)
+  assert.equal(acknowledged.size, 0)
   assert.deepEqual(effects, [])
-  assert.deepEqual(calls, [['read', { consumer: 'entitlements', cursor: null, limit: 100 }]])
 
-  failed = false
-  const result = await consumeEntitlementOutbox(deps)
-  assert.equal(result.processed, 2)
-  assert.equal(result.acknowledged, 2)
-})
-
-test('uses the committed event receipt on a later poll after acknowledgement fails', async () => {
-  let ackFails = true
-  const { deps, receipts, effects } = outboxFixture([grant], {
-    onAck() {
-      assert.equal(receipts.has(grant.eventId), true)
-      if (ackFails) throw Error('outbox unavailable')
-    },
-  })
-
-  await assert.rejects(consumeEntitlementOutbox(deps), { message: 'entitlements_outbox_ack_failed' })
-  ackFails = false
+  deps.applyGrant = applyGrant
   assert.deepEqual(await consumeEntitlementOutbox(deps), {
-    nextCursor: 'next-page', processed: 0, duplicates: 1, skipped: 0, acknowledged: 1,
+    nextCursor: 'next-page', processed: 1, duplicates: 0, skipped: 0, acknowledged: 1,
   })
+  assert.deepEqual(await consumeEntitlementOutbox(deps), {
+    nextCursor: 'next-page', processed: 0, duplicates: 0, skipped: 0, acknowledged: 0,
+  })
+  assert.deepEqual(receipts, new Set([grant.eventId]))
+  assert.deepEqual(acknowledged, new Set([grant.eventId]))
   assert.deepEqual(effects, [['grant', grant]])
 })
 
-test('leaves the event unacknowledged when the transaction returns no processing result', async () => {
-  const { deps, calls } = outboxFixture([grant])
-  deps.transactEvent = async () => undefined
+test('replay acknowledges an existing receipt without invoking the callback', async () => {
+  const { deps, receipts, acknowledged, effects, calls } = outboxFixture([grant])
 
-  await assert.rejects(consumeEntitlementOutbox(deps), { message: 'entitlements_outbox_processing_failed' })
-  assert.equal(calls.length, 1)
+  await consumeEntitlementOutbox(deps)
+  assert.equal(receipts.has(grant.eventId), true)
+  acknowledged.delete(grant.eventId)
+
+  assert.deepEqual(await consumeEntitlementOutbox(deps), {
+    nextCursor: 'next-page', processed: 0, duplicates: 1, skipped: 0, acknowledged: 1,
+  })
+  assert.equal(acknowledged.has(grant.eventId), true)
+  assert.deepEqual(calls.filter(([operation]) => operation === 'callback'), [['callback', grant.eventId]])
+  assert.deepEqual(effects, [['grant', grant]])
 })
 
-test('skips and acknowledges an unknown event without invoking credit processing', async () => {
+test('rejects when the receipt port returns no result', async () => {
+  const { deps, acknowledged } = outboxFixture([grant])
+  deps.withOutboxReceipt = async () => undefined
+
+  await assert.rejects(consumeEntitlementOutbox(deps), { message: 'entitlements_outbox_processing_failed' })
+  assert.equal(acknowledged.size, 0)
+})
+
+test('records a receipt and skips credit processing for an unknown event', async () => {
   const event = { eventId: 'event-unknown', type: 'data.deleted', occurredAt, payload: { accountId } }
-  const { deps, calls } = outboxFixture([event])
-  delete deps.transactEvent
-  delete deps.config
+  const { deps, receipts, acknowledged, effects } = outboxFixture([event])
 
   assert.deepEqual(await consumeEntitlementOutbox(deps), {
     nextCursor: 'next-page', processed: 0, duplicates: 0, skipped: 1, acknowledged: 1,
   })
-  assert.deepEqual(calls.at(-1), ['ack', { consumer: 'entitlements', eventId: event.eventId }])
+  assert.deepEqual(receipts, new Set([event.eventId]))
+  assert.deepEqual(acknowledged, new Set([event.eventId]))
+  assert.deepEqual(effects, [])
 })
 
 test('requires an explicit reversal policy before acknowledging a reversal', async () => {
-  const { deps, effects, calls } = outboxFixture([reversal], { config: {} })
+  const { deps, effects, receipts, acknowledged } = outboxFixture([reversal], { config: {} })
 
   await assert.rejects(consumeEntitlementOutbox(deps), { message: 'entitlements_outbox_processing_failed' })
   assert.deepEqual(effects, [])
-  assert.equal(calls.length, 1)
+  assert.equal(receipts.size, 0)
+  assert.equal(acknowledged.size, 0)
 })
 
 const localEnv = {

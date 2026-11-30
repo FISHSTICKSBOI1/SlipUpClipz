@@ -14,28 +14,8 @@ async function getEntitlement(accountId, { readBalance, readPro }) {
   return { accountId, cloudAi: { allowed: available > 0, creditBalance: available }, pro }
 }
 
-// transactEvent serializes work for an event ID, commits the receipt and
-// entitlement-side changes together, then returns the callback result.
-async function processCreditEvent(event, { config, transactEvent }) {
-  return transactEvent(event.eventId, async (tx) => {
-    if (await tx.hasProcessed()) return false
-
-    if (event.type === 'credits.granted') {
-      await tx.applyGrant(event)
-    } else {
-      const policy = config?.reversalPolicy
-      if (policy !== 'debt' && policy !== 'clamp') {
-        throw Error('entitlements_reversal_policy_required')
-      }
-      await tx.applyReversal(event, policy)
-    }
-
-    await tx.markProcessed()
-    return true
-  })
-}
-
 // Poll one page. A failure rejects the poll so callers can retry its input cursor.
+// Credit handlers must use the transaction that commits the receipt and acknowledgement.
 async function consumeEntitlementOutbox(deps, { cursor = null, limit = 100 } = {}) {
   let page
   try {
@@ -46,37 +26,35 @@ async function consumeEntitlementOutbox(deps, { cursor = null, limit = 100 } = {
   if (!Array.isArray(page?.events)) throw Error('entitlements_outbox_invalid_page')
 
   const counts = { processed: 0, duplicates: 0, skipped: 0, acknowledged: 0 }
-  const acknowledgedIds = new Set()
   for (const event of page.events) {
     const { eventId, type } = event ?? {}
     if (typeof eventId !== 'string' || !eventId || typeof type !== 'string') {
       throw Error('entitlements_outbox_invalid_event')
     }
-    if (acknowledgedIds.has(eventId)) {
-      counts.duplicates++
-      continue
-    }
-
-    if (type === 'credits.granted' || type === 'credits.reversed') {
-      let applied
-      try {
-        applied = await processCreditEvent(event, deps)
-        if (typeof applied !== 'boolean') throw Error()
-      } catch {
-        throw Error('entitlements_outbox_processing_failed')
-      }
-      if (applied) counts.processed++
-      else counts.duplicates++
-    } else {
-      counts.skipped++
-    }
-
+    let receipt
     try {
-      await deps.ackOutbox({ consumer: CONSUMER, eventId })
+      receipt = await deps.withOutboxReceipt({ consumer: CONSUMER, eventId }, async (tx) => {
+        if (type === 'credits.granted') {
+          await deps.applyGrant(tx, event)
+        } else if (type === 'credits.reversed') {
+          const policy = deps.config?.reversalPolicy
+          if (policy !== 'debt' && policy !== 'clamp') {
+            throw Error('entitlements_reversal_policy_required')
+          }
+          await deps.applyReversal(tx, event, policy)
+        } else {
+          return false
+        }
+        return true
+      })
     } catch {
-      throw Error('entitlements_outbox_ack_failed')
+      throw Error('entitlements_outbox_processing_failed')
     }
-    acknowledgedIds.add(eventId)
+
+    if (receipt?.skipped === true) counts.duplicates++
+    else if (receipt?.skipped === false && receipt.result === true) counts.processed++
+    else if (receipt?.skipped === false && receipt.result === false) counts.skipped++
+    else throw Error('entitlements_outbox_processing_failed')
     counts.acknowledged++
   }
 
