@@ -59,7 +59,13 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/pg/**",
+      "!node_modules/pg-*/**",
+      "!node_modules/pgpass/**",
+      "!node_modules/postgres-*/**",
+      "!node_modules/split2/**",
+      "!node_modules/xtend/**"
     ],
     "directories": {
       "output": "release",
