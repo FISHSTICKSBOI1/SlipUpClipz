@@ -10,7 +10,7 @@ import script from '../src/components/cloud/window.js?raw'
 import { createCloudAiAuth } from './cloudAiAuth.ts'
 import { CLOUD_AI_DOCUMENT, CLOUD_AI_WINDOW_FLAG } from './cloudAiBridge.ts'
 import { CloudDesktopError, createCloudAiClient } from './cloudAiClient.ts'
-import { readDesktopCloudConfig } from './cloudAiConfig.ts'
+import { loadDesktopCloudConfig } from './cloudAiConfig.ts'
 import { createCloudAiHttps } from './cloudAiHttps.ts'
 import { registerProductionCloudAiIpc } from './cloudAiIpc.ts'
 import { createCloudRecovery } from './cloudAiRecovery.ts'
@@ -51,7 +51,8 @@ async function pickReference(window: BrowserWindow) {
 }
 
 export function prepareCloudAiWindow(getMainWindow: () => BrowserWindow | null, preload: string) {
-  const config = readDesktopCloudConfig(process.env)
+  const { config, reason } = loadDesktopCloudConfig({ isPackaged: app.isPackaged, appRoot: app.getAppPath(), env: process.env })
+  if (reason) console.warn(reason)
   if (!config) return null
   protocol.registerSchemesAsPrivileged([{ scheme, privileges: { standard: true, secure: true, stream: true } }])
 
