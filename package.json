@@ -70,7 +70,8 @@
       "!node_modules/pgpass/**",
       "!node_modules/postgres-*/**",
       "!node_modules/split2/**",
-      "!node_modules/xtend/**"
+      "!node_modules/xtend/**",
+      "build/cloud-ai/production.json"
     ],
     "directories": {
       "output": "release",

@@ -19,6 +19,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+await import('./check-cloud-ai-config.mjs').then(({ checkCloudAiConfig }) => checkCloudAiConfig())
+
 const require = createRequire(import.meta.url)
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const identityPath = path.join(root, 'build', 'microsoft-store.identity.json')
