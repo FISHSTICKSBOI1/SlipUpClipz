@@ -1,6 +1,6 @@
 'use strict'
 const { randomUUID } = require('node:crypto')
-const { Pool } = require('../node_modules/pg')
+const { Pool } = require('pg')
 const { loadRuntimeDatabaseConfig, loadProductionDatabaseConfig, runtimeConnectionConfig, transactionSettings } = require('../database-config.cjs')
 const { ACTIVE, CloudError, fail, view, terminalAck, providerEvidence } = require('../domain.cjs')
 const { step6For, step6Kind } = require('../provider/capabilities.cjs')
