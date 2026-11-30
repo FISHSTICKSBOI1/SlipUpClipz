@@ -3,6 +3,7 @@
 const { fail } = require('../domain.cjs')
 const { emitEvent } = require('./events.cjs')
 const { WINDOW_MS } = require('./rate-limits.cjs')
+const DELETION_ALERT_MS = 24 * 60 * 60 * 1000
 
 const deleting = account => `EXISTS(SELECT 1 FROM cloud_ai.account_deletion_requests d WHERE d.account_id=${account})`
 const terminal = "j.finished_at IS NOT NULL AND j.scrubbed_at IS NULL"
@@ -194,10 +195,22 @@ function maintenanceOperations({ tx, one, date, settle, permitted, lockJob, cons
           ORDER BY d.requested_at,d.request_id LIMIT $2 FOR UPDATE SKIP LOCKED
         ) UPDATE cloud_ai.account_deletion_requests d SET completed_at=$1 FROM due WHERE d.request_id=due.request_id
           RETURNING d.request_id,d.account_id`, [now, limit])
-        for (const d of rows) await emitEvent(c, 'data.deleted', d.account_id, d.request_id)
+        for (const d of rows) await emitEvent(c, 'data.deleted', d.account_id, d.request_id, at)
         return rows.length
       })
-      return { ...summary, aborted: signal?.aborted === true }
+      let overdue = { total: 0, alerted: 0 }
+      if (!signal?.aborted) overdue = await tx(c => one(c, `WITH due AS (
+        SELECT request_id FROM cloud_ai.account_deletion_requests
+        WHERE completed_at IS NULL AND requested_at<=$1 AND overdue_alerted_at IS NULL
+        ORDER BY requested_at,request_id LIMIT $2 FOR UPDATE SKIP LOCKED
+      ), marked AS (
+        UPDATE cloud_ai.account_deletion_requests d SET overdue_alerted_at=$3
+        FROM due WHERE d.request_id=due.request_id RETURNING 1
+      ) SELECT (SELECT count(*)::int FROM marked) AS alerted,
+        (SELECT count(*)::int FROM cloud_ai.account_deletion_requests
+         WHERE completed_at IS NULL AND requested_at<=$1) AS total`, [date(at - DELETION_ALERT_MS), limit, now]))
+      return { ...summary, deletionsOverdue: overdue.total, deletionAlertsRaised: overdue.alerted,
+        aborted: signal?.aborted === true }
     },
   }
 }

@@ -119,7 +119,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     const updated=await one(c,`UPDATE cloud_ai.jobs SET status=$2,error=$3,finished_at=$4,reference_pending=true,output_pending=$5,output_expires_at=$6
       WHERE job_id=$1 RETURNING *`,[j.job_id,status,error||null,date(at),!success,success?date(outputExpiresAt):null])
     await c.query('DELETE FROM cloud_ai.job_secrets WHERE job_id=$1',[j.job_id])
-    if(productionContract)await emitEvent(c,`job.${status}`,j.account_id,j.job_id,success?j.cost:null)
+    if(productionContract)await emitEvent(c,`job.${status}`,j.account_id,j.job_id,at,success?j.cost:null)
     await enqueue(c,j.job_id,'cleanup_reference',at)
     if(!success)await enqueue(c,j.job_id,'cleanup_output',at)
     if(j.provider_state==='occupied'||j.write_state==='pending')await enqueue(c,j.job_id,'reconcile',at)
@@ -200,7 +200,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
         await c.query(`INSERT INTO cloud_ai.account_deletion_requests(request_id,account_id,requested_at) VALUES($1,$2,$3)
           ON CONFLICT(account_id) DO NOTHING`,[randomUUID(),owner,date(at)])
         const row=await one(c,'SELECT request_id,completed_at FROM cloud_ai.account_deletion_requests WHERE account_id=$1',[owner])
-        return {requestId:row.request_id,state:row.completed_at?'completed':'requested'}
+        return {requestId:row.request_id,state:row.completed_at?'completed':'requested',retained:['ledger','purchase','consent']}
       }),
     }),
     purchaseContract:'catalog-v1', async close(){try{await pool.end()}finally{privateAudio?.close()}},

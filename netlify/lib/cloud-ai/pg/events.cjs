@@ -1,83 +1,72 @@
 'use strict'
 
-const { randomUUID } = require('node:crypto')
+const { fail } = require('../domain.cjs')
 
-async function emitEvent(c, kind, accountId, subjectId, credits = null) {
-  const consumer = kind.startsWith('credits.') ? '04' : kind === 'data.deleted' ? '05' : null
+const consumerName = 'entitlements'
+const creditKinds = "e.kind IN ('credits.granted','credits.reversed')"
+const isEventId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)
+
+async function emitEvent(c, kind, accountId, subjectId, occurredAt, credits = null) {
   await c.query(`WITH event AS (
-    INSERT INTO cloud_ai.account_events(kind,account_id,subject_id,credits) VALUES($1,$2,$3,$4)
-    ON CONFLICT(kind,subject_id) DO NOTHING RETURNING event_id
-  ) INSERT INTO cloud_ai.event_deliveries(event_id,consumer)
-    SELECT event_id,$5 FROM event WHERE $5::text IS NOT NULL`, [kind, accountId, subjectId, credits, consumer])
+    INSERT INTO cloud_ai.account_events(kind,account_id,subject_id,occurred_at,credits) VALUES($1,$2,$3,$4,$5)
+    ON CONFLICT(kind,subject_id) DO NOTHING RETURNING event_id,kind
+  ) INSERT INTO cloud_ai.event_subscriptions(consumer,event_id)
+    SELECT $6,event_id FROM event e WHERE ${creditKinds}`, [kind, accountId, subjectId, new Date(occurredAt), credits, consumerName])
+}
+
+function requireConsumer(consumer) {
+  if (consumer !== consumerName) fail('unregistered_outbox_consumer', 403)
+}
+
+function envelope(row) {
+  const { event_id: eventId, kind: type, occurred_at, account_id: accountId, subject_id: id,
+    purchase_key: purchaseEventId, reason, credits } = row
+  const details = type === 'credits.granted' ? { grantId: id } : { reversalId: id, reason }
+  return { eventId, type, occurredAt: occurred_at.getTime(),
+    payload: { accountId, purchaseEventId, ...details, credits: Number(credits) } }
 }
 
 function deliveryOperations(tx, one) {
   return {
-    async deliverEvents({ consumer, transport, now = Date.now, signal, limit = 20, leaseMs = 30_000,
-      maxAttempts = 5, backoffMs = 1000 } = {}) {
-      if (!['04', '05'].includes(consumer) || typeof transport !== 'function' ||
-          ![[limit, 100], [leaseMs, 300_000], [maxAttempts, 100], [backoffMs, 300_000]]
-            .every(([value, max]) => Number.isInteger(value) && value >= 1 && value <= max))
-        throw new Error('invalid_event_delivery_configuration')
-      const summary = { delivered: 0, retried: 0, deadLettered: 0 }
-      for (let i = 0; i < limit && !signal?.aborted; i++) {
-        const leaseId = randomUUID()
-        const at = now()
-        const event = await tx(c => one(c, `WITH candidate AS (
-          SELECT event_id FROM cloud_ai.event_deliveries WHERE consumer=$1
-            AND delivered_at IS NULL AND dead_at IS NULL AND available_at<=$2
-            AND (lease_until IS NULL OR lease_until<=$2)
-          ORDER BY available_at,event_id LIMIT 1 FOR UPDATE SKIP LOCKED
-        ) UPDATE cloud_ai.event_deliveries d SET
-          dead_at=CASE WHEN d.attempts >= $5 THEN $2::timestamptz END,
-          lease_id=CASE WHEN d.attempts < $5 THEN $3::uuid END,
-          lease_until=CASE WHEN d.attempts < $5 THEN $4::timestamptz END,
-          attempts=d.attempts + CASE WHEN d.attempts < $5 THEN 1 ELSE 0 END
-        FROM candidate JOIN cloud_ai.account_events e USING(event_id)
-        WHERE d.event_id=e.event_id AND d.consumer=$1
-        RETURNING e.*,d.attempts,d.dead_at`,
-        [consumer, new Date(at), leaseId, new Date(at + leaseMs), maxAttempts]))
-        if (!event) break
-        if (event.dead_at) {
-          summary.deadLettered++
-          continue
+    async readOutbox({ consumer, cursor = null, limit = 20 } = {}) {
+      requireConsumer(consumer)
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) fail('invalid_outbox_limit')
+      if (cursor !== null && !isEventId(cursor)) fail('invalid_outbox_cursor')
+      return tx(async c => {
+        let position = '0'
+        if (cursor !== null) {
+          const anchor = await one(c, `SELECT s.stream_position FROM cloud_ai.event_subscriptions s
+            JOIN cloud_ai.account_events e USING(event_id)
+            WHERE s.consumer=$1 AND s.event_id=$2 AND ${creditKinds}`, [consumer, cursor])
+          if (!anchor) fail('invalid_outbox_cursor')
+          position = anchor.stream_position
         }
-        const { event_id: eventId, kind, account_id: accountId, subject_id: subjectId, credits } = event
-        const payload = kind === 'data.deleted' ? { accountId, requestId: subjectId }
-          : { accountId, [kind === 'credits.granted' ? 'grantId' : 'reversalId']: subjectId, credits: Number(credits) }
-        const ok = await send(transport, { eventId, kind, payload }, signal, leaseMs)
-        const finishedAt = now()
-        const dead = !ok && event.attempts >= maxAttempts
-        const delay = Math.min(300_000, backoffMs * 2 ** Math.min(event.attempts - 1, 20))
-        const acknowledged = await tx(c => one(c, `UPDATE cloud_ai.event_deliveries SET lease_id=NULL,lease_until=NULL,
-          delivered_at=CASE WHEN $4 THEN $5::timestamptz END,
-          dead_at=CASE WHEN $6 THEN $5::timestamptz END,available_at=$7
-          WHERE event_id=$1 AND consumer=$2 AND lease_id=$3 AND lease_until>$5 RETURNING event_id`,
-        [eventId, consumer, leaseId, ok, new Date(finishedAt), dead, new Date(finishedAt + delay)]))
-        if (acknowledged) summary[ok ? 'delivered' : dead ? 'deadLettered' : 'retried']++
-      }
-      return summary
+        const { rows } = await c.query(`SELECT e.event_id,e.kind,e.occurred_at,e.account_id,e.subject_id,e.credits,
+            COALESCE(p.intake_key,p.purchase_event_id::text) AS purchase_key,r.intake_reason AS reason
+          FROM cloud_ai.event_subscriptions s JOIN cloud_ai.account_events e USING(event_id)
+          LEFT JOIN cloud_ai.purchase_reversals r ON e.kind='credits.reversed' AND r.reversal_id=e.subject_id
+          LEFT JOIN cloud_ai.reversal_applications a ON a.reversal_id=r.reversal_id
+          JOIN cloud_ai.purchase_events p ON p.purchase_event_id=CASE WHEN e.kind='credits.granted'
+            THEN e.subject_id ELSE a.purchase_event_id END
+          WHERE s.consumer=$1 AND s.stream_position>$2 AND s.acknowledged_at IS NULL AND ${creditKinds}
+          ORDER BY s.stream_position LIMIT $3`, [consumer, position, limit + 1])
+        const page = rows.slice(0, limit)
+        // An exhausted scan restarts at the oldest pending event on the next poll.
+        return { events: page.map(envelope), nextCursor: rows.length > limit ? page.at(-1).event_id : null }
+      })
     },
-  }
-}
-
-async function send(transport, event, signal, leaseMs) {
-  const deadline = new AbortController()
-  const stop = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal
-  if (stop.aborted) return false
-  let cancel
-  const timer = setTimeout(() => deadline.abort(), leaseMs)
-  try {
-    return await Promise.race([
-      new Promise(resolve => {
-        cancel = () => resolve(false)
-        stop.addEventListener('abort', cancel, { once: true })
-      }),
-      Promise.resolve().then(() => transport(event, { signal: stop })).then(() => true, () => false),
-    ])
-  } finally {
-    clearTimeout(timer)
-    stop.removeEventListener('abort', cancel)
+    async ackOutbox({ consumer, eventId } = {}) {
+      requireConsumer(consumer)
+      if (!isEventId(eventId)) fail('outbox_event_not_found', 404)
+      await tx(async c => {
+        const args = [consumer, eventId]
+        const belongs = `e.event_id=s.event_id AND s.consumer=$1 AND s.event_id=$2 AND ${creditKinds}`
+        const changed = await one(c, `UPDATE cloud_ai.event_subscriptions s SET acknowledged_at=clock_timestamp()
+          FROM cloud_ai.account_events e WHERE ${belongs} AND s.acknowledged_at IS NULL RETURNING s.event_id`, args)
+        if (!changed && !await one(c, `SELECT s.event_id FROM cloud_ai.event_subscriptions s
+          JOIN cloud_ai.account_events e ON ${belongs}`, args)) fail('outbox_event_not_found', 404)
+      })
+    },
   }
 }
 

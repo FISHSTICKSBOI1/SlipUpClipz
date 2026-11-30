@@ -6,6 +6,8 @@ const { execFileSync } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 const { Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
 const { createCloudAiRuntimeFromEnv, runCloudAiMaintenance, CloudAiConfigError } = require('../../netlify/lib/cloud-ai/runtime.cjs')
+const { deliveryOperations } = require('../../netlify/lib/cloud-ai/pg/events.cjs')
+const { reportDeletionOverdue } = require('../../netlify/lib/cloud-ai/telemetry.cjs')
 
 const config = {
   CLOUD_AI_DATABASE_URL: 'postgresql://cloud_ai_app:private-db-example@127.0.0.1:5432/slipupclipz_cloud_ai',
@@ -83,6 +85,26 @@ test('runtime graph loads no Salad, pilot, or local-only broker modules', () => 
       await runtime.close()
     }).catch(error=>{console.error(error);process.exitCode=1})
   `], { windowsHide: true })
+})
+
+test('outbox rejects unregistered consumers and malformed options before opening a transaction', async () => {
+  const outbox = deliveryOperations(() => assert.fail('opened a transaction for an invalid call'))
+  const eventId = randomUUID()
+  for (const consumer of [undefined, '04', '05', 'ENTITLEMENTS', 'unknown']) {
+    await assert.rejects(outbox.readOutbox({ consumer }), { code: 'unregistered_outbox_consumer' })
+    await assert.rejects(outbox.ackOutbox({ consumer, eventId }), { code: 'unregistered_outbox_consumer' })
+  }
+  const consumer = 'entitlements'
+  for (const limit of [0, -1, 101, '1', 1.5])
+    await assert.rejects(outbox.readOutbox({ consumer, limit }), { code: 'invalid_outbox_limit' })
+  await assert.rejects(outbox.readOutbox({ consumer, cursor: 'unknown' }), { code: 'invalid_outbox_cursor' })
+  await assert.rejects(outbox.ackOutbox({ consumer, eventId: 'unknown' }), { code: 'outbox_event_not_found' })
+})
+
+test('deletion overdue telemetry contains only its fixed code and a positive integer count', () => {
+  const events = []
+  for (const count of [0, -1, 'private', 2]) reportDeletionOverdue(event => events.push(event), count)
+  assert.deepEqual(events, [{ code: 'deletion_overdue', count: 2 }])
 })
 
 test('request and maintenance telemetry emits only the fixed redacted fields', async t => {
