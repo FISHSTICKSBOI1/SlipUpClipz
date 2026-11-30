@@ -68,14 +68,6 @@ export function registerCloudAiIpc(handle: Handle, options: {
       if (args.length) throw new CloudDesktopError('invalid_request')
       return client.balance()
     },
-    'cloud-ai:request-capacity': (args: unknown[]) => {
-      if (args.length) throw new CloudDesktopError('invalid_request')
-      return client.capacity(true)
-    },
-    'cloud-ai:capacity-status': (args: unknown[]) => {
-      if (args.length) throw new CloudDesktopError('invalid_request')
-      return client.capacity()
-    },
     'cloud-ai:submit': (args: unknown[]) => {
       const value = args[0] as Partial<Parameters<Client['submit']>[0]> | null
       if (args.length !== 1 || !value || typeof value !== 'object'

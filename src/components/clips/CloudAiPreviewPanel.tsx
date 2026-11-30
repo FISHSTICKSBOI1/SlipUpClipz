@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import type { CloudCapacity } from '../../../electron/cloudAiClient'
 
 export type CloudAiPreview = {
   operatorSessionExpiresAt?: number
-  capacity?: (start?: boolean) => Promise<CloudCapacity>
   balance: () => Promise<number>
   submit: () => Promise<string>
   status: (id: string) => Promise<'queued' | 'running' | 'succeeded' | 'cancelled' | 'failed'>
@@ -13,17 +11,6 @@ export type CloudAiPreview = {
 
 type PreviewTake = { id: string; url: string }
 type PreviewAttempt = { id?: string; cancelled: boolean; cancellation?: ReturnType<CloudAiPreview['cancel']> }
-const capacityLabel: Record<CloudCapacity['phase'], string> = {
-  disabled: 'Cloud AI is paused.',
-  stopped: 'The shared worker is stopped.',
-  starting: 'Starting the shared worker…',
-  allocating: 'Waiting for a GPU…',
-  downloading: 'Downloading the worker image…',
-  initializing: 'Loading the voice model…',
-  ready: 'The shared worker is ready.',
-  interrupted: 'The worker was interrupted.',
-  stopping: 'The shared worker is shutting down…',
-}
 
 export function CloudAiPreviewPanel({ client, active, onBusyChange, recoveredJobId }: {
   client: CloudAiPreview
@@ -39,18 +26,12 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange, recoveredJob
   const [consent, setConsent] = useState(false)
   const [submissionUnconfirmed, setSubmissionUnconfirmed] = useState(false)
   const [takes, setTakes] = useState<PreviewTake[]>([])
-  const [capacity, setCapacity] = useState<CloudCapacity | null>(null)
-  const [watchCapacity, setWatchCapacity] = useState(false)
-  const [starting, setStarting] = useState(false)
   const pending = useRef<PreviewAttempt | null>(null)
   const urls = useRef<string[]>([])
   const alive = useRef(true)
   const mountedClient = useRef(client)
   const resumed = useRef(false)
   const operatorManaged = client.operatorSessionExpiresAt !== undefined
-  const capacityAllowsSubmit = !client.capacity || (operatorManaged
-    ? !!capacity && ['allocating', 'downloading', 'initializing', 'ready'].includes(capacity.phase)
-    : capacity?.phase === 'ready')
   const panel = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -84,39 +65,6 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange, recoveredJob
     return () => { current = false }
   }, [active, client])
 
-  useEffect(() => {
-    if (!active || (!operatorManaged && !watchCapacity) || !client.capacity) return
-    let current = true
-    let timer: ReturnType<typeof setTimeout>
-    async function poll() {
-      try {
-        const observed = await client.capacity!()
-        if (current) setCapacity(observed)
-      } catch {
-        if (current) setCapacity(null)
-      } finally {
-        if (current && Date.now() < (client.operatorSessionExpiresAt ?? Infinity)) timer = setTimeout(poll, 800)
-      }
-    }
-    void poll()
-    return () => { current = false; clearTimeout(timer) }
-  }, [active, client, operatorManaged, watchCapacity])
-
-  async function startWorker() {
-    if (!client.capacity || starting) return
-    setStarting(true)
-    setError('')
-    setWatchCapacity(true)
-    try {
-      const started = await client.capacity(true)
-      if (alive.current) setCapacity(started)
-    } catch {
-      if (alive.current) setError('Could not confirm the start request. Check the worker status before trying again.')
-    } finally {
-      if (alive.current) setStarting(false)
-    }
-  }
-
   function cancelAttempt(attempt: PreviewAttempt) {
     attempt.cancelled = true
     if (attempt.id && !attempt.cancellation) {
@@ -127,8 +75,7 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange, recoveredJob
   }
 
   async function generate(existingId?: string) {
-    if (pending.current || (!existingId && (!consent || submissionUnconfirmed || balance === null ||
-      balance < 1 || !capacityAllowsSubmit))) return
+    if (pending.current || (!existingId && (!consent || submissionUnconfirmed || balance === null || balance < 1))) return
     const deadline = client.operatorSessionExpiresAt ?? Date.now() + 30 * 60_000
     const attempt: PreviewAttempt = { cancelled: false }
     pending.current = attempt
@@ -212,19 +159,6 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange, recoveredJob
           <div><dt className="text-xs text-ink-muted">Simulated cost</dt><dd>1 test credit</dd></div>
         </dl>
       </div>
-      {client.capacity && (
-        <div className="space-y-2">
-          <p className="helper-text" role="status">
-            {operatorManaged && 'The GPU is started by the operator. '}
-            {operatorManaged && !capacity ? 'Checking worker availability.' : capacity ? capacityLabel[capacity.phase] : starting ? capacityLabel.starting : 'Request Cloud AI to check worker availability.'}
-            {capacity?.downloadPercent !== undefined && ` ${capacity.downloadPercent}%`}
-          </p>
-          {!operatorManaged && (!capacity || capacity.phase === 'stopped') && (
-            <button type="button" className="btn-secondary" disabled={starting || balance === null || balance < 1}
-              onClick={() => void startWorker()}>Start shared worker</button>
-          )}
-        </div>
-      )}
       <label className="flex items-start gap-2 text-sm text-ink-soft">
         <input type="checkbox" className="mt-1 accent-accent" checked={consent} disabled={busy}
           onChange={event => setConsent(event.target.checked)} />
@@ -234,8 +168,7 @@ export function CloudAiPreviewPanel({ client, active, onBusyChange, recoveredJob
       {status && <p className="helper-text" aria-hidden="true">{status}</p>}
       {error && <p role="alert" className="text-sm text-red-300">{error}</p>}
       <div className="flex flex-wrap gap-2">
-        <button type="button" className="btn-primary" disabled={!consent || submissionUnconfirmed || busy || balance === null || balance < 1
-          || !capacityAllowsSubmit}
+        <button type="button" className="btn-primary" disabled={!consent || submissionUnconfirmed || busy || balance === null || balance < 1}
           onClick={() => void generate()}>
           {takes.length ? 'Simulate another generation' : 'Simulate generation'}
         </button>
