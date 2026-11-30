@@ -8,7 +8,7 @@ const directory = path.resolve(__dirname, '../../../../db/cloud-ai/migrations')
 function readMigration(version, file) {
   const bytes = readFileSync(file)
   const sql = bytes.toString('utf8')
-  if (/\b(?:DROP|TRUNCATE|DELETE\s+FROM)\b/i.test(sql)) throw new Error('unsafe_migration')
+  if (/\b(?:DROP(?! NOT NULL\b)|TRUNCATE|DELETE\s+FROM)\b/i.test(sql)) throw new Error('unsafe_migration')
   return { version, sql, checksum: createHash('sha256').update(bytes).digest('hex') }
 }
 
@@ -45,6 +45,7 @@ const productionManifest = [
   ['production-migrations/013_contract_v12.sql', '918834c18c528ef8ae6ceb92ada02a209efcd32f60f74de36016c90e29750bf1'],
   [path.join(__dirname, 'migrations/014_private_media.sql'), '3ea58735b38639728c212bd98080f01911ed8427190c3d8864f3aaecdfed4a56'],
   ['production-migrations/015_consent_contract.sql', 'cdf171e0b918ab414c91cb94db7a3062cdbe57718ec64837d2beae0558d4a064'],
+  ['production-migrations/016_api_hardening.sql', 'b7a5e4e756773bcc7db21eb24c7accf4490a5de236e86b5d2c81963931210e84'],
 ]
 function productionMigrationFiles() {
   let previous = 0

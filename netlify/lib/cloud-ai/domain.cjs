@@ -2,7 +2,12 @@
 const { step6Kind, step6Protocol, isVerifiedStep6 } = require('./provider/capabilities.cjs')
 const ACTIVE = new Set(['queued', 'running'])
 class CloudError extends Error {
-  constructor(code, status = 400) { super(code); this.code = code; this.status = status }
+  constructor(code, status = 400, retryAfter) {
+    super(code)
+    this.code = code
+    this.status = status
+    if (retryAfter !== undefined) this.retryAfter = retryAfter
+  }
 }
 function fail(code, status) { throw new CloudError(code, status) }
 function identifier(value) {

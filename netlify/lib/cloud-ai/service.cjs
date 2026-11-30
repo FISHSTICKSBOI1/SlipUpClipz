@@ -85,17 +85,18 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   async function createJob(token,input){
     const owner=await principal(token)
     const checkRevocation=verifiedPrincipals.has(token) && port.checkConsentRevocation
-    if(unavailable){
-      if(checkRevocation && typeof input?.consentId==='string' && /^[A-Za-z0-9_-]{1,100}$/.test(input.consentId))
-        await checkRevocation({owner,consentId:input.consentId})
-      fail('capacity_unavailable',503)
-    }
     const request={key:identifier(input?.idempotencyKey),referenceId:identifier(input?.referenceId),consentId:identifier(input?.consentId),text:text(input?.text,500),refText:text(input?.refText,300)}
     syntheticPilot?.assertPrompt(owner,request)
     const fingerprint=createHash('sha256').update(JSON.stringify(request)).digest('hex')
     const replay=()=>port.replay({owner,key:request.key,fingerprint})
     if(step6)return step6.admit(replay,reserve)
-    return await replay() ?? reserve()
+    const prior=await replay()
+    if(prior)return prior
+    if(unavailable){
+      if(checkRevocation)await checkRevocation({owner,consentId:request.consentId})
+      fail('capacity_unavailable',503)
+    }
+    return reserve()
 
     async function reserve(){
       if(checkRevocation)await checkRevocation({owner,consentId:request.consentId})

@@ -3,9 +3,9 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
 const { randomUUID } = require('node:crypto')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawn } = require('node:child_process')
 const { once } = require('node:events')
-const { mkdtempSync, readFileSync, realpathSync, rmSync } = require('node:fs')
+const { closeSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync } = require('node:fs')
 const { createServer } = require('node:net')
 const { tmpdir } = require('node:os')
 const { join, resolve } = require('node:path')
@@ -24,6 +24,7 @@ test('production manifest pins the ordered shared database migrations', () => {
     '013_contract_v12.sql',
     '014_private_media.sql',
     '015_consent_contract.sql',
+    '016_api_hardening.sql',
   ])
   assert.equal(production[0].checksum, migrationFiles()[0].checksum)
 })
@@ -80,7 +81,7 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
   await once(listener, 'listening')
   const { port } = listener.address()
   await new Promise(done => listener.close(done))
-  let started = false, primary
+  let started = false, primary, foreground, foregroundExited
   const clients = [], repos = []
   const open = async (user, database = db) => {
     const client = new Client({ host: '127.0.0.1', port, user, database, ssl: false, connectionTimeoutMillis: 5000 })
@@ -90,7 +91,23 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
   }
   try {
     run('initdb', ['-A', 'trust', '-U', 'cloud_test_bootstrap', '-D', data])
-    try {
+    if (process.platform === 'win32') {
+      // pg_ctl start requires a restricted Windows token, unavailable in some sandboxes.
+      const log = openSync(join(root, 'postgres.log'), 'w')
+      try {
+        foreground = spawn(join(resolve(bin), 'postgres.exe'), ['-D', data, '-h', '127.0.0.1', '-p', String(port)],
+          { stdio: ['ignore', log, log], windowsHide: true })
+        foregroundExited = new Promise(done => foreground.once('close', done))
+        await once(foreground, 'spawn')
+      } finally { closeSync(log) }
+      started = true
+      let listening = false
+      for (let i = 0; i < 100 && foreground.exitCode === null && !listening; i++) {
+        try { run('pg_isready', ['-h', '127.0.0.1', '-p', String(port)]); listening = true }
+        catch { await new Promise(done => setTimeout(done, 50)) }
+      }
+      assert.ok(listening, readFileSync(join(root, 'postgres.log'), 'utf8'))
+    } else try {
       run('pg_ctl', ['-D', data, '-l', join(root, 'postgres.log'), '-o', `-h 127.0.0.1 -p ${port}`, '-w', 'start'],
         ['ignore','ignore','inherit'])
     } catch (error) {
@@ -459,6 +476,184 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       assert.equal(after.statusCode,403)
       assert.deepEqual(JSON.parse(after.body),{error:'consent_revoked'})
     })
+    await t.test('production job limits serialize competing admissions and preserve replay', async () => {
+      const limited = createPostgresRepository({ config, limits: { maxJobsPerMinute: 2, maxActivePerAccount: 1 } })
+      repos.push(limited)
+      const owner = 'hardening-job-limits'
+      for (let i = 0; i < 3; i++) await grant(`hardening-job-${i}`, owner)
+      const inputs = []
+      for (let i = 0; i < 3; i++) inputs.push(await admission(owner, `limited-job-${i}`))
+      const results = await Promise.allSettled(inputs.slice(0, 2).map(input => limited.admit(input)))
+      const winner = results.findIndex(result => result.status === 'fulfilled')
+      assert.notEqual(winner, -1)
+      const rejected = results[1 - winner].reason
+      assert.equal(rejected.code, 'rate_limited')
+      assert.equal(rejected.retryAfter, 60)
+      const id = results[winner].value.id
+      assert.equal((await limited.admit(inputs[winner])).id, id)
+      await limited.settle({ id, status: 'cancelled', at })
+      const second = await limited.admit({ ...inputs[1 - winner], at: at + 1000 })
+      await limited.settle({ id: second.id, status: 'cancelled', at: at + 1000 })
+      await assert.rejects(limited.admit({ ...inputs[2], at: at + 20_000 }),
+        { code: 'rate_limited', retryAfter: 40 })
+      assert.equal((await limited.admit({ ...inputs[2], at: at + 60_000 - 1 }).catch(error => error)).retryAfter, 1)
+    })
+
+    const { createCloudAiRuntimeFromEnv, runCloudAiMaintenance } = require('../../netlify/lib/cloud-ai/runtime.cjs')
+    const { createBrokerOutputMedia } = require('../../netlify/lib/cloud-ai/private-audio.cjs')
+    const { digest } = require('../../netlify/lib/cloud-ai/reference-storage.cjs')
+    const { wav } = require('./fixtures.cjs')
+    const key = Buffer.alloc(32, 91)
+    const hardenedEnv = { ...env, CLOUD_AI_MEDIA_KEY: key.toString('base64'), CLOUD_AI_REFERENCE_GRANTS_PER_MINUTE: '1' }
+    const telemetry = () => {}
+    const runtime = createCloudAiRuntimeFromEnv(hardenedEnv, { telemetry })
+    const broker = createPostgresRepository({ config, mediaKey: key, privateReferences: true })
+    repos.push(runtime, broker)
+    const audio = wav()
+    const issue = async (owner, consent) => runtime.handleCloudAi({ httpMethod: 'POST', path: '/cloud-ai/references',
+      body: JSON.stringify({ consentId: consent.consentId, sha256: digest(audio), requestDigest: sha256 }) },
+    { accountId: owner, scopes: ['cloud-ai:generate'] })
+    let deletionOwner, deletionReference
+    await t.test('reference grant races share one durable window and HTTP returns its deadline', async () => {
+      deletionOwner = await runtime.resolveAccount('auth0|hardening-deletion')
+      const consents = await Promise.all([0, 1].map(() => broker.recordConsent({ owner: deletionOwner, version: 'v1.2' })))
+      const responses = await Promise.all(consents.map(consent => issue(deletionOwner, consent)))
+      assert.deepEqual(responses.map(response => response.statusCode).sort(), [200, 429])
+      const rejected = responses.find(response => response.statusCode === 429)
+      assert.deepEqual(JSON.parse(rejected.body), { error: 'rate_limited' })
+      assert.ok(+rejected.headers['Retry-After'] > 0 && +rejected.headers['Retry-After'] <= 60)
+      const index = responses.findIndex(response => response.statusCode === 200)
+      deletionReference = JSON.parse(responses[index].body).referenceId
+      assert.equal((await issue(deletionOwner, consents[index])).body, responses[index].body)
+      assert.equal((await runtime.handleCloudAi({ httpMethod: 'POST', path: `/cloud-ai/references/${deletionReference}`,
+        isBase64Encoded: true, body: audio.toString('base64') },
+      { accountId: deletionOwner, scopes: ['cloud-ai:generate'] })).statusCode, 200)
+    })
+
+    let deletion
+    await t.test('delete resumes across bounded runs and commits one event with preserved ledger linkage', async () => {
+      assert.ok(deletionReference)
+      await grant('hardening-delete', deletionOwner)
+      const input = await admission(deletionOwner, 'deletion-active-job')
+      const active = await repo.admit(input)
+      const app = await open('cloud_ai_app')
+      await assert.rejects(app.query('DELETE FROM cloud_ai.reference_uploads WHERE reference_id=$1', [deletionReference]),
+        { code: '23514' })
+      await assert.rejects(app.query("DELETE FROM cloud_ai.outbox WHERE job_id=$1", [active.id]), { code: '23514' })
+      deletion = await repo.requestAccountDeletion({ owner: deletionOwner, at: Date.now() })
+      const run = options => runCloudAiMaintenance({ ...hardenedEnv, CLOUD_AI_MAINTENANCE_BATCH_SIZE: '1' },
+        { now: Date.now, telemetry, ...options })
+      assert.equal((await run({ signal: AbortSignal.abort() })).aborted, true)
+      await admin.query('BEGIN')
+      try {
+        await admin.query('SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1 FOR NO KEY UPDATE', [deletionOwner])
+        await run()
+        assert.equal((await admin.query('SELECT completed_at FROM cloud_ai.account_deletion_requests WHERE request_id=$1',
+          [deletion.requestId])).rows[0].completed_at, null)
+      } finally { await admin.query('ROLLBACK') }
+      let state
+      for (let i = 0; i < 18; i++) {
+        await Promise.all([run(), run()])
+        state = await repo.requestAccountDeletion({ owner: deletionOwner, at: Date.now() })
+        if (state.state === 'completed') break
+      }
+      assert.deepEqual(state, { ...deletion, state: 'completed' })
+      await run()
+      const { rows: [saved] } = await admin.query(`SELECT j.fingerprint,j.reference_id,j.consent_id,j.idempotency_key,
+        (SELECT count(*)::int FROM cloud_ai.ledger_entries WHERE job_id=j.job_id) AS ledger,
+        (SELECT count(*)::int FROM cloud_ai.purchase_events WHERE account_id=j.account_id) AS purchases,
+        (SELECT count(*)::int FROM cloud_ai.consents WHERE account_id=j.account_id) AS consents,
+        (SELECT count(*)::int FROM cloud_ai.private_media_objects WHERE account_id=j.account_id AND ciphertext IS NOT NULL) AS media,
+        (SELECT count(*)::int FROM cloud_ai.account_events WHERE kind='data.deleted' AND subject_id=$2) AS events
+        FROM cloud_ai.jobs j WHERE job_id=$1`, [active.id, deletion.requestId])
+      assert.deepEqual(saved, { fingerprint: null, reference_id: null, consent_id: null, idempotency_key: null,
+        ledger: 2, purchases: 1, consents: 3, media: 0, events: 1 })
+      await assert.rejects(repo.getOwned({ owner: deletionOwner, id: active.id }), { code: 'job_not_found' })
+    })
+
+    await t.test('concurrent maintenance erases expired output and reference, then scrubs metadata at retention', async () => {
+      const owner = await runtime.resolveAccount('auth0|hardening-retention')
+      const consent = await broker.recordConsent({ owner, version: 'v1.2' })
+      const response = await issue(owner, consent)
+      assert.equal(response.statusCode, 200)
+      const { referenceId } = JSON.parse(response.body)
+      await grant('hardening-retention', owner)
+      const input = await admission(owner, 'hardening-retention-job')
+      const jobAt = Date.now()
+      const admitted = await repo.admit({ ...input, at: jobAt })
+      const workerId = randomUUID()
+      const running = await repo.claim({ id: admitted.id, workerId, policy, at: jobAt })
+      await repo.markDispatch({ id: admitted.id, executionId: running.executionId, workerId, at: jobAt })
+      await repo.complete({ id: admitted.id, at: jobAt, ack: {
+        executionId: running.executionId, terminal: true, durable: true, fenced: true,
+      } })
+      const write = await repo.beginWrite({ id: admitted.id, policy, at: jobAt })
+      const outputExpiresAt = jobAt + 30_000
+      const media = createBrokerOutputMedia(broker.privateAudio)
+      await media.putOutput(admitted.id, audio, outputExpiresAt, { owner, writeId: write.id, objectKey: write.objectKey })
+      await repo.closeWrite({ id: admitted.id, writeId: write.id, at: jobAt })
+      await repo.settle({ id: admitted.id, status: 'succeeded', writeId: write.id, outputExpiresAt, at: jobAt })
+      await admin.query('INSERT INTO cloud_ai.job_secrets VALUES($1,$2,$3)', [admitted.id, 'legacy prompt', 'legacy reference text'])
+      const run = now => runCloudAiMaintenance(hardenedEnv, { now, telemetry })
+      const now = Date.now() + 6 * 60_000
+      const batches = await Promise.all([run(now), run(now)])
+      assert.equal(batches.reduce((n, result) => n + result.textsErased, 0), 1)
+      assert.equal((await admin.query('SELECT state FROM cloud_ai.reference_uploads WHERE reference_id=$1',
+        [referenceId])).rows[0].state, 'deleted')
+      assert.deepEqual((await admin.query('SELECT ciphertext,sha256,expires_at FROM cloud_ai.private_media_objects WHERE write_id=$1',
+        [write.id])).rows[0], { ciphertext: null, sha256: null, expires_at: null })
+      assert.equal((await repo.getOwned({ id: admitted.id, owner })).status, 'succeeded')
+      assert.equal((await run(now)).textsErased, 0)
+      const old = jobAt + 90 * 86_400_000
+      await Promise.all([run(old), run(old)])
+      await assert.rejects(repo.getOwned({ id: admitted.id, owner }), { code: 'job_not_found' })
+      assert.equal((await run(old)).jobsScrubbed, 0)
+    })
+
+    await t.test('named delivery retries stable IDs, honors backoff, and dead-letters failed transport', async () => {
+      const credits = []
+      let clock = Date.now() + 1000
+      const now = () => clock
+      const deliver = (consumer, transport, options) => runtime.deliverEvents({ consumer, transport, now, ...options })
+      while ((await deliver('04', event => credits.push(event.kind), { limit: 100 })).delivered > 0) {}
+      assert.ok(credits.includes('credits.granted') && credits.includes('credits.reversed'))
+      await grant('hardening-outbox', 'hardening-outbox')
+      clock = Date.now() + 1000
+      const sent = []
+      const transport = event => { sent.push(event); throw new Error('private transport details') }
+      const options = { limit: 1, maxAttempts: 2, backoffMs: 1000 }
+      const first = await Promise.all([deliver('04', transport, options), deliver('04', transport, options)])
+      assert.equal(first.reduce((n, result) => n + result.retried, 0), 1)
+      assert.equal((await deliver('04', transport, options)).retried, 0)
+      clock += 1000
+      assert.equal((await deliver('04', transport, options)).deadLettered, 1)
+      assert.deepEqual(sent, [sent[0], sent[0]])
+      assert.equal(sent[0].kind, 'credits.granted')
+      for (const str of ['private transport details', 'hardening-outbox']) {
+        const record = await admin.query('SELECT to_jsonb(d) AS fields FROM cloud_ai.event_deliveries d WHERE event_id=$1',
+          [sent[0].eventId])
+        assert.equal(JSON.stringify(record.rows).includes(str), false)
+        assert.ok(record.rows[0].fields.dead_at)
+      }
+      const deleted = []
+      await deliver('05', event => deleted.push(event))
+      assert.ok(deleted.some(event => event.kind === 'data.deleted' && event.payload.requestId === deletion.requestId))
+      assert.equal((await deliver('05', event => deleted.push(event))).delivered, 0)
+
+      await grant('hardening-lease', 'hardening-outbox')
+      clock = Date.now() + 1000
+      let started, finish
+      const claimed = new Promise(resolve => { started = resolve })
+      const hold = new Promise(resolve => { finish = resolve })
+      const lease = { limit: 1, leaseMs: 1000 }
+      const stale = deliver('04', event => { started(event); return hold }, lease)
+      try {
+        const original = await Promise.race([claimed, stale.then(() => assert.fail('delivery was not claimed'))])
+        clock += lease.leaseMs + 1
+        assert.equal((await deliver('04', event => assert.deepEqual(event, original), lease)).delivered, 1)
+      } finally { finish() }
+      assert.deepEqual(await stale, { delivered: 0, retried: 0, deadLettered: 0 })
+    })
   } catch (error) {
     primary = error
     throw error
@@ -470,8 +665,12 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
     let stopped = !started
     if (started) try {
       run('pg_ctl', ['-D', data, '-m', 'fast', '-w', 'stop'])
+      await foregroundExited
       stopped = true
-    } catch (error) { errors.push(error) }
+    } catch (error) {
+      errors.push(error)
+      if (foreground) { foreground.kill(); await foregroundExited; stopped = true }
+    }
     if (stopped) try {
       rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 })
     } catch (error) { errors.push(error) }
