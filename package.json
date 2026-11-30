@@ -57,7 +57,8 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "package.json"
+      "package.json",
+      "build/cloud-ai/production.json"
     ],
     "directories": {
       "output": "release",
