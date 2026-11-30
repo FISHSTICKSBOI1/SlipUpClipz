@@ -23,6 +23,7 @@ import {
 import { destroyCaptureNotificationOverlay, isCaptureNotificationWindow } from './captureNotification.js'
 import { registerAiComponentIpc } from './aiComponentIpc.js'
 import { registerUpdaterIpc, setupAutoUpdater } from './updater.js'
+import { prepareCloudAiWindow } from './cloudAiWindow.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -44,6 +45,7 @@ if (process.platform === 'win32') {
 let mainWindow: BrowserWindow | null = null
 /** True only when the user (or updater) intentionally exits — not hide-to-tray. */
 let intentionalQuitting = false
+let cloudAiEnabled = false
 
 function getMainWindow(): BrowserWindow | null {
   return mainWindow
@@ -105,6 +107,10 @@ function createWindow() {
   mainWindow.setResizable(true)
   mainWindow.setFullScreenable(true)
   applyHiddenMenuBar(mainWindow)
+  if (cloudAiEnabled && process.platform !== 'darwin') {
+    mainWindow.setAutoHideMenuBar(false)
+    mainWindow.setMenuBarVisibility(true)
+  }
 
   const emitWindowState = (): void => {
     if (!mainWindow || mainWindow.isDestroyed()) return
@@ -212,9 +218,12 @@ if (!gotSingleInstanceLock) {
   registerUpdaterIpc(getMainWindow)
   registerAiComponentIpc(getMainWindow)
   setTrayQuitHandler(requestAppQuit)
+  const installCloudAi = prepareCloudAiWindow(getMainWindow, path.join(__dirname, 'preload.mjs'))
 
   app.whenReady().then(() => {
     setupApplicationMenu()
+    installCloudAi?.()
+    cloudAiEnabled = installCloudAi !== null
     setupSystemAudioCapture()
 
     session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
