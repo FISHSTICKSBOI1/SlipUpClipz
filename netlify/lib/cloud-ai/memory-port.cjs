@@ -59,6 +59,7 @@ function memoryPort(repository, sharedGpu = false) {
     }),
     get: ({id})=>tx(s=>s.jobs.get(id)),
     getOwned: ({owner,id})=>tx(s=>view(owned(s,owner,id))),
+    getOwnedByKey: ({owner,key})=>tx(s=>view(owned(s,owner,s.requestKeys.get(`${owner}:${key}`)))),
     balance: ({owner})=>tx(s=>{const a=s.accounts.get(owner);return {available:a?a.balance-a.held:0,reserved:a?.held||0}}),
     claim: ({id,workerId,policy:p,at})=>tx(s=>{
       const j=s.jobs.get(id);if(!j||j.status!=='queued')return null

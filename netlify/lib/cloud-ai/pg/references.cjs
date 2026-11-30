@@ -8,11 +8,14 @@ function upload(row) {
     sha256: row.sha256, writeId: row.write_id, expiresAt: row.expires_at.getTime(), state: row.state }
 }
 
-function postgresReferences(tx, one, date, confirmReferenceErasure) {
+function postgresReferences(tx, one, date, confirmReferenceErasure, productionContract) {
+  const deleting = owner => productionContract ? `EXISTS(SELECT 1 FROM cloud_ai.account_deletion_requests d
+    WHERE d.account_id=${owner})` : 'false'
   return {
     issueReference: input => tx(async c => {
       const { owner, consentId, sha256, requestDigest, referenceId, writeId, at, expiresAt } = input
       await c.query('SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1 FOR KEY SHARE', [owner])
+      if (productionContract && await one(c, `SELECT 1 WHERE ${deleting('$1')}`, [owner])) fail('cloud_access_denied', 403)
       await c.query('SELECT cloud_ai.lock_consent($1)', [consentId])
       const record = await one(c, `SELECT c.*,s.request_digest FROM cloud_ai.consents c
         JOIN cloud_ai.reference_consent_scopes s USING(consent_id) WHERE c.consent_id=$1`, [consentId])
@@ -34,7 +37,8 @@ function postgresReferences(tx, one, date, confirmReferenceErasure) {
       if (!r || r.sha256 !== sha256 || r.expiresAt <= at) fail('invalid_reference')
       await c.query('SELECT cloud_ai.lock_consent($1)', [r.consentId])
       const consent = await one(c, `SELECT 1 FROM cloud_ai.consents WHERE consent_id=$1 AND status='verified'
-        AND expires_at>clock_timestamp() AND $2::timestamptz>clock_timestamp()`, [r.consentId, date(r.expiresAt)])
+        AND expires_at>clock_timestamp() AND $2::timestamptz>clock_timestamp()
+        AND NOT ${deleting('cloud_ai.consents.account_id')}`, [r.consentId, date(r.expiresAt)])
       if (!consent) fail('verified_permission_required', 403)
       if (!['issued', 'writing', 'ready'].includes(r.state)) fail('reference_not_available', 409)
       if (r.state === 'issued') {
@@ -44,6 +48,10 @@ function postgresReferences(tx, one, date, confirmReferenceErasure) {
       return r
     }),
     finishReference: ({ owner, referenceId, writeId, bytes, durationMs }) => tx(async c => {
+      if (productionContract) {
+        await c.query('SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1 FOR KEY SHARE', [owner])
+        if (await one(c, `SELECT 1 WHERE ${deleting('$1')}`, [owner])) fail('cloud_access_denied', 403)
+      }
       const r = await one(c, 'SELECT cloud_ai.finish_reference_upload($1,$2,$3,$4,$5) AS ok',
         [referenceId, owner, writeId, bytes, durationMs])
       if (r?.ok === true) return
@@ -62,7 +70,7 @@ function postgresReferences(tx, one, date, confirmReferenceErasure) {
     dueReferences: ({ at }) => tx(async c => (await c.query(`WITH due AS (
         SELECT u.reference_id FROM cloud_ai.reference_uploads u JOIN cloud_ai.consents c USING(consent_id)
         WHERE (u.state='retired' AND u.cleanup_at<=$1) OR
-          (u.state IN ('issued','writing','ready') AND (u.expires_at<=$1 OR c.status='revoked' OR c.expires_at<=$1))
+          (u.state IN ('issued','writing','ready') AND (u.expires_at<=$1 OR c.status='revoked' OR c.expires_at<=$1 OR ${deleting('u.account_id')}))
         ORDER BY u.cleanup_at,u.reference_id LIMIT 20 FOR UPDATE OF u SKIP LOCKED
       ) UPDATE cloud_ai.reference_uploads u SET state='retired',cleanup_at=$2
         FROM due WHERE u.reference_id=due.reference_id RETURNING u.*`, [date(at), date(at + 60_000)])).rows.map(upload)),
@@ -82,7 +90,8 @@ function postgresReferences(tx, one, date, confirmReferenceErasure) {
       AND j.account_id=u.account_id AND j.consent_id=u.consent_id AND j.reference_sha256=u.sha256
       AND u.state='claimed' AND j.status='running' AND e.state='occupied' AND e.dispatch_started_at IS NOT NULL
       AND j.run_until>clock_timestamp() AND e.lease_until>clock_timestamp()
-      AND u.expires_at>clock_timestamp() AND c.expires_at>clock_timestamp() AND c.status='verified'`,
+      AND u.expires_at>clock_timestamp() AND c.expires_at>clock_timestamp() AND c.status='verified'
+      AND NOT ${deleting('u.account_id')}`,
     [referenceId, owner, sha256, jobId, executionId]))),
   }
 }

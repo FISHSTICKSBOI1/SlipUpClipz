@@ -5,7 +5,7 @@ const { memoryPort } = require('./memory-port.cjs')
 const { createReferences, requestDigest } = require('./references.cjs')
 const { createSharedGpu } = require('./shared-gpu.cjs')
 const { batchDispatch } = require('./dispatch-batch.cjs')
-const { isIsolatedHostedProvider, syntheticPolicyFor } = require('./provider/hosted-pilot.cjs')
+const { isIsolatedHostedProvider, syntheticPolicyFor } = require('./provider/capabilities.cjs')
 const { step6For, step6Kind } = require('./provider/step6-job.cjs')
 const MODEL = Object.freeze({
   id: 'Qwen/Qwen3-TTS-12Hz-0.6B-Base',
@@ -51,7 +51,7 @@ async function bounded(operation, ms, code, signal) {
 // Persistence operations are atomic; external I/O never runs inside them.
 function createCloudService({ repository, authenticate, verifyPurchase, media, referenceStorage, provider,
   now=Date.now, policy:overrides={}, sharedGpu }) {
-  if(!repository || typeof authenticate!=='function' || !media || !provider?.generate)throw Error('Cloud server dependencies are required')
+  if(!repository || (authenticate!==undefined&&typeof authenticate!=='function') || !media || !provider?.generate)throw Error('Cloud server dependencies are required')
   const port=repository.transaction ? memoryPort(repository, !!sharedGpu) : repository
   const batchSize=sharedGpu?.maxBatchSize ?? 4
   const hosted=isIsolatedHostedProvider(provider)
@@ -72,7 +72,10 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   const policy=Object.freeze({...DEFAULT_POLICY,...overrides})
   for(const n of Object.values(policy))if(!Number.isSafeInteger(n)||n<1)throw Error('Invalid cloud policy')
   const controllers=new Map(),workerId=randomUUID()
+  const verifiedPrincipals=new WeakMap()
   async function principal(token){
+    const verified=verifiedPrincipals.get(token)
+    if(verified)return verified
     let p;try{p=await authenticate(token)}catch{fail('unauthenticated',401)}
     if(!p||typeof p.subject!=='string'||!/^[a-zA-Z0-9_-]{1,100}$/.test(p.subject)||!Number.isFinite(p.expiresAt)||p.expiresAt<=now())fail('unauthenticated',401)
     if(p.cloudAllowed!==true || (syntheticPilot && !syntheticPilot.accounts.includes(p.subject)))fail('cloud_access_denied',403);return p.subject
@@ -194,9 +197,11 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   async function cancelJob(token,id){
     const owner=await principal(token);identifier(id)
     const result=await port.settle({id,owner,status:'cancelled',at:now(),error:'cancelled'})
-    controllers.get(id)?.abort();await cleanup(id);return result
+    if(result.status==='cancelled'){controllers.get(id)?.abort();await cleanup(id)}
+    return result
   }
   async function getJob(token,id){return port.getOwned({owner:await principal(token),id:identifier(id)})}
+  async function findJob(token,key){return port.getOwnedByKey({owner:await principal(token),key:identifier(key)})}
   async function balance(token){return port.balance({owner:await principal(token)})}
   async function readOutput(token,id,{signal}={}){
     const owner=await principal(token);identifier(id)
@@ -270,7 +275,20 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     finally{await port.finishOutbox({id:event.id,workerId,lease:event.lease,at:now(),ok})}
     return true
   }
-  return Object.freeze({createJob,getJob,cancelJob,readOutput,balance,grantPurchase,runJob,sweep,workOnce,
+  function forVerifiedAccount(accountId) {
+    if(step6||hosted||typeof accountId!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(accountId))fail('unauthenticated',401)
+    const context={}
+    verifiedPrincipals.set(context,accountId)
+    const bind=operation=>(...args)=>operation(context,...args)
+    return Object.freeze({
+      createJob:bind(createJob),getJob:bind(getJob),findJob:bind(findJob),cancelJob:bind(cancelJob),
+      readOutput:bind(readOutput),balance:bind(balance),
+      ...(references && {authorizeReference:bind(references.authorizeReference),stageReference:bind(references.stageReference),
+        releaseUnclaimed:bind(references.releaseUnclaimed)}),
+      ...(port.requestAccountDeletion && {requestAccountDeletion:()=>port.requestAccountDeletion({owner:accountId,at:now()})}),
+    })
+  }
+  return Object.freeze({createJob,getJob,findJob,cancelJob,readOutput,balance,grantPurchase,runJob,sweep,workOnce,forVerifiedAccount,
     ...(step6 && {
       async requestCapacity(token){await principal(token);return step6.status()},
       async capacityStatus(token){await principal(token);return step6.status()},

@@ -4,6 +4,19 @@ const assert=require('node:assert/strict')
 const {EventEmitter}=require('node:events')
 const {createPostgresRepository}=require('../../netlify/lib/cloud-ai/pg/repository.cjs')
 const config={user:'cloud_ai_app',database:'slipupclipz_cloud_ai'}
+test('pooled transactions set search path and timeouts locally before application SQL', async()=>{
+  const pool=new EventEmitter(), calls=[]
+  pool.connect=async()=>({
+    async query(sql){calls.push(sql);return {rows:[]}},
+    release(){},
+  })
+  const repo=createPostgresRepository({config:{...config,lock_timeout:1250},pool})
+  assert.deepEqual(await repo.balance({owner:'test'}),{available:0,reserved:0})
+  assert.equal(calls[0],'BEGIN ISOLATION LEVEL READ COMMITTED')
+  assert.equal(calls[1],'SET LOCAL search_path TO pg_catalog; SET LOCAL statement_timeout = 10000; SET LOCAL lock_timeout = 1250; SET LOCAL idle_in_transaction_session_timeout = 10000')
+  assert.match(calls[2],/^SELECT balance,held FROM cloud_ai.accounts/)
+  assert.equal(calls[3],'COMMIT')
+})
 test('PostgreSQL transaction retries only rollback-safe serialization/deadlock errors and redacts failures',async()=>{
   for(const code of ['40001','40P01','08006','23505']){
     let attempts=0,commits=0,rollbacks=0,releases=0

@@ -1,6 +1,7 @@
 'use strict'
 
 const { isDeepStrictEqual } = require('node:util')
+const { registerIsolatedLifecycle } = require('./capabilities.cjs')
 const brand = new WeakSet()
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const objects = ['allocating_count', 'creating_count', 'running_count', 'stopping_count']
@@ -137,6 +138,7 @@ function createIsolatedSaladProvider({ target, key, authority, send = fetch }) {
       await request('/stop', 'POST', input.signal)
     },
   })
+  registerIsolatedLifecycle(provider)
   brand.add(provider)
   return provider
 }

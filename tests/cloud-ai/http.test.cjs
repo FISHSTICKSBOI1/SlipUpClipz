@@ -1,6 +1,8 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { createCloudHandler } = require('../../netlify/lib/cloud-ai/http.cjs')
+const { randomUUID } = require('node:crypto')
+const { createCloudHandler, createVerifiedCloudHandler } = require('../../netlify/lib/cloud-ai/http.cjs')
+const { createCloudService } = require('../../netlify/lib/cloud-ai/service.cjs')
 const { fixture } = require('./fixtures.cjs')
 
 test('HTTP boundary is disabled by default and never exposes administrative operations', async () => {
@@ -37,4 +39,47 @@ test('HTTP bounds input and redacts unexpected backend errors', async () => {
   const broken = createCloudHandler({ enabled: true, service: { balance() { throw new Error('secret-key/private-voice.wav') } } })
   const response = await broken({ ...event, path: '/cloud-ai/balance', httpMethod: 'GET' })
   assert.equal(response.statusCode, 503); assert.equal(response.body, '{"error":"cloud_unavailable"}')
+})
+
+test('verified HTTP scopes and ownership use the server identity and terminal cancellation cannot refund', async () => {
+  const f = await fixture(), accountId = randomUUID(), other = randomUUID(), idempotencyKey = randomUUID()
+  await f.purchase(accountId, 1)
+  const input = { ...await f.request('verified', accountId), idempotencyKey }
+  let tokenCalls = 0
+  const service = createCloudService({ ...f.dependencies, authenticate() { tokenCalls++ } })
+  const handle = createVerifiedCloudHandler({ service, enabled: true })
+  const identity = { accountId, scopes: ['cloud-ai:generate'] }
+  const jobs = { path: '/cloud-ai/jobs', httpMethod: 'POST', headers: { authorization: 'Bearer bob-token' } }
+  assert.equal((await handle(jobs)).statusCode, 401)
+  for (const path of ['/cloud-ai/jobs','/cloud-ai/references','/cloud-ai/references/sample']) {
+    const denied = await handle({ ...jobs, path }, { accountId, scopes: [] })
+    assert.equal(denied.statusCode, 403)
+    assert.deepEqual(JSON.parse(denied.body), { error: 'cloud_access_denied' })
+  }
+  assert.deepEqual(JSON.parse((await handle({ ...jobs, body: 'x'.repeat(4097) }, identity)).body), { error: 'body_too_large' })
+  const created = await handle({ ...jobs, body: JSON.stringify({ ...input, accountId: other }) }, identity)
+  assert.equal(created.statusCode, 200)
+  const { id } = JSON.parse(created.body)
+  const lookup = { path: '/cloud-ai/jobs', httpMethod: 'GET', queryStringParameters: { idempotencyKey } }
+  assert.equal(JSON.parse((await handle(lookup, identity)).body).id, id)
+  assert.equal((await handle(lookup, { ...identity, accountId: other })).statusCode, 404)
+  await service.runJob(id)
+  const before = (await handle(lookup, identity)).body
+  const cancelled = await handle({ path: `/cloud-ai/jobs/${id}`, httpMethod: 'DELETE' }, identity)
+  assert.equal(cancelled.body, before)
+  assert.equal(JSON.parse(cancelled.body).chargedCredits, 1)
+  assert.deepEqual(f.repository.snapshot().ledger.filter(e => e.jobId === id).map(e => e.kind), ['reserve','capture'])
+  assert.equal(tokenCalls, 0)
+})
+
+test('account deletion returns 202 and does not require generation scope', async () => {
+  const accountId = randomUUID(), requestId = randomUUID()
+  const service = { forVerifiedAccount(id) {
+    assert.equal(id, accountId)
+    return { requestAccountDeletion: async () => ({ requestId, state: 'requested' }) }
+  } }
+  const handle = createVerifiedCloudHandler({ service, enabled: true })
+  const result = await handle({ path: '/cloud-ai/account/data', httpMethod: 'DELETE' }, { accountId, scopes: [] })
+  assert.equal(result.statusCode, 202)
+  assert.deepEqual(JSON.parse(result.body), { requestId, state: 'requested' })
 })

@@ -3,8 +3,7 @@
 const { randomUUID } = require('node:crypto')
 const { fail } = require('./domain.cjs')
 const { bounded } = require('./provider/protocol.cjs')
-const { isIsolatedSaladProvider } = require('./provider/salad-shared.cjs')
-const { isIsolatedHostedProvider } = require('./provider/hosted-pilot.cjs')
+const { isIsolatedLifecycle, isIsolatedHostedProvider } = require('./provider/capabilities.cjs')
 
 const minute = 60_000
 const day = 86_400_000
@@ -14,7 +13,7 @@ const finite = (value, min, max) => Number.isSafeInteger(value) && value >= min 
 
 function createSharedGpu({ repository, provider, config }) {
   if (typeof repository?.sharedGpuTransaction !== 'function' ||
-      (provider?.kind !== 'in-process-simulation' && !isIsolatedSaladProvider(provider) && !isIsolatedHostedProvider(provider)) ||
+      (provider?.kind !== 'in-process-simulation' && !isIsolatedLifecycle(provider) && !isIsolatedHostedProvider(provider)) ||
       !['start', 'observe', 'stop'].every(method => typeof provider[method] === 'function')) {
     throw Error('shared_gpu_simulation_required')
   }

@@ -6,12 +6,10 @@ const { digest, PROFILE_DIGEST } = require('./profile.cjs')
 const { inspectWav } = require('../wav.cjs')
 const { createChannel, terminal } = require('./controller.cjs')
 const { createWorkerSupervisor } = require('./supervisor.cjs')
-const { isIsolatedSaladProvider } = require('./salad-shared.cjs')
+const { isIsolatedLifecycle, registerHostedProvider, isIsolatedHostedProvider, syntheticPolicyFor } = require('./capabilities.cjs')
 const { requestDigest } = require('../references.cjs')
 const { isSyntheticPilotPolicy } = require('../synthetic-pilot-policy.cjs')
 
-const brand = new WeakSet()
-const syntheticPolicies = new WeakMap()
 const matches = (worker, found) => worker?.id && worker.id === found?.id &&
   worker.hostGeneration === found.hostGeneration
 const sha = /^[a-f0-9]{64}$/
@@ -137,7 +135,7 @@ function createPilotWorkerBroker({ client, activeWorker, readReference, syntheti
 }
 
 function createIsolatedHostedProvider({ lifecycle, broker, syntheticPolicy }) {
-  if (!isIsolatedSaladProvider(lifecycle) || typeof broker?.generate !== 'function' ||
+  if (!isIsolatedLifecycle(lifecycle) || typeof broker?.generate !== 'function' ||
       typeof broker?.reconcile !== 'function' || (syntheticPolicy !== undefined && !isSyntheticPilotPolicy(syntheticPolicy))) {
     throw error('controller_configuration')
   }
@@ -150,8 +148,7 @@ function createIsolatedHostedProvider({ lifecycle, broker, syntheticPolicy }) {
     },
     reconcile: request => broker.reconcile(request),
   })
-  brand.add(provider)
-  if (syntheticPolicy) syntheticPolicies.set(provider, syntheticPolicy)
+  registerHostedProvider(provider, syntheticPolicy)
   return provider
 }
 
@@ -178,4 +175,4 @@ function createPilotWorker({ transport, key, workerId, runtime }) {
 }
 
 module.exports = { createPilotWorkerBroker, createPilotWorker, createIsolatedHostedProvider,
-  isIsolatedHostedProvider: provider => brand.has(provider), syntheticPolicyFor: provider => syntheticPolicies.get(provider) }
+  isIsolatedHostedProvider, syntheticPolicyFor }

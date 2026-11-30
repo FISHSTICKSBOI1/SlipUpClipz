@@ -1,7 +1,7 @@
 'use strict'
 const { randomUUID } = require('node:crypto')
 const { Pool } = require('../node_modules/pg')
-const { loadRuntimeDatabaseConfig } = require('../database-config.cjs')
+const { loadRuntimeDatabaseConfig, loadProductionDatabaseConfig, runtimeConnectionConfig, transactionSettings } = require('../database-config.cjs')
 const { ACTIVE, CloudError, fail, view, terminalAck, providerEvidence } = require('../domain.cjs')
 const { step6For, step6Kind } = require('../provider/step6-job.cjs')
 const { postgresReferences } = require('./references.cjs')
@@ -9,7 +9,7 @@ const date = at => { if (!Number.isSafeInteger(at)) fail('invalid_request'); ret
 const number = n => { const v=Number(n); if(!Number.isSafeInteger(v))fail('credit_limit');return v }
 const ms = d => d == null ? undefined : new Date(d).getTime()
 const uuid = id => typeof id==='string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id)
-const consentSQL = `EXISTS(SELECT 1 FROM cloud_ai.consents c WHERE c.consent_id=j.consent_id AND c.account_id=j.account_id
+const verifiedConsentSQL = `EXISTS(SELECT 1 FROM cloud_ai.consents c WHERE c.consent_id=j.consent_id AND c.account_id=j.account_id
  AND c.reference_sha256=j.reference_sha256 AND c.status='verified' AND c.scope='voice-cloning' AND length(c.evidence_id)>0
  AND c.expires_at>$2 AND (NOT $3::boolean OR c.expires_at>clock_timestamp()))`
 function job(r) {
@@ -21,25 +21,46 @@ function job(r) {
     objectKey:r.object_key,text:r.prompt,refText:r.ref_text,
     cleanup:{referencePending:r.reference_pending,outputPending:r.output_pending},cleanupPending:r.reference_pending||r.output_pending}
 }
-function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:injectedPool, privateReferences=false,
-  confirmReferenceErasure, sharedGpu=false, sharedGpuControllerPool, step6Provider }={}) {
+function defaultConfig() {
+  return process.env.CLOUD_AI_DATABASE_URL === undefined
+    ? loadRuntimeDatabaseConfig() : loadProductionDatabaseConfig('runtime')
+}
+function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, privateReferences=false,
+  confirmReferenceErasure, sharedGpu=false, sharedGpuControllerPool, step6Provider, creditIntake,
+  productionContract=config.transactionSettings !== undefined }={}) {
   const step6=step6For(step6Provider)
   if(step6Provider!==undefined&&(!step6||!privateReferences||sharedGpu))throw Error('invalid_step6_pilot_configuration')
   if(config.user!=='cloud_ai_app'||config.database!=='slipupclipz_cloud_ai')throw Error('Invalid runtime database role')
-  const pool=injectedPool||new Pool({...config,max:8,idleTimeoutMillis:10000,maxLifetimeSeconds:300})
+  const one=async(c,sql,args=[])=> (await c.query(sql,args)).rows[0]
+  const consentSQL=productionContract ? `(${verifiedConsentSQL} AND NOT EXISTS
+    (SELECT 1 FROM cloud_ai.account_deletion_requests d WHERE d.account_id=j.account_id))` : verifiedConsentSQL
+  const purchases=require('./purchases.cjs').purchaseOperations({tx,one,account,number,date,creditIntake})
+  const settings=transactionSettings(config)
+  const localSettings=['SET LOCAL search_path TO pg_catalog',
+    ...Object.entries(settings).map(([name,value])=>`SET LOCAL ${name} = ${value}`)].join('; ')
+  const pool=injectedPool||new Pool(runtimeConnectionConfig(config))
   pool.on('error',()=>{}) // Never emit driver messages containing customer values.
   async function tx(fn, connectionPool=pool){
     for(let attempt=0;attempt<3;attempt++){
       let c,broken=false
-      try{c=await connectionPool.connect();await c.query('BEGIN ISOLATION LEVEL READ COMMITTED');const result=await fn(c);await c.query('COMMIT');return result}
+      const onClientError=()=>{broken=true}
+      try{
+        c=await connectionPool.connect()
+        // pg-pool's idle error listener is detached while a client is checked out.
+        c.on?.('error',onClientError)
+        await c.query('BEGIN ISOLATION LEVEL READ COMMITTED')
+        await c.query(localSettings)
+        const result=await fn(c)
+        await c.query('COMMIT')
+        return result
+      }
       catch(e){if(c)try{await c.query('ROLLBACK')}catch{broken=true}
         if(['40001','40P01'].includes(e.code)&&attempt<2)continue
         if(e instanceof CloudError)throw e
         throw new CloudError('database_unavailable',503)
-      }finally{if(c)c.release(broken)}
+      }finally{if(c){c.off?.('error',onClientError);c.release(broken)}}
     }
   }
-  const one=async(c,sql,args=[])=> (await c.query(sql,args)).rows[0]
   async function account(c,owner){
     await c.query('INSERT INTO cloud_ai.accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING',[owner])
     return one(c,'SELECT * FROM cloud_ai.accounts WHERE account_id=$1 FOR UPDATE',[owner])
@@ -53,6 +74,10 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
     // Prevent a concurrent trusted consent revocation from passing capture.
     await c.query('SELECT cloud_ai.lock_consent(consent_id) FROM cloud_ai.jobs WHERE job_id=$1',[id])
     return one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 FOR UPDATE',[id])
+  }
+  async function ensureAccountOpen(c,owner){
+    if(productionContract && await one(c,'SELECT 1 FROM cloud_ai.account_deletion_requests WHERE account_id=$1',[owner]))
+      fail('cloud_access_denied',403)
   }
   async function permitted(c,j,at){return (await one(c,`SELECT ${consentSQL} AS allowed FROM cloud_ai.jobs j WHERE j.job_id=$1`,[j.job_id,date(at),privateReferences]))?.allowed===true}
   async function enqueue(c,id,kind,at){
@@ -115,7 +140,7 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
             AND (j.status='queued' OR (j.status='running' AND e.dispatch_started_at IS NULL AND e.lease_until<=$3))
         ), locked AS (
           SELECT o.outbox_id FROM cloud_ai.outbox o JOIN candidates q USING(outbox_id)
-          WHERE q.owner_rank=1 AND NOT o.completed AND (o.locked_until IS NULL OR o.locked_until<=$3)
+          WHERE q.owner_rank=1 AND NOT o.completed AND o.available_at<=$3 AND (o.locked_until IS NULL OR o.locked_until<=$3)
           ORDER BY q.created_at,o.outbox_id LIMIT $4 FOR UPDATE OF o SKIP LOCKED
         )
         UPDATE cloud_ai.outbox o SET locked_by=$1,locked_until=$2,attempts=o.attempts+1
@@ -123,7 +148,22 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
         return rows.map(r=>({id:r.outbox_id,jobId:r.job_id,lease:ms(r.locked_until)}))
       }),
     }),
-    ...(privateReferences ? postgresReferences(tx,one,date,confirmReferenceErasure) : {}),
+    ...(privateReferences ? postgresReferences(tx,one,date,confirmReferenceErasure,productionContract) : {}),
+    ...(productionContract && {
+      resolveAccount: subject=>tx(async c=>{
+        if(typeof subject!=='string'||!subject.length||subject.length>512||/[\x00-\x1f\x7f]/.test(subject))fail('unauthenticated',401)
+        await c.query(`INSERT INTO cloud_ai.accounts(account_id,auth0_subject) VALUES($1,$2)
+          ON CONFLICT(auth0_subject) DO NOTHING`,[randomUUID(),subject])
+        return (await one(c,'SELECT account_id FROM cloud_ai.accounts WHERE auth0_subject=$1',[subject])).account_id
+      }),
+      requestAccountDeletion: ({owner,at})=>tx(async c=>{
+        await account(c,owner)
+        await c.query(`INSERT INTO cloud_ai.account_deletion_requests VALUES($1,$2,$3)
+          ON CONFLICT(account_id) DO NOTHING`,[randomUUID(),owner,date(at)])
+        const row=await one(c,'SELECT request_id FROM cloud_ai.account_deletion_requests WHERE account_id=$1',[owner])
+        return {requestId:row.request_id,state:'requested'}
+      }),
+    }),
     purchaseContract:'catalog-v1', close:()=>pool.end(),
     replay:args=>tx(c=>replay(c,args)),
     ...(step6 && {
@@ -139,9 +179,15 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
     get:({id})=>tx(async c=>!uuid(id)?null:job(await one(c,`SELECT j.*,e.execution_id,e.lease_until,w.write_id,w.object_key FROM cloud_ai.jobs j
       LEFT JOIN cloud_ai.job_executions e USING(job_id) LEFT JOIN cloud_ai.job_writes w USING(job_id) WHERE j.job_id=$1`,[id]))),
     getOwned:({id,owner})=>tx(async c=>{if(!uuid(id))fail('job_not_found',404);const r=await one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 AND account_id=$2',[id,owner]);if(!r)fail('job_not_found',404);return view(job(r))}),
+    getOwnedByKey:({owner,key})=>tx(async c=>{
+      const r=await one(c,'SELECT * FROM cloud_ai.jobs WHERE account_id=$1 AND idempotency_key=$2',[owner,key])
+      if(!r)fail('job_not_found',404)
+      return view(job(r))
+    }),
     admit:args=>tx(async c=>{
       const {owner,request:r,fingerprint,ref,policy:p,at,referenceRequestDigest}=args
       const a=await account(c,owner),prior=await replay(c,{owner,key:r.key,fingerprint});if(prior)return prior
+      await ensureAccountOpen(c,owner)
       await c.query('SELECT cloud_ai.lock_capacity()')
       if(sharedGpu){
         const ready=await one(c,`SELECT state->'lease'->>'phase'='ready'
@@ -323,7 +369,7 @@ function createPostgresRepository({ config=loadRuntimeDatabaseConfig(), pool:inj
       if(e.kind==='dispatch'&&dispatched&&j.provider_state==='occupied')await enqueue(c,e.job_id,'reconcile',at+30000)
     }),
   }
-  Object.assign(port,require('./purchases.cjs').purchaseOperations({tx,one,account,number,date,enqueue}))
+  Object.assign(port,purchases)
   return Object.freeze(port)
 }
 module.exports={createPostgresRepository}
