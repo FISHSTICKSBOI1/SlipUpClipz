@@ -45,6 +45,7 @@ function createReferences({ port, storage, principal, bounded, now, policy, synt
       } catch (error) {
         // An uncertain PUT or finalize can be retried using the same identity.
         // Explicit release and expiration still own cleanup of every attempt.
+        if (port.checkConsentRevocation && !signal?.aborted) await port.checkConsentRevocation({owner,consentId:r.consentId})
         if (error instanceof CloudError) throw error
         fail('storage_unavailable', 503)
       }

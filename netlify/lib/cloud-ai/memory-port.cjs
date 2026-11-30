@@ -14,7 +14,7 @@ function finish(s,j,status,at,error) {
   const a=wallet(s,j.owner); a.held-=j.cost; if(status==='succeeded') a.balance-=j.cost
   if(a.held<0 || a.balance<a.held) throw Error('Ledger invariant violated')
   s.ledger.push({id:`settle:${j.id}`,owner:j.owner,jobId:j.id,kind:status==='succeeded'?'capture':'release',credits:j.cost,at})
-  Object.assign(j,{status,error,finishedAt:at,cleanup:{referencePending:true,outputPending:true}})
+  Object.assign(j,{status,error,finishedAt:at,updatedAt:at,cleanup:{referencePending:true,outputPending:true}})
   delete j.text; delete j.refText; refresh(j); return true
 }
 function memoryPort(repository, sharedGpu = false) {
@@ -65,7 +65,7 @@ function memoryPort(repository, sharedGpu = false) {
       const j=s.jobs.get(id);if(!j||j.status!=='queued')return null
       if(j.expiresAt<=at||!permission(s,j,at)){finish(s,j,'failed',at,'expired_or_permission_revoked');return null}
       if([...s.jobs.values()].filter(j=>j.providerState==='occupied').length>=p.maxActiveGlobal)return null
-      Object.assign(j,{status:'running',providerState:'occupied',executionId:randomUUID(),workerId,
+      Object.assign(j,{status:'running',updatedAt:at,providerState:'occupied',executionId:randomUUID(),workerId,
         workerLeaseUntil:at+30_000,runUntil:Math.min(j.expiresAt,at+p.executionTimeoutMs)})
       return j
     }),

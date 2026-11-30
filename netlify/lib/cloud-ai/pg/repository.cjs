@@ -17,7 +17,8 @@ function job(r) {
   if(!r)return null
   return {id:r.job_id,owner:r.account_id,status:r.status,cost:number(r.cost),error:r.error||undefined,
     referenceId:r.reference_id,referenceSha256:r.reference_sha256,consentId:r.consent_id,
-    createdAt:ms(r.created_at),expiresAt:ms(r.expires_at),runUntil:ms(r.run_until),outputExpiresAt:ms(r.output_expires_at),
+    createdAt:ms(r.created_at),updatedAt:ms(r.updated_at),finishedAt:ms(r.finished_at),
+    expiresAt:ms(r.expires_at),runUntil:ms(r.run_until),outputExpiresAt:ms(r.output_expires_at),
     providerState:r.provider_state,writeState:r.write_state,executionId:r.execution_id,workerLeaseUntil:ms(r.lease_until),writeId:r.write_id,
     objectKey:r.object_key,text:r.prompt,refText:r.ref_text,
     cleanup:{referencePending:r.reference_pending,outputPending:r.output_pending},cleanupPending:r.reference_pending||r.output_pending}
@@ -88,6 +89,8 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
       fail('cloud_access_denied',403)
   }
   async function permitted(c,j,at){return (await one(c,`SELECT ${consentSQL} AS allowed FROM cloud_ai.jobs j WHERE j.job_id=$1`,[j.job_id,date(at),privateReferences]))?.allowed===true}
+  const consentRevoked=(c,owner,consentId)=>one(c,`SELECT 1 FROM cloud_ai.consents
+    WHERE consent_id=$1 AND account_id=$2 AND status='revoked'`,[consentId,owner])
   async function enqueue(c,id,kind,at){
     await c.query(`INSERT INTO cloud_ai.outbox(outbox_id,job_id,kind,available_at) VALUES($1,$2,$3,$4)
       ON CONFLICT(job_id,kind) DO UPDATE SET completed=false,available_at=LEAST(cloud_ai.outbox.available_at,EXCLUDED.available_at)`,[randomUUID(),id,kind,date(at)])
@@ -100,6 +103,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
         (!canCapture||canCapture()))){status='failed';error='generation_stopped'}
     }
     if(!['succeeded','failed','cancelled'].includes(status))fail('invalid_request')
+    if(status==='failed'&&productionContract&&await consentRevoked(c,j.account_id,j.consent_id))error='consent_revoked'
     const success=status==='succeeded'
     const changed=await c.query(`UPDATE cloud_ai.accounts SET held=held-$2,balance=balance-$3 WHERE account_id=$1 AND held>=$2`,[j.account_id,j.cost,success?j.cost:0])
     if(changed.rowCount!==1)fail('ledger_invariant',503)
@@ -159,6 +163,21 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     ...(privateReferences ? postgresReferences(tx,one,date,confirmErasure,productionContract) : {}),
     ...(privateAudio && {privateAudio}),
     ...(productionContract && {
+      recordConsent: ({owner,version})=>tx(async c=>{
+        await account(c,owner)
+        await ensureAccountOpen(c,owner)
+        const row=await one(c,'SELECT * FROM cloud_ai.record_speaker_attestation($1,$2)',[owner,version])
+        if(!row)fail('invalid_request')
+        return {consentId:row.consent_id,expiresAt:ms(row.expires_at)}
+      }),
+      revokeConsent: ({owner,consentId})=>tx(async c=>{
+        const row=await one(c,'SELECT cloud_ai.revoke_speaker_consent($1,$2) AS revoked',[consentId,owner])
+        if(!row.revoked)fail('not_found',404)
+        return {revoked:true}
+      }),
+      checkConsentRevocation: ({owner,consentId})=>tx(async c=>{
+        if(await consentRevoked(c,owner,consentId))fail('consent_revoked',403)
+      }),
       resolveAccount: subject=>tx(async c=>{
         if(typeof subject!=='string'||!subject.length||subject.length>512||/[\x00-\x1f\x7f]/.test(subject))fail('unauthenticated',401)
         await c.query(`INSERT INTO cloud_ai.accounts(account_id,auth0_subject) VALUES($1,$2)
@@ -212,7 +231,10 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
       if(!reference||reference.account_id!==owner||reference.sha256!==ref.sha256||reference.byte_length!==ref.bytes||reference.duration_ms!==ref.durationMs||reference.immutable_version!==ref.version||ms(reference.expires_at)<=at)fail('invalid_reference')
       await c.query('SELECT cloud_ai.lock_consent($1)',[r.consentId])
       const consent=await one(c,'SELECT * FROM cloud_ai.consents WHERE consent_id=$1',[r.consentId])
-      if(!consent||consent.account_id!==owner||consent.reference_sha256!==ref.sha256||consent.status!=='verified'||consent.scope!=='voice-cloning'||!consent.evidence_id||ms(consent.expires_at)<=at)fail('verified_permission_required',403)
+      if(productionContract&&consent?.account_id===owner&&consent.status==='revoked')fail('consent_revoked',403)
+      if(!consent||consent.account_id!==owner||consent.reference_sha256!==ref.sha256||consent.status!=='verified'||
+        consent.scope!=='voice-cloning'||!consent.evidence_id||ms(consent.expires_at)<=at||
+        (consent.consent_version&&consent.reference_sha256==='0'.repeat(64)))fail('verified_permission_required',403)
       if(reference.claimed_job_id)fail('reference_already_used',409)
       if((privateReferences||referenceRequestDigest||reference.immutable_version.startsWith('private:'))&&(!upload||upload.state!=='ready'||
         upload.account_id!==owner||upload.consent_id!==r.consentId||upload.request_digest!==referenceRequestDigest||
@@ -309,7 +331,10 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
       if(!uuid(id))fail('job_not_found',404)
       const j=await one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 AND account_id=$2',[id,owner]);if(!j)fail('job_not_found',404)
       if(j.status!=='succeeded'||ms(j.output_expires_at)<=at)fail('output_unavailable',410)
-      if(!await permitted(c,j,at))fail('verified_permission_required',403)
+      if(!await permitted(c,j,at)){
+        if(productionContract&&await consentRevoked(c,owner,j.consent_id))fail('consent_revoked',403)
+        fail('verified_permission_required',403)
+      }
       const write=await one(c,"SELECT write_id,object_key FROM cloud_ai.job_writes WHERE job_id=$1 AND state='closed'",[id])
       if(privateReferences&&!write)fail('output_unavailable',410)
       return write && {writeId:write.write_id,objectKey:write.object_key}

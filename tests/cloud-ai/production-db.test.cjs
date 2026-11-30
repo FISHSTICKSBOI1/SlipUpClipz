@@ -23,6 +23,7 @@ test('production manifest pins the ordered shared database migrations', () => {
     '001_cloud_ai.sql', '003_private_references.sql', '005_shared_gpu.sql', '006_shared_gpu_controller_grants.sql',
     '013_contract_v12.sql',
     '014_private_media.sql',
+    '015_consent_contract.sql',
   ])
   assert.equal(production[0].checksum, migrationFiles()[0].checksum)
 })
@@ -126,6 +127,7 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       for (const sql of ['CREATE TABLE cloud_ai.forbidden(id int)', 'CREATE TABLE public.forbidden(id int)',
         'CREATE TEMP TABLE forbidden(id int)', 'ALTER TABLE cloud_ai.accounts ADD COLUMN forbidden int',
         'UPDATE cloud_ai.accounts SET auth0_subject=auth0_subject',
+        'UPDATE cloud_ai.consents SET status=\'verified\'', 'UPDATE cloud_ai.consent_audit SET action=\'verified\'',
         'UPDATE cloud_ai.catalog_skus SET credits=5', 'UPDATE cloud_ai.shared_gpu SET state=state',
         'DELETE FROM cloud_ai.ledger_entries', 'SELECT * FROM cloud_ai.schema_migrations']) {
         await assert.rejects(app.query(sql), { code: '42501' })
@@ -378,6 +380,84 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       await media.deleteOutput(outputJob.id,target)
       assert.equal(await count(`SELECT count(*) AS n FROM cloud_ai.private_media_objects WHERE write_id='${write.id}'
         AND ciphertext IS NULL AND fence_id IS NOT NULL`),1)
+    })
+    await t.test('verified consent routes bind one reference and revocation fences running jobs', async () => {
+      const { createCloudAiRuntimeFromEnv }=require('../../netlify/lib/cloud-ai/runtime.cjs')
+      const { requestDigest }=require('../../netlify/lib/cloud-ai/references.cjs')
+      const { digest }=require('../../netlify/lib/cloud-ai/reference-storage.cjs')
+      const { wav }=require('./fixtures.cjs')
+      const key=Buffer.alloc(32,75)
+      const runtime=createCloudAiRuntimeFromEnv({...env,CLOUD_AI_MEDIA_KEY:key.toString('base64')})
+      const worker=createPostgresRepository({config,mediaKey:key,privateReferences:true})
+      repos.push(runtime,worker)
+      const owner=await runtime.resolveAccount('auth0|consent-owner'), other=await runtime.resolveAccount('auth0|consent-other')
+      const auth={accountId:owner,scopes:[]}, generate={...auth,scopes:['cloud-ai:generate']}
+      const call=(method,path,identity=auth,body,encoded=false)=>runtime.handleCloudAi({
+        httpMethod:method,path:'/cloud-ai'+path,body,isBase64Encoded:encoded,
+      },identity)
+      const attest=JSON.stringify({consentVersion:'v1.2',speakerAttestation:true,accountId:other})
+      const consentResponse=await call('POST','/consents',auth,attest)
+      assert.equal(consentResponse.statusCode,200,consentResponse.body)
+      const consent=JSON.parse(consentResponse.body)
+      assert.ok(consent.expiresAt>Date.now())
+      assert.equal((await call('POST','/consents',auth,JSON.stringify({consentVersion:'v1.2',speakerAttestation:false}))).statusCode,400)
+      const revokePath=`/consents/${consent.consentId}`
+      assert.equal((await call('DELETE',revokePath,{accountId:other,scopes:[]})).statusCode,404)
+      const audio=wav(), sha=digest(audio), request={key:randomUUID(),consentId:consent.consentId,text:'test',refText:'synthetic'}
+      const refDigest=requestDigest(request)
+      const refBody=JSON.stringify({consentId:consent.consentId,sha256:sha,requestDigest:refDigest})
+      const upload=await call('POST','/references',generate,refBody)
+      assert.equal(upload.statusCode,200,upload.body)
+      const {referenceId,uploadExpiresAt}=JSON.parse(upload.body)
+      assert.ok(uploadExpiresAt>0&&uploadExpiresAt<=consent.expiresAt)
+      assert.equal((await call('POST','/references',generate,refBody)).body,upload.body)
+      const mismatch=await call('POST','/references',generate,JSON.stringify({consentId:consent.consentId,sha256:sha,requestDigest:'d'.repeat(64)}))
+      assert.equal(mismatch.statusCode,403)
+      assert.deepEqual(JSON.parse(mismatch.body),{error:'consent_required'})
+      const staged=await call('POST',`/references/${referenceId}`,generate,audio.toString('base64'),true)
+      assert.equal(staged.statusCode,200,staged.body)
+      await grant('consent-job-credit',owner)
+      const ref=await worker.inspectStagedReference({owner,referenceId})
+      const submittedAt=Date.now()
+      const submitted=await worker.admit({owner,ref,at:submittedAt,policy,fingerprint:sha,referenceRequestDigest:refDigest,
+        request:{...request,referenceId}})
+      assert.equal(submitted.updatedAt,submitted.createdAt)
+      const workerId=randomUUID(), running=await worker.claim({id:submitted.id,workerId,policy,at:submittedAt})
+      assert.equal(await worker.markDispatch({id:running.id,executionId:running.executionId,workerId,at:submittedAt}),true)
+      const runningView=await worker.getOwned({owner,id:running.id})
+      assert.equal(runningView.status,'running')
+      assert.ok(runningView.updatedAt>=submitted.createdAt)
+      const execution={owner,jobId:running.id,referenceId,sha256:sha,executionId:running.executionId}
+      assert.ok(await worker.referenceForExecution(execution))
+      for(let i=0;i<2;i++){
+        const revoked=await call('DELETE',revokePath)
+        assert.equal(revoked.statusCode,200,revoked.body)
+        assert.deepEqual(JSON.parse(revoked.body),{revoked:true})
+      }
+      const attempts=[
+        await call('POST','/references',generate,refBody),
+        await call('POST','/jobs',generate,JSON.stringify({...request,idempotencyKey:randomUUID(),referenceId})),
+      ]
+      for(const attempt of attempts){
+        assert.equal(attempt.statusCode,403,attempt.body)
+        assert.deepEqual(JSON.parse(attempt.body),{error:'consent_revoked'})
+      }
+      assert.equal(await worker.referenceForExecution(execution),null)
+      const terminal=await worker.getOwned({owner,id:running.id})
+      assert.equal(terminal.status,'failed')
+      assert.equal(terminal.error,'consent_revoked')
+      assert.equal(terminal.chargedCredits,0)
+      assert.ok(terminal.updatedAt>=runningView.updatedAt)
+      assert.deepEqual(await worker.balance({owner}),{available:1,reserved:0})
+      const {rows}=await admin.query(`SELECT c.account_id,c.status,c.consent_version,c.reference_sha256,
+        ARRAY(SELECT action FROM cloud_ai.consent_audit a WHERE a.consent_id=c.consent_id ORDER BY recorded_at) AS actions
+        FROM cloud_ai.consents c WHERE c.consent_id=$1`,[consent.consentId])
+      assert.deepEqual(rows,[{account_id:owner,status:'revoked',consent_version:'v1.2',reference_sha256:sha,actions:['verified','revoked']}])
+      const unbound=JSON.parse((await call('POST','/consents',auth,attest)).body)
+      assert.equal((await call('DELETE',`/consents/${unbound.consentId}`)).statusCode,200)
+      const after=await call('POST','/references',generate,JSON.stringify({...JSON.parse(refBody),consentId:unbound.consentId}))
+      assert.equal(after.statusCode,403)
+      assert.deepEqual(JSON.parse(after.body),{error:'consent_revoked'})
     })
   } catch (error) {
     primary = error
