@@ -5,8 +5,7 @@ const { memoryPort } = require('./memory-port.cjs')
 const { createReferences, requestDigest } = require('./references.cjs')
 const { createSharedGpu } = require('./shared-gpu.cjs')
 const { batchDispatch } = require('./dispatch-batch.cjs')
-const { isIsolatedHostedProvider, syntheticPolicyFor } = require('./provider/capabilities.cjs')
-const { step6For, step6Kind } = require('./provider/step6-job.cjs')
+const { isIsolatedHostedProvider, syntheticPolicyFor, step6For, step6Kind, isUnavailableProvider } = require('./provider/capabilities.cjs')
 const MODEL = Object.freeze({
   id: 'Qwen/Qwen3-TTS-12Hz-0.6B-Base',
   temperature: 1.05,
@@ -55,6 +54,7 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   const port=repository.transaction ? memoryPort(repository, !!sharedGpu) : repository
   const batchSize=sharedGpu?.maxBatchSize ?? 4
   const hosted=isIsolatedHostedProvider(provider)
+  const unavailable=isUnavailableProvider(provider)
   const step6=step6For(provider)
   const syntheticPilot=step6?.syntheticPolicy ?? syntheticPolicyFor(provider)
   if(step6 && (sharedGpu || verifyPurchase || !referenceStorage || repository.transaction)) {
@@ -83,7 +83,9 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
   const references = referenceStorage && createReferences({ port, storage: referenceStorage, principal, bounded, now, policy, syntheticPilot })
   function text(v,n){if(typeof v!=='string'||!v.trim()||v.length>n)fail('invalid_request');return v.trim()}
   async function createJob(token,input){
-    const owner=await principal(token),request={key:identifier(input?.idempotencyKey),referenceId:identifier(input?.referenceId),consentId:identifier(input?.consentId),text:text(input?.text,500),refText:text(input?.refText,300)}
+    const owner=await principal(token)
+    if(unavailable)fail('capacity_unavailable',503)
+    const request={key:identifier(input?.idempotencyKey),referenceId:identifier(input?.referenceId),consentId:identifier(input?.consentId),text:text(input?.text,500),refText:text(input?.refText,300)}
     syntheticPilot?.assertPrompt(owner,request)
     const fingerprint=createHash('sha256').update(JSON.stringify(request)).digest('hex')
     const replay=()=>port.replay({owner,key:request.key,fingerprint})
@@ -283,6 +285,10 @@ function createCloudService({ repository, authenticate, verifyPurchase, media, r
     return Object.freeze({
       createJob:bind(createJob),getJob:bind(getJob),findJob:bind(findJob),cancelJob:bind(cancelJob),
       readOutput:bind(readOutput),balance:bind(balance),
+      ...(unavailable && {
+        requestCapacity:()=>fail('capacity_unavailable',503),
+        capacityStatus:()=>fail('capacity_unavailable',503),
+      }),
       ...(references && {authorizeReference:bind(references.authorizeReference),stageReference:bind(references.stageReference),
         releaseUnclaimed:bind(references.releaseUnclaimed)}),
       ...(port.requestAccountDeletion && {requestAccountDeletion:()=>port.requestAccountDeletion({owner:accountId,at:now()})}),

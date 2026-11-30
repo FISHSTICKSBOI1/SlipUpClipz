@@ -1,10 +1,11 @@
 'use strict'
 
 const { DatabaseSync } = require('node:sqlite')
-const { createCipheriv, createDecipheriv, randomBytes, randomUUID } = require('node:crypto')
+const { randomUUID } = require('node:crypto')
 const { isAbsolute } = require('node:path')
 const { fail, identifier } = require('./domain.cjs')
-const { digest } = require('./provider/profile.cjs')
+const { digest } = require('./reference-storage.cjs')
+const { encryptAudio, decryptAudio, createBrokerOutputMedia } = require('./private-audio.cjs')
 const { inspectWav } = require('./wav.cjs')
 
 // Offline private broker. The caller supplies a trusted service authorization
@@ -40,18 +41,6 @@ function createLocalAudioBroker({ filename, key, authorize, now = Date.now, maxR
     if(row&&(row.owner!==t.owner||row.write_id!==t.writeId))fail('storage_forbidden',403)
     return row
   }
-  function aad(t,hash,expiry){return JSON.stringify([t.objectKey,t.owner,t.writeId,hash,expiry])}
-  function decrypt(b,row) {
-    const blob=Buffer.from(row.ciphertext)
-    try {
-      const decipher=createDecipheriv('aes-256-gcm',credential,blob.subarray(0,12))
-      decipher.setAAD(Buffer.from(aad(b,row.sha256,row.expires)))
-      decipher.setAuthTag(blob.subarray(-16))
-      const bytes=Buffer.concat([decipher.update(blob.subarray(12,-16)),decipher.final()])
-      if(digest(bytes)!==row.sha256)throw Error()
-      return bytes
-    } catch { fail('storage_unavailable',503) }
-  }
   return Object.freeze({
     hasErasureFence(referenceId, writeId) {
       const row = select.get(`tmp/references/${identifier(referenceId)}`)
@@ -72,11 +61,9 @@ function createLocalAudioBroker({ filename, key, authorize, now = Date.now, maxR
         const row=lookup(b)
         if(row){
           if(row.fence_id||row.sha256!==hash||row.expires!==expiresAt||!row.ciphertext)fail('storage_unavailable',503)
-          decrypt(b,row)
+          decryptAudio(credential,b,row.sha256,row.expires,Buffer.from(row.ciphertext))
         }else{
-          const iv=randomBytes(12), cipher=createCipheriv('aes-256-gcm',credential,iv)
-          cipher.setAAD(Buffer.from(aad(b,hash,expiresAt)))
-          const ciphertext=Buffer.concat([iv,cipher.update(bytes),cipher.final(),cipher.getAuthTag()])
+          const ciphertext=encryptAudio(credential,b,hash,expiresAt,bytes)
           db.prepare('INSERT INTO audio VALUES (?,?,?,NULL,?,?,?)')
             .run(b.objectKey,b.owner,b.writeId,expiresAt,hash,ciphertext)
         }
@@ -86,7 +73,7 @@ function createLocalAudioBroker({ filename, key, authorize, now = Date.now, maxR
     async read(t,options={}) {
       const b=await target('read',t,options), row=lookup(b)
       if(!row?.ciphertext||row.fence_id||row.expires<=now())fail('output_unavailable',410)
-      return decrypt(b,row)
+      return decryptAudio(credential,b,row.sha256,row.expires,Buffer.from(row.ciphertext))
     },
     async fence(t,options={}) {
       const b=await target('erase',t,options)
@@ -110,28 +97,6 @@ function createLocalAudioBroker({ filename, key, authorize, now = Date.now, maxR
       const b=await target('erase',t,options), row=lookup(b)
       return {...b,fenceId:row?.fence_id,fenceActive:!!row?.fence_id&&row.fence_id===options.fenceId,
         payloadsRemaining:row?.ciphertext?1:0,pendingUploads:0}
-    },
-  })
-}
-
-function createBrokerOutputMedia(broker) {
-  const target=(jobId,{owner,writeId,objectKey})=>({jobId,owner,writeId,objectKey})
-  async function erase(binding, signal) {
-    const {fenceId}=await broker.fence(binding,{signal})
-    await broker.delete(binding,{fenceId,signal})
-    const evidence=await broker.verifyErasure(binding,{fenceId,signal})
-    if(!evidence.fenceActive||evidence.payloadsRemaining!==0||evidence.pendingUploads!==0) {
-      fail('storage_unavailable',503)
-    }
-  }
-  return Object.freeze({
-    putOutput:(id,bytes,expiresAt,options)=>broker.put(target(id,options),bytes,
-      {expiresAt,sha256:options.resultSha256,signal:options.signal}),
-    readOutput:(id,options)=>broker.read(target(id,options),{signal:options.signal}),
-    deleteOutput:(id,options)=>options.writeId ? erase(target(id,options),options.signal) : undefined,
-    async reconcileWrite(options) {
-      await erase(target(options.jobId,options),options.signal)
-      return {writeId:options.writeId,closed:true,fenced:true}
     },
   })
 }

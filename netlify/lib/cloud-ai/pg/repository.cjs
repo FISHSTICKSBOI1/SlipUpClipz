@@ -3,8 +3,9 @@ const { randomUUID } = require('node:crypto')
 const { Pool } = require('../node_modules/pg')
 const { loadRuntimeDatabaseConfig, loadProductionDatabaseConfig, runtimeConnectionConfig, transactionSettings } = require('../database-config.cjs')
 const { ACTIVE, CloudError, fail, view, terminalAck, providerEvidence } = require('../domain.cjs')
-const { step6For, step6Kind } = require('../provider/step6-job.cjs')
+const { step6For, step6Kind } = require('../provider/capabilities.cjs')
 const { postgresReferences } = require('./references.cjs')
+const { createPostgresAudioBroker } = require('./private-audio.cjs')
 const date = at => { if (!Number.isSafeInteger(at)) fail('invalid_request'); return new Date(at) }
 const number = n => { const v=Number(n); if(!Number.isSafeInteger(v))fail('credit_limit');return v }
 const ms = d => d == null ? undefined : new Date(d).getTime()
@@ -27,10 +28,12 @@ function defaultConfig() {
 }
 function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, privateReferences=false,
   confirmReferenceErasure, sharedGpu=false, sharedGpuControllerPool, step6Provider, creditIntake,
-  productionContract=config.transactionSettings !== undefined }={}) {
+  productionContract=config.transactionSettings !== undefined, mediaKey }={}) {
   const step6=step6For(step6Provider)
   if(step6Provider!==undefined&&(!step6||!privateReferences||sharedGpu))throw Error('invalid_step6_pilot_configuration')
   if(config.user!=='cloud_ai_app'||config.database!=='slipupclipz_cloud_ai')throw Error('Invalid runtime database role')
+  if(mediaKey!==undefined&&(!productionContract||!privateReferences||confirmReferenceErasure||
+    !Buffer.isBuffer(mediaKey)||mediaKey.length!==32))throw Error('Invalid runtime media configuration')
   const one=async(c,sql,args=[])=> (await c.query(sql,args)).rows[0]
   const consentSQL=productionContract ? `(${verifiedConsentSQL} AND NOT EXISTS
     (SELECT 1 FROM cloud_ai.account_deletion_requests d WHERE d.account_id=j.account_id))` : verifiedConsentSQL
@@ -39,6 +42,11 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
   const localSettings=['SET LOCAL search_path TO pg_catalog',
     ...Object.entries(settings).map(([name,value])=>`SET LOCAL ${name} = ${value}`)].join('; ')
   const pool=injectedPool||new Pool(runtimeConnectionConfig(config))
+  const privateAudio=mediaKey && createPostgresAudioBroker({tx,one,key:mediaKey})
+  const confirmErasure=privateAudio
+    ? ({referenceId,writeId})=>tx(async c=>(await one(c,
+      'SELECT cloud_ai.confirm_db_reference_erasure($1,$2) AS erased',[referenceId,writeId])).erased)
+    : confirmReferenceErasure
   pool.on('error',()=>{}) // Never emit driver messages containing customer values.
   async function tx(fn, connectionPool=pool){
     for(let attempt=0;attempt<3;attempt++){
@@ -148,7 +156,8 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
         return rows.map(r=>({id:r.outbox_id,jobId:r.job_id,lease:ms(r.locked_until)}))
       }),
     }),
-    ...(privateReferences ? postgresReferences(tx,one,date,confirmReferenceErasure,productionContract) : {}),
+    ...(privateReferences ? postgresReferences(tx,one,date,confirmErasure,productionContract) : {}),
+    ...(privateAudio && {privateAudio}),
     ...(productionContract && {
       resolveAccount: subject=>tx(async c=>{
         if(typeof subject!=='string'||!subject.length||subject.length>512||/[\x00-\x1f\x7f]/.test(subject))fail('unauthenticated',401)
@@ -164,7 +173,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
         return {requestId:row.request_id,state:'requested'}
       }),
     }),
-    purchaseContract:'catalog-v1', close:()=>pool.end(),
+    purchaseContract:'catalog-v1', async close(){try{await pool.end()}finally{privateAudio?.close()}},
     replay:args=>tx(c=>replay(c,args)),
     ...(step6 && {
       findStep6Job: ({owner,key}) => tx(async c => {

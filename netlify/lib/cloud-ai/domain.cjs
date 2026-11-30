@@ -1,4 +1,5 @@
 'use strict'
+const { step6Kind, step6Protocol, isVerifiedStep6 } = require('./provider/capabilities.cjs')
 const ACTIVE = new Set(['queued', 'running'])
 class CloudError extends Error {
   constructor(code, status = 400) { super(code); this.code = code; this.status = status }
@@ -22,8 +23,7 @@ function permission(state, job, at) {
 }
 function providerEvidence(ack) {
   const e=ack?.evidence
-  const step6=e?.kind==='synthetic-step6' && e.protocol==='slipup-cloud-step6-v1' &&
-    require('./provider/step6-job.cjs').isVerifiedStep6(ack)
+  const step6=e?.kind===step6Kind && e.protocol===step6Protocol && isVerifiedStep6(ack)
   if(!e||!((e.kind==='simulation'&&e.protocol==='slipup-gpu-simulation-v1')||
     (['supervised-pilot','synthetic-pilot'].includes(e.kind)&&e.protocol==='slipup-cloud-pilot-v1')||step6)||
     typeof e.receiptId!=='string'||!/^[a-f0-9-]{36}$/.test(e.receiptId)||

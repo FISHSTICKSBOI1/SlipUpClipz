@@ -7,10 +7,8 @@ const { requestDigest } = require('../references.cjs')
 const { fail } = require('../domain.cjs')
 const { isSyntheticPilotPolicy } = require('../synthetic-pilot-policy.cjs')
 
-const providers = new WeakMap()
-const verified = new WeakMap()
-const kind = 'synthetic-step6'
-const protocol = 'slipup-cloud-step6-v1'
+const { registerStep6, step6For, registerStep6Evidence, isVerifiedStep6, step6EvidenceProvider,
+  step6Kind: kind, step6Protocol: protocol } = require('./capabilities.cjs')
 const assignmentHoldMs = 5000
 
 function createStep6Job({ syntheticPolicy, deadline, now = Date.now, monotonic = () => performance.now(), ...options }) {
@@ -102,7 +100,7 @@ function createStep6Job({ syntheticPolicy, deadline, now = Date.now, monotonic =
       admission = next.catch(() => {})
       return next
     },
-    accepts(id, ack) { return id === jobId && ack === completion && verified.get(ack) === provider && isOpen() },
+    accepts(id, ack) { return id === jobId && ack === completion && step6EvidenceProvider(ack) === provider && isOpen() },
     fenced(id, executionId) {
       // The only v5 assignment was consumed (or never published). No route can
       // publish it again, even if the worker or the HTTP request is still alive.
@@ -112,7 +110,7 @@ function createStep6Job({ syntheticPolicy, deadline, now = Date.now, monotonic =
       return { executionId, terminal: true, fenced: true, durable: true, disposition: 'absent_fenced' }
     },
   })
-  providers.set(provider, control)
+  registerStep6(provider, control)
 
   const slot = createStep6Slot({ ...options, syntheticPolicy, now, monotonic }, {
     isOpen,
@@ -152,7 +150,7 @@ function createStep6Job({ syntheticPolicy, deadline, now = Date.now, monotonic =
           kind, protocol, receiptId: receipt.receiptId, profileDigest: PROFILE_DIGEST,
           sha256: digest(JSON.stringify(receipt)), resultSha256: receipt.sha256,
         }) })
-      verified.set(completion, provider)
+      registerStep6Evidence(completion, provider)
       receive({ wav, completion })
       await run
       const state = await service.step6Capture(jobId)
@@ -170,5 +168,4 @@ function createStep6Job({ syntheticPolicy, deadline, now = Date.now, monotonic =
     pilot: Object.freeze({ ...slot, abortOnDisconnect: true, assignmentHoldMs }) })
 }
 
-module.exports = { createStep6Job, step6For: provider => providers.get(provider),
-  step6Kind: kind, step6Protocol: protocol, isVerifiedStep6: ack => verified.has(ack) }
+module.exports = { createStep6Job, step6For, step6Kind: kind, step6Protocol: protocol, isVerifiedStep6 }
