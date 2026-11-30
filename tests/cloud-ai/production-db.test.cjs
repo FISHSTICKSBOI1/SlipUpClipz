@@ -25,6 +25,7 @@ test('production manifest pins the ordered shared database migrations', () => {
     '014_private_media.sql',
     '015_consent_contract.sql',
     '016_api_hardening.sql',
+    '017_outbox_pull.sql',
   ])
   assert.equal(production[0].checksum, migrationFiles()[0].checksum)
 })
@@ -322,6 +323,7 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       const requests=await Promise.all(Array.from({length:4},()=>repo.requestAccountDeletion({owner:'crash',at})))
       assert.equal(new Set(requests.map(r=>r.requestId)).size,1)
       assert.equal(requests[0].state,'requested')
+      assert.deepEqual(requests[0].retained,['ledger','purchase','consent'])
       await assert.rejects(repo.admit(await admission('crash','after-deletion')), {code:'cloud_access_denied'})
       await repo.sweep({at,workerId:randomUUID()})
       assert.deepEqual(await repo.balance({owner:'crash'}),{available:1,reserved:0})
@@ -610,49 +612,85 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       assert.equal((await run(old)).jobsScrubbed, 0)
     })
 
-    await t.test('named delivery retries stable IDs, honors backoff, and dead-letters failed transport', async () => {
-      const credits = []
-      let clock = Date.now() + 1000
-      const now = () => clock
-      const deliver = (consumer, transport, options) => runtime.deliverEvents({ consumer, transport, now, ...options })
-      while ((await deliver('04', event => credits.push(event.kind), { limit: 100 })).delivered > 0) {}
-      assert.ok(credits.includes('credits.granted') && credits.includes('credits.reversed'))
-      await grant('hardening-outbox', 'hardening-outbox')
-      clock = Date.now() + 1000
-      const sent = []
-      const transport = event => { sent.push(event); throw new Error('private transport details') }
-      const options = { limit: 1, maxAttempts: 2, backoffMs: 1000 }
-      const first = await Promise.all([deliver('04', transport, options), deliver('04', transport, options)])
-      assert.equal(first.reduce((n, result) => n + result.retried, 0), 1)
-      assert.equal((await deliver('04', transport, options)).retried, 0)
-      clock += 1000
-      assert.equal((await deliver('04', transport, options)).deadLettered, 1)
-      assert.deepEqual(sent, [sent[0], sent[0]])
-      assert.equal(sent[0].kind, 'credits.granted')
-      for (const str of ['private transport details', 'hardening-outbox']) {
-        const record = await admin.query('SELECT to_jsonb(d) AS fields FROM cloud_ai.event_deliveries d WHERE event_id=$1',
-          [sent[0].eventId])
-        assert.equal(JSON.stringify(record.rows).includes(str), false)
-        assert.ok(record.rows[0].fields.dead_at)
+    await t.test('pull outbox pages per consumer and redelivers across concurrent readers until ack', async () => {
+      const consumer = 'entitlements'
+      const read = options => runtime.readOutbox({ consumer, ...options })
+      const ack = eventId => runtime.ackOutbox({ consumer, eventId })
+      const previous = []
+      for (;;) {
+        const { events } = await read({ limit: 100 })
+        if (!events.length) break
+        for (const event of events) await ack(event.eventId)
+        previous.push(...events)
       }
-      const deleted = []
-      await deliver('05', event => deleted.push(event))
-      assert.ok(deleted.some(event => event.kind === 'data.deleted' && event.payload.requestId === deletion.requestId))
-      assert.equal((await deliver('05', event => deleted.push(event))).delivered, 0)
+      assert.ok(previous.some(event => event.type === 'credits.reversed'))
+      assert.ok(previous.every(event => event.type.startsWith('credits.')))
+      const owner = 'hardening-outbox'
+      owners.set('stripe:pull-outbox', owner)
+      const { grantId } = await grant('pull-outbox', owner)
+      const { reversalId } = await reverse('pull-outbox')
+      const [first, concurrent] = await Promise.all([read({ limit: 1 }), read({ limit: 1 })])
+      assert.deepEqual(first, concurrent)
+      const [event] = first.events
+      assert.equal(first.nextCursor, event.eventId)
+      assert.deepEqual(event, { eventId: event.eventId, type: 'credits.granted', occurredAt: at,
+        payload: { accountId: owner, purchaseEventId: 'stripe:pull-outbox', grantId, credits: 1 } })
+      const tail = await read({ cursor: first.nextCursor, limit: 1 })
+      assert.deepEqual(tail, { nextCursor: null, events: [{
+        eventId: tail.events[0].eventId, type: 'credits.reversed', occurredAt: at,
+        payload: { accountId: owner, purchaseEventId: 'stripe:pull-outbox', reversalId, reason: 'refund', credits: 1 },
+      }] })
+      assert.deepEqual(await read({ limit: 1 }), first)
+      await Promise.all([ack(event.eventId), ack(event.eventId)])
+      const stamp = async () => (await admin.query('SELECT acknowledged_at FROM cloud_ai.event_subscriptions WHERE event_id=$1',
+        [event.eventId])).rows[0].acknowledged_at
+      const acknowledgedAt = await stamp()
+      assert.ok(acknowledgedAt instanceof Date)
+      await ack(event.eventId)
+      assert.deepEqual(await stamp(), acknowledgedAt)
+      assert.deepEqual(await read(), tail)
+      assert.deepEqual(await read({ cursor: first.nextCursor }), tail)
 
-      await grant('hardening-lease', 'hardening-outbox')
-      clock = Date.now() + 1000
-      let started, finish
-      const claimed = new Promise(resolve => { started = resolve })
-      const hold = new Promise(resolve => { finish = resolve })
-      const lease = { limit: 1, leaseMs: 1000 }
-      const stale = deliver('04', event => { started(event); return hold }, lease)
-      try {
-        const original = await Promise.race([claimed, stale.then(() => assert.fail('delivery was not claimed'))])
-        clock += lease.leaseMs + 1
-        assert.equal((await deliver('04', event => assert.deepEqual(event, original), lease)).delivered, 1)
-      } finally { finish() }
-      assert.deepEqual(await stale, { delivered: 0, retried: 0, deadLettered: 0 })
+      const { rows: [{ event_id: foreign }] } = await admin.query(
+        "SELECT event_id FROM cloud_ai.account_events WHERE kind='data.deleted' AND subject_id=$1", [deletion.requestId])
+      for (const unknown of [randomUUID(), foreign]) {
+        await assert.rejects(ack(unknown), { code: 'outbox_event_not_found' })
+        await assert.rejects(read({ cursor: unknown }), { code: 'invalid_outbox_cursor' })
+      }
+      await assert.rejects(read({ consumer: '05' }), { code: 'unregistered_outbox_consumer' })
+      await assert.rejects(runtime.ackOutbox({ consumer: '04', eventId: tail.events[0].eventId }),
+        { code: 'unregistered_outbox_consumer' })
+      await ack(tail.events[0].eventId)
+      assert.deepEqual(await read(), { events: [], nextCursor: null })
+    })
+
+    await t.test('24-hour overdue deletion alerts once across overlapping maintenance runs', async () => {
+      const owner = 'hardening-overdue'
+      await grant('hardening-overdue', owner)
+      const admitted = await repo.admit(await admission(owner, 'hardening-overdue-job'))
+      const workerId = randomUUID()
+      const running = await repo.claim({ id: admitted.id, workerId, policy, at })
+      await repo.markDispatch({ id: admitted.id, executionId: running.executionId, workerId, at })
+      const requestedAt = at + 1000
+      const { requestId } = await repo.requestAccountDeletion({ owner, at: requestedAt })
+      const due = requestedAt + 24 * 60 * 60 * 1000
+      const alerts = []
+      const run = now => runCloudAiMaintenance(hardenedEnv, { now, telemetry: event => {
+        if (event.code === 'deletion_overdue') alerts.push(event)
+      } })
+      assert.equal((await run(due - 1)).deletionsOverdue, 0)
+      assert.deepEqual(alerts, [])
+      const results = await Promise.all([run(due), run(due)])
+      assert.deepEqual(results.map(result => result.deletionsOverdue), [1, 1])
+      assert.equal(results.reduce((total, result) => total + result.deletionAlertsRaised, 0), 1)
+      assert.deepEqual(alerts, [{ code: 'deletion_overdue', count: 1 }])
+      assert.equal((await run(due + 1)).deletionAlertsRaised, 0)
+      await repo.complete({ id: admitted.id, at: due + 2, ack: {
+        executionId: running.executionId, terminal: true, durable: true, fenced: true,
+      } })
+      assert.equal((await run(due + 3)).deletionsOverdue, 0)
+      assert.equal((await repo.requestAccountDeletion({ owner, at: due + 4 })).requestId, requestId)
+      assert.deepEqual(alerts, [{ code: 'deletion_overdue', count: 1 }])
     })
   } catch (error) {
     primary = error

@@ -76,15 +76,15 @@ test('account deletion returns 202 and does not require generation scope', async
   const accountId = randomUUID(), requestId = randomUUID()
   const service = { forVerifiedAccount(id) {
     assert.equal(id, accountId)
-    return { requestAccountDeletion: async () => ({ requestId, state: 'requested' }) }
+    return { requestAccountDeletion: async () => ({ requestId, state: 'requested', retained: ['ledger','purchase','consent'] }) }
   } }
   const handle = createVerifiedCloudHandler({ service, enabled: true })
   const result = await handle({ path: '/cloud-ai/account/data', httpMethod: 'DELETE' }, { accountId, scopes: [] })
   assert.equal(result.statusCode, 202)
-  assert.deepEqual(JSON.parse(result.body), { requestId, state: 'requested' })
+  assert.deepEqual(JSON.parse(result.body), { requestId, state: 'requested', retained: ['ledger','purchase','consent'] })
 })
 
-test('verified route table and response fields conform to contract v1.2', async () => {
+test('verified route table and response fields conform to contract v1.4', async () => {
   const id=randomUUID(), key=randomUUID(), accountId=randomUUID(), input={consentVersion:'v1.2',speakerAttestation:true}
   const queued={id,status:'queued',createdAt:10,updatedAt:20,reservedCredits:1,chargedCredits:0}
   const terminal={...queued,status:'succeeded',updatedAt:30,reservedCredits:0,chargedCredits:1,outputExpiresAt:300}
@@ -100,7 +100,7 @@ test('verified route table and response fields conform to contract v1.2', async 
     findJob:value=>{assert.equal(value,key);return terminal},
     cancelJob:()=>terminal,
     readOutput:()=>Buffer.from('test'),
-    requestAccountDeletion:()=>({requestId:id,state:'requested'}),
+    requestAccountDeletion:()=>({requestId:id,state:'requested',retained:['ledger','purchase','consent']}),
   }
   const handle=createVerifiedCloudHandler({enabled:true,service:{forVerifiedAccount(owner){
     assert.equal(owner,accountId)
@@ -118,7 +118,7 @@ test('verified route table and response fields conform to contract v1.2', async 
     ['GET','/jobs',{queryStringParameters:{idempotencyKey:key}},true,200,terminal],
     ['DELETE',`/jobs/${id}`,{},true,200,terminal],
     ['GET',`/jobs/${id}/audio`,{},true,200,Buffer.from('test')],
-    ['DELETE','/account/data',{},false,202,{requestId:id,state:'requested'}],
+    ['DELETE','/account/data',{},false,202,{requestId:id,state:'requested',retained:['ledger','purchase','consent']}],
   ]
   for(const [httpMethod,path,fields,scoped,status,expected] of routes){
     const event={httpMethod,path:'/cloud-ai'+path,...fields}

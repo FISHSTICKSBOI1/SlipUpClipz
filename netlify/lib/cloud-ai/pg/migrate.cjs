@@ -46,6 +46,7 @@ const productionManifest = [
   [path.join(__dirname, 'migrations/014_private_media.sql'), '3ea58735b38639728c212bd98080f01911ed8427190c3d8864f3aaecdfed4a56'],
   ['production-migrations/015_consent_contract.sql', 'cdf171e0b918ab414c91cb94db7a3062cdbe57718ec64837d2beae0558d4a064'],
   ['production-migrations/016_api_hardening.sql', 'b7a5e4e756773bcc7db21eb24c7accf4490a5de236e86b5d2c81963931210e84'],
+  ['production-migrations/017_outbox_pull.sql', 'a545ab28937b0614b21c196e4456bce6f2cd95dd6a796f34a989f4a6dba0ce7d'],
 ]
 function productionMigrationFiles() {
   let previous = 0

@@ -37,12 +37,12 @@ function purchaseOperations({tx,one,account,number,date,creditIntake,emitEvent})
       const application=[r.reversal_id,p.purchase_event_id,claw,debt,date(at)]
       if(r.intake_reason)await c.query('INSERT INTO cloud_ai.reversal_applications VALUES($1,$2,$3,$4,$5,$6)',[...application,applied])
       else await c.query('INSERT INTO cloud_ai.reversal_applications VALUES($1,$2,$3,$4,$5)',application)
-      if(emitEvent)await emitEvent(c,'credits.reversed',p.account_id,r.reversal_id,applied)
+      if(emitEvent)await emitEvent(c,'credits.reversed',p.account_id,r.reversal_id,at,applied)
       for(const [kind,credits] of [['reversal',claw],['debt_recognized',debt]])if(credits)await c.query(`INSERT INTO cloud_ai.ledger_entries(entry_id,account_id,purchase_event_id,reversal_id,kind,credits,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,[`${kind}:${r.reversal_id}`,p.account_id,p.purchase_event_id,r.reversal_id,kind,credits,date(at)])
     }
   }
   async function recordGrant(c,p,credits,at){
-    if(emitEvent)await emitEvent(c,'credits.granted',p.account_id,p.purchase_event_id,credits)
+    if(emitEvent)await emitEvent(c,'credits.granted',p.account_id,p.purchase_event_id,at,credits)
     await c.query(`INSERT INTO cloud_ai.ledger_entries(entry_id,account_id,purchase_event_id,kind,credits,created_at)
       VALUES($1,$2,$3,'purchase',$4,$5)`,[`purchase:${p.purchase_event_id}`,p.account_id,p.purchase_event_id,credits,date(at)])
   }

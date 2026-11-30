@@ -28,7 +28,15 @@ function report(sink, { route, status, errorCode = null, started, key, accountId
     ? createHmac('sha256', key).update(accountId).digest('hex') : null
   const record = { route, status, errorCode, durationMs: Math.round(performance.now() - started), accountIdHash,
     jobId: typeof jobId === 'string' && uuid.test(jobId) && jobId !== accountId ? jobId : null }
+  emit(sink, record)
+}
+
+function emit(sink, record) {
   try { Promise.resolve(sink(record)).catch(() => {}) } catch { /* Telemetry cannot change the request outcome. */ }
 }
 
-module.exports = { routeFor, defaultSink, report }
+function reportDeletionOverdue(sink, count) {
+  if (Number.isSafeInteger(count) && count > 0) emit(sink, { code: 'deletion_overdue', count })
+}
+
+module.exports = { routeFor, defaultSink, report, reportDeletionOverdue }

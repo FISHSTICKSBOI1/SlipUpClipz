@@ -8,7 +8,7 @@ const { createCloudService, CloudError } = require('./service.cjs')
 const { createVerifiedCloudHandler } = require('./http.cjs')
 const { createBrokerOutputMedia } = require('./private-audio.cjs')
 const { createUnavailableProvider } = require('./provider/capabilities.cjs')
-const { routeFor, defaultSink, report } = require('./telemetry.cjs')
+const { routeFor, defaultSink, report, reportDeletionOverdue } = require('./telemetry.cjs')
 const { DEFAULT_LIMITS } = require('./pg/rate-limits.cjs')
 
 class CloudAiConfigError extends Error {
@@ -100,7 +100,8 @@ function createCloudAiRuntimeFromEnv(env = process.env, { telemetry = defaultSin
     },
     async resolveAccount(subject) { return initialize().repository.resolveAccount(subject) },
     async maintain(options) { return initialize().repository.maintain(options) },
-    async deliverEvents(options) { return initialize().repository.deliverEvents(options) },
+    async readOutbox(options) { return initialize().repository.readOutbox(options) },
+    async ackOutbox(options) { return initialize().repository.ackOutbox(options) },
     async grantCredits(options) {
       const { repository } = initialize()
       if (!repository.grantCredits) throw new CloudError('cloud_unavailable', 503)
@@ -132,6 +133,7 @@ async function runCloudAiMaintenance(env = process.env, { now = Date.now, signal
       limit: integer(env, 'CLOUD_AI_MAINTENANCE_BATCH_SIZE', 20, 100),
       metadataRetentionMs: integer(env, 'CLOUD_AI_JOB_METADATA_RETENTION_DAYS', 90, 3650) * 86_400_000,
     })
+    reportDeletionOverdue(telemetry, summary.deletionAlertsRaised)
     status = 200
     errorCode = null
     return summary
