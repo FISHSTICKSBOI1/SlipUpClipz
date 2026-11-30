@@ -1,7 +1,6 @@
 'use strict'
 const { createHash, randomUUID } = require('node:crypto')
 const { ACTIVE, CloudError, fail, identifier, view, terminalAck } = require('./domain.cjs')
-const { memoryPort } = require('./memory-port.cjs')
 const { createReferences, requestDigest } = require('./references.cjs')
 const { createSharedGpu } = require('./shared-gpu.cjs')
 const { batchDispatch } = require('./dispatch-batch.cjs')
@@ -51,7 +50,7 @@ async function bounded(operation, ms, code, signal) {
 function createCloudService({ repository, authenticate, verifyPurchase, media, referenceStorage, provider,
   now=Date.now, policy:overrides={}, sharedGpu }) {
   if(!repository || (authenticate!==undefined&&typeof authenticate!=='function') || !media || !provider?.generate)throw Error('Cloud server dependencies are required')
-  const port=repository.transaction ? memoryPort(repository, !!sharedGpu) : repository
+  const port=repository.transaction ? require('./memory-port.cjs').memoryPort(repository, !!sharedGpu) : repository
   const batchSize=sharedGpu?.maxBatchSize ?? 4
   const hosted=isIsolatedHostedProvider(provider)
   const unavailable=isUnavailableProvider(provider)
