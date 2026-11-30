@@ -72,7 +72,7 @@ test('incomplete and invalid runtime env yields a fixed redacted config error on
   await neverUsed.close()
 })
 
-test('runtime graph loads no Salad, pilot, or local-only broker modules', () => {
+test('runtime graph loads no Salad, pilot, dev-server, or in-memory modules', () => {
   const runtimePath = require.resolve('../../netlify/lib/cloud-ai/runtime.cjs')
   execFileSync(process.execPath, ['-e', `
     const assert=require('node:assert/strict')
@@ -80,7 +80,9 @@ test('runtime graph loads no Salad, pilot, or local-only broker modules', () => 
     const runtime=createCloudAiRuntimeFromEnv(${JSON.stringify(config)})
     runtime.handleCloudAi({httpMethod:'GET',path:'/cloud-ai/capacity'},${JSON.stringify(identity)}).then(async response=>{
       assert.equal(response.statusCode,503)
-      const cloudModules=Object.keys(require.cache).filter(file=>/[\\\\/]cloud-ai[\\\\/]/.test(file))
+      const loadedModules=Object.keys(require.cache)
+      assert.equal(loadedModules.some(file=>/cloud-ai-dev-server|[\\\\/]memory-port[.]cjs$/.test(file)),false)
+      const cloudModules=loadedModules.filter(file=>/[\\\\/]cloud-ai[\\\\/]/.test(file))
       assert.equal(cloudModules.some(file=>/salad-|pilot|step[56]-|private-audio-local/.test(file)),false)
       await runtime.close()
     }).catch(error=>{console.error(error);process.exitCode=1})
