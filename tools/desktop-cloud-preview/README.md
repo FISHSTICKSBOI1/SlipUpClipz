@@ -1,15 +1,8 @@
-# Step 6 desktop Cloud AI preview
+# Cloud AI development and offline tests
 
 For v1.6 API integration, use the [local dev backend](cloud-ai-dev-server/README.md).
-The packaged Electron preview supports Step 6 with a loopback session and pinned CA.
-From the repository root, run:
-
-```powershell
-node tools/desktop-cloud-preview/packaged-smoke.cjs step6 '<session file>' '<CA file>'
-```
-
-To run the automated packaged Step 6 rehearsal, set `SLIPUP_CLOUD_TEST_PG_BIN`
-and `CLOUD_AI_TEST_OPENSSL`, then run `node --test tests/cloud-ai/step6-rehearsal.test.cjs`.
+To exercise the server-side Step 6 lifecycle, set `SLIPUP_CLOUD_TEST_PG_BIN`
+and `CLOUD_AI_TEST_OPENSSL`, then run `node --test tests/cloud-ai/step6-job-loopback.test.cjs`.
 
 Production integration still needs an approved Electron entry, server-authenticated
 accounts, verified consent, and private reference upload and cleanup. The real GPU

@@ -67,7 +67,7 @@ async function postgres(t, root) {
     run('pg_ctl', ['-D',data,'-l',join(root,'postgres.log'),'-o',`-h ${host} -p ${port}`,'-w','start'])
     t.after(() => run('pg_ctl', ['-D',data,'-m','fast','-w','stop']))
   }
-  const {Client, Pool} = require('../../netlify/lib/cloud-ai/node_modules/pg')
+  const {Client, Pool} = require('./pg-driver.cjs')
   const {pilotMigrationFiles} = require('../../netlify/lib/cloud-ai/pg/migrate.cjs')
   const connection = {host, port, database:'postgres', ssl:false, connectionTimeoutMillis:5000}
   const setup = new Client({...connection, user})

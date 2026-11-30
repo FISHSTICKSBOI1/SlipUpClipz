@@ -20,7 +20,7 @@ const hash = value => createHash('sha256').update(value).digest('hex')
 
 test('disposable PostgreSQL gates synthetic permits, consumes once, and fences issued generations',
   { skip: bin === undefined, timeout: 90_000 }, async t => {
-    const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+    const { Client, Pool } = require('./pg-driver.cjs')
     const { pilotMigrationFiles } = require('../../netlify/lib/cloud-ai/pg/migrate.cjs')
     const root = mkdtempSync(join(realpathSync(tmpdir()), 'slipup-log-attestation-test-'))
     const data = join(root, 'data')

@@ -140,7 +140,7 @@ test('Step 6 settles one synthetic desktop job over the real PostgreSQL and v5 m
             if (name === 'receipt recovery') require('node:fs').mkdirSync(join(mediaDir, 'receipt.json'))
             let settlement
             if (name === 'settlement failure') {
-              const { Client } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+              const { Client } = require('./pg-driver.cjs')
               const query = Client.prototype.query
               settlement = t.mock.method(Client.prototype, 'query', function (sql, values, ...args) {
                 if (typeof sql === 'string' && sql.includes('INSERT INTO cloud_ai.ledger_entries') &&

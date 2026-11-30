@@ -61,7 +61,7 @@ test('malformed hosts and malformed certificate files fail closed', () => {
 })
 
 test('driver receives explicit credentials and startup timeout options without ambient PG fallbacks', () => {
-  const { Client } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+  const { Client } = require('./pg-driver.cjs')
   const c = new Client(load(base)) // Constructor only: no socket/connect.
   assert.equal(c.connectionParameters.password, 'test-only-secret')
   assert.equal(c.connectionParameters.database, 'slipupclipz_cloud_ai')

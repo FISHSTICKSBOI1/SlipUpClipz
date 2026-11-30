@@ -7,7 +7,7 @@ const { closeSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSy
 const { createServer } = require('node:net')
 const { join, resolve } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
-const { Client } = require('../../../netlify/lib/cloud-ai/node_modules/pg')
+const { Client } = require('../pg-driver.cjs')
 const { migrateProduction } = require('../../../netlify/lib/cloud-ai/pg/migrate.cjs')
 const { isLoopback, urlHost } = require('./config.cjs')
 

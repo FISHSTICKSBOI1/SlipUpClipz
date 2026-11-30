@@ -1,6 +1,6 @@
 'use strict'
 
-const { Client } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+const { Client } = require('./pg-driver.cjs')
 const { realpathSync, readFileSync, writeFileSync, rmSync } = require('node:fs')
 const { dirname, basename, join } = require('node:path')
 const { recoverStep6Receipt } = require('../../netlify/lib/cloud-ai/provider/step5-job.cjs')

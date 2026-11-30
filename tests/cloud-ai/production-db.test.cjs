@@ -70,7 +70,7 @@ test('production settings require verify-full off numeric loopback and constrain
 
 const bin = process.env.SLIPUP_CLOUD_TEST_PG_BIN
 test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bin, timeout: 90000 }, async t => {
-  const { Client, Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+  const { Client, Pool } = require('./pg-driver.cjs')
   const { migrateProduction, productionMigrationFiles } = require('../../netlify/lib/cloud-ai/pg/migrate.cjs')
   const { createPostgresRepository } = require('../../netlify/lib/cloud-ai/pg/repository.cjs')
   const { DEFAULT_POLICY } = require('../../netlify/lib/cloud-ai/service.cjs')
