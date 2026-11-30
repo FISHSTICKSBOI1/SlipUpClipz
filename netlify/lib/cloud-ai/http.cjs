@@ -22,7 +22,8 @@ const contractCode = code => contractErrors.has(code) ? code : internalErrors.ge
 function contractFailure(error) {
   const code = contractCode(error instanceof CloudError ? error.code : undefined)
   const response = reply(contractErrors.get(code), { error: code })
-  if (code === 'rate_limited') response.headers['Retry-After'] = '60'
+  if (code === 'rate_limited')
+    response.headers['Retry-After'] = String(Number.isSafeInteger(error.retryAfter) && error.retryAfter > 0 ? error.retryAfter : 1)
   return response
 }
 

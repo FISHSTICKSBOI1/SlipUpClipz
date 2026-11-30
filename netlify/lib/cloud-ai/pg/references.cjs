@@ -1,6 +1,7 @@
 'use strict'
 
 const { fail, verifiedConsent } = require('../domain.cjs')
+const { checkWindow } = require('./rate-limits.cjs')
 
 function upload(row) {
   if (!row) return null
@@ -8,13 +9,14 @@ function upload(row) {
     sha256: row.sha256, writeId: row.write_id, expiresAt: row.expires_at.getTime(), state: row.state }
 }
 
-function postgresReferences(tx, one, date, confirmReferenceErasure, productionContract) {
+function postgresReferences(tx, one, date, confirmReferenceErasure, productionContract, limits) {
   const deleting = owner => productionContract ? `EXISTS(SELECT 1 FROM cloud_ai.account_deletion_requests d
     WHERE d.account_id=${owner})` : 'false'
   return {
     issueReference: input => tx(async c => {
       const { owner, consentId, sha256, requestDigest, referenceId, writeId, at, expiresAt } = input
-      await c.query('SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1 FOR KEY SHARE', [owner])
+      await c.query(`SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1
+        FOR ${productionContract ? 'NO KEY UPDATE' : 'KEY SHARE'}`, [owner])
       if (productionContract && await one(c, `SELECT 1 WHERE ${deleting('$1')}`, [owner])) fail('cloud_access_denied', 403)
       if (productionContract) await c.query('SELECT cloud_ai.bind_speaker_attestation($1,$2,$3,$4)',
         [consentId,owner,sha256,requestDigest])
@@ -25,6 +27,15 @@ function postgresReferences(tx, one, date, confirmReferenceErasure, productionCo
       if (!record || !verifiedConsent({ owner: record.account_id, referenceSha256: record.reference_sha256,
         status: record.status, scope: record.scope, evidenceId: record.evidence_id, expiresAt: record.expires_at.getTime() },
       owner, sha256, at) || record.request_digest !== requestDigest) fail('verified_permission_required', 403)
+      if (productionContract) {
+        const existing = upload(await one(c, 'SELECT * FROM cloud_ai.reference_uploads WHERE consent_id=$1', [consentId]))
+        if (existing) {
+          if (!['issued', 'writing', 'ready'].includes(existing.state) || existing.expiresAt <= at)
+            fail('reference_not_available', 409)
+          return existing
+        }
+        await checkWindow(c, { owner, at, limit: limits.maxReferencesPerMinute, reference: true })
+      }
       const deadline = date(Math.min(expiresAt, record.expires_at.getTime()))
       await c.query(`INSERT INTO cloud_ai.reference_uploads
         (reference_id,account_id,consent_id,sha256,request_digest,write_id,expires_at,cleanup_at)
@@ -32,6 +43,8 @@ function postgresReferences(tx, one, date, confirmReferenceErasure, productionCo
       [referenceId, owner, consentId, sha256, requestDigest, writeId, deadline])
       const r = upload(await one(c, 'SELECT * FROM cloud_ai.reference_uploads WHERE consent_id=$1', [consentId]))
       if (!r || !['issued', 'writing', 'ready'].includes(r.state) || r.expiresAt <= at) fail('reference_not_available', 409)
+      if (productionContract) await c.query('INSERT INTO cloud_ai.reference_submissions VALUES($1,$2,$3)',
+        [referenceId, owner, date(at)])
       return r
     }),
     startReference: ({ owner, referenceId, sha256, at }) => tx(async c => {
@@ -55,7 +68,7 @@ function postgresReferences(tx, one, date, confirmReferenceErasure, productionCo
     }),
     finishReference: ({ owner, referenceId, writeId, bytes, durationMs }) => tx(async c => {
       if (productionContract) {
-        await c.query('SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1 FOR KEY SHARE', [owner])
+        await c.query('SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1 FOR NO KEY UPDATE', [owner])
         if (await one(c, `SELECT 1 WHERE ${deleting('$1')}`, [owner])) fail('cloud_access_denied', 403)
       }
       const r = await one(c, 'SELECT cloud_ai.finish_reference_upload($1,$2,$3,$4,$5) AS ok',

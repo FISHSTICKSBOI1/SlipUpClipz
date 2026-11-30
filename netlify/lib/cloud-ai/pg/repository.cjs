@@ -6,6 +6,9 @@ const { ACTIVE, CloudError, fail, view, terminalAck, providerEvidence } = requir
 const { step6For, step6Kind } = require('../provider/capabilities.cjs')
 const { postgresReferences } = require('./references.cjs')
 const { createPostgresAudioBroker } = require('./private-audio.cjs')
+const { DEFAULT_LIMITS, WINDOW_MS, checkWindow, rateLimited } = require('./rate-limits.cjs')
+const { emitEvent, deliveryOperations } = require('./events.cjs')
+const { maintenanceOperations } = require('./maintenance.cjs')
 const date = at => { if (!Number.isSafeInteger(at)) fail('invalid_request'); return new Date(at) }
 const number = n => { const v=Number(n); if(!Number.isSafeInteger(v))fail('credit_limit');return v }
 const ms = d => d == null ? undefined : new Date(d).getTime()
@@ -29,7 +32,9 @@ function defaultConfig() {
 }
 function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, privateReferences=false,
   confirmReferenceErasure, sharedGpu=false, sharedGpuControllerPool, step6Provider, creditIntake,
-  productionContract=config.transactionSettings !== undefined, mediaKey }={}) {
+  productionContract=config.transactionSettings !== undefined, mediaKey, limits:limitOverrides }={}) {
+  const limits=Object.freeze({...DEFAULT_LIMITS,...limitOverrides})
+  if(Object.values(limits).some(n=>!Number.isInteger(n)||n<1||n>2147483647))fail('invalid_request')
   const step6=step6For(step6Provider)
   if(step6Provider!==undefined&&(!step6||!privateReferences||sharedGpu))throw Error('invalid_step6_pilot_configuration')
   if(config.user!=='cloud_ai_app'||config.database!=='slipupclipz_cloud_ai')throw Error('Invalid runtime database role')
@@ -38,7 +43,8 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
   const one=async(c,sql,args=[])=> (await c.query(sql,args)).rows[0]
   const consentSQL=productionContract ? `(${verifiedConsentSQL} AND NOT EXISTS
     (SELECT 1 FROM cloud_ai.account_deletion_requests d WHERE d.account_id=j.account_id))` : verifiedConsentSQL
-  const purchases=require('./purchases.cjs').purchaseOperations({tx,one,account,number,date,creditIntake})
+  const purchases=require('./purchases.cjs').purchaseOperations({tx,one,account,number,date,creditIntake,
+    emitEvent:productionContract ? emitEvent : undefined})
   const settings=transactionSettings(config)
   const localSettings=['SET LOCAL search_path TO pg_catalog',
     ...Object.entries(settings).map(([name,value])=>`SET LOCAL ${name} = ${value}`)].join('; ')
@@ -72,7 +78,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
   }
   async function account(c,owner){
     await c.query('INSERT INTO cloud_ai.accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING',[owner])
-    return one(c,'SELECT * FROM cloud_ai.accounts WHERE account_id=$1 FOR UPDATE',[owner])
+    return one(c,'SELECT * FROM cloud_ai.accounts WHERE account_id=$1 FOR NO KEY UPDATE',[owner])
   }
   async function lockJob(c,id,owner){
     if(!uuid(id))fail('job_not_found',404)
@@ -82,7 +88,9 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     await c.query('SELECT cloud_ai.lock_capacity()')
     // Prevent a concurrent trusted consent revocation from passing capture.
     await c.query('SELECT cloud_ai.lock_consent(consent_id) FROM cloud_ai.jobs WHERE job_id=$1',[id])
-    return one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 FOR UPDATE',[id])
+    const row=await one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 FOR UPDATE',[id])
+    if(owner&&row.scrubbed_at)fail('job_not_found',404)
+    return row
   }
   async function ensureAccountOpen(c,owner){
     if(productionContract && await one(c,'SELECT 1 FROM cloud_ai.account_deletion_requests WHERE account_id=$1',[owner]))
@@ -111,6 +119,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     const updated=await one(c,`UPDATE cloud_ai.jobs SET status=$2,error=$3,finished_at=$4,reference_pending=true,output_pending=$5,output_expires_at=$6
       WHERE job_id=$1 RETURNING *`,[j.job_id,status,error||null,date(at),!success,success?date(outputExpiresAt):null])
     await c.query('DELETE FROM cloud_ai.job_secrets WHERE job_id=$1',[j.job_id])
+    if(productionContract)await emitEvent(c,`job.${status}`,j.account_id,j.job_id,success?j.cost:null)
     await enqueue(c,j.job_id,'cleanup_reference',at)
     if(!success)await enqueue(c,j.job_id,'cleanup_output',at)
     if(j.provider_state==='occupied'||j.write_state==='pending')await enqueue(c,j.job_id,'reconcile',at)
@@ -160,9 +169,11 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
         return rows.map(r=>({id:r.outbox_id,jobId:r.job_id,lease:ms(r.locked_until)}))
       }),
     }),
-    ...(privateReferences ? postgresReferences(tx,one,date,confirmErasure,productionContract) : {}),
+    ...(privateReferences ? postgresReferences(tx,one,date,confirmErasure,productionContract,limits) : {}),
     ...(privateAudio && {privateAudio}),
     ...(productionContract && {
+      ...deliveryOperations(tx,one),
+      ...(privateAudio && maintenanceOperations({tx,one,date,settle,permitted,lockJob,consentSQL})),
       recordConsent: ({owner,version})=>tx(async c=>{
         await account(c,owner)
         await ensureAccountOpen(c,owner)
@@ -186,10 +197,10 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
       }),
       requestAccountDeletion: ({owner,at})=>tx(async c=>{
         await account(c,owner)
-        await c.query(`INSERT INTO cloud_ai.account_deletion_requests VALUES($1,$2,$3)
+        await c.query(`INSERT INTO cloud_ai.account_deletion_requests(request_id,account_id,requested_at) VALUES($1,$2,$3)
           ON CONFLICT(account_id) DO NOTHING`,[randomUUID(),owner,date(at)])
-        const row=await one(c,'SELECT request_id FROM cloud_ai.account_deletion_requests WHERE account_id=$1',[owner])
-        return {requestId:row.request_id,state:'requested'}
+        const row=await one(c,'SELECT request_id,completed_at FROM cloud_ai.account_deletion_requests WHERE account_id=$1',[owner])
+        return {requestId:row.request_id,state:row.completed_at?'completed':'requested'}
       }),
     }),
     purchaseContract:'catalog-v1', async close(){try{await pool.end()}finally{privateAudio?.close()}},
@@ -206,7 +217,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     balance:({owner})=>tx(async c=>{const a=await one(c,'SELECT balance,held FROM cloud_ai.accounts WHERE account_id=$1',[owner]);return {available:a?number(a.balance)-number(a.held):0,reserved:a?number(a.held):0}}),
     get:({id})=>tx(async c=>!uuid(id)?null:job(await one(c,`SELECT j.*,e.execution_id,e.lease_until,w.write_id,w.object_key FROM cloud_ai.jobs j
       LEFT JOIN cloud_ai.job_executions e USING(job_id) LEFT JOIN cloud_ai.job_writes w USING(job_id) WHERE j.job_id=$1`,[id]))),
-    getOwned:({id,owner})=>tx(async c=>{if(!uuid(id))fail('job_not_found',404);const r=await one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 AND account_id=$2',[id,owner]);if(!r)fail('job_not_found',404);return view(job(r))}),
+    getOwned:({id,owner})=>tx(async c=>{if(!uuid(id))fail('job_not_found',404);const r=await one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 AND account_id=$2',[id,owner]);if(!r||r.scrubbed_at)fail('job_not_found',404);return view(job(r))}),
     getOwnedByKey:({owner,key})=>tx(async c=>{
       const r=await one(c,'SELECT * FROM cloud_ai.jobs WHERE account_id=$1 AND idempotency_key=$2',[owner,key])
       if(!r)fail('job_not_found',404)
@@ -239,11 +250,17 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
       if((privateReferences||referenceRequestDigest||reference.immutable_version.startsWith('private:'))&&(!upload||upload.state!=='ready'||
         upload.account_id!==owner||upload.consent_id!==r.consentId||upload.request_digest!==referenceRequestDigest||
         upload.sha256!==ref.sha256||`private:${upload.write_id}`!==ref.version||ms(upload.expires_at)<=at))fail('verified_permission_required',403)
-      await c.query('DELETE FROM cloud_ai.account_submissions WHERE account_id=$1 AND submitted_at<=$2',[owner,date(at-60000)])
-      const recent=await one(c,'SELECT count(*)::int AS n FROM cloud_ai.account_submissions WHERE account_id=$1',[owner])
-      if(recent.n>=Math.min(cap.max_jobs_per_minute,p.maxJobsPerMinute))fail('rate_limited',429)
-      const counts=await one(c,`SELECT count(*)::int AS global,count(*) FILTER(WHERE account_id=$1)::int AS own FROM cloud_ai.jobs WHERE status IN ('queued','running') OR provider_state='occupied'`,[owner])
-      if(counts.global>=Math.min(cap.max_active_global,p.maxActiveGlobal)||counts.own>=Math.min(cap.max_active_per_account,p.maxActivePerAccount))fail('concurrency_limited',429)
+      if(!productionContract)await c.query('DELETE FROM cloud_ai.account_submissions WHERE account_id=$1 AND submitted_at<=$2',[owner,date(at-WINDOW_MS)])
+      await checkWindow(c,{owner,at,limit:productionContract?limits.maxJobsPerMinute:Math.min(cap.max_jobs_per_minute,p.maxJobsPerMinute)})
+      const counts=await one(c,`SELECT count(*)::int AS global,count(*) FILTER(WHERE account_id=$1)::int AS own,
+        min(LEAST(expires_at,run_until)) FILTER(WHERE account_id=$1 AND status IN ('queued','running')) AS own_due,
+        min(LEAST(expires_at,run_until)) FILTER(WHERE status IN ('queued','running')) AS global_due
+        FROM cloud_ai.jobs WHERE status IN ('queued','running') OR provider_state='occupied'`,[owner])
+      const ownFull=counts.own>=(productionContract?limits.maxActivePerAccount:Math.min(cap.max_active_per_account,p.maxActivePerAccount))
+      const globalFull=counts.global>=Math.min(cap.max_active_global,p.maxActiveGlobal)
+      if(!productionContract&&(ownFull||globalFull))fail('concurrency_limited',429)
+      if(ownFull||globalFull)rateLimited(Math.max(1000,
+        ownFull?(ms(counts.own_due)??at)-at:0,globalFull?(ms(counts.global_due)??at)-at:0))
       if(a.spending_frozen||number(a.debt)>0)fail('spending_frozen',403)
       if(number(a.balance)-number(a.held)<p.creditsPerJob)fail('insufficient_credits',402)
       const id=randomUUID(),expires=Math.min(at+p.jobTtlMs,ref.expiresAt,ms(reference.expires_at))

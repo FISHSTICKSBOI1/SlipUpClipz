@@ -151,10 +151,11 @@ test('verified errors use only contract statuses and codes with Retry-After on 4
     ['concurrency_limited',429,'rate_limited'],['private_backend_error',503,'cloud_unavailable'],
   ]
   for(const [internal,status,expected] of examples){
-    const service={forVerifiedAccount:()=>({balance(){throw new CloudError(internal,418)}})}
+    const retryAfter=internal==='rate_limited'?17:undefined
+    const service={forVerifiedAccount:()=>({balance(){throw new CloudError(internal,418,retryAfter)}})}
     const response=await createVerifiedCloudHandler({service,enabled:true})({httpMethod:'GET',path:'/cloud-ai/balance'},identity)
     assert.equal(response.statusCode,status)
     assert.deepEqual(JSON.parse(response.body),{error:expected})
-    assert.equal(response.headers['Retry-After'],status===429?'60':undefined)
+    assert.equal(response.headers['Retry-After'],status===429?String(retryAfter??1):undefined)
   }
 })

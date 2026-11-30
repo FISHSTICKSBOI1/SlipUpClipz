@@ -5,7 +5,7 @@ const { test } = require('node:test')
 const { execFileSync } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 const { Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
-const { createCloudAiRuntimeFromEnv, CloudAiConfigError } = require('../../netlify/lib/cloud-ai/runtime.cjs')
+const { createCloudAiRuntimeFromEnv, runCloudAiMaintenance, CloudAiConfigError } = require('../../netlify/lib/cloud-ai/runtime.cjs')
 
 const config = {
   CLOUD_AI_DATABASE_URL: 'postgresql://cloud_ai_app:private-db-example@127.0.0.1:5432/slipupclipz_cloud_ai',
@@ -17,7 +17,7 @@ const job = { httpMethod: 'POST', path: '/cloud-ai/jobs', body: JSON.stringify({
   idempotencyKey: randomUUID(), referenceId: randomUUID(), consentId: randomUUID(), text: 'test', refText: 'test',
 }) }
 
-test('runtime is lazy and checks only consent revocation before rejecting an unavailable job', async t => {
+test('runtime is lazy and checks replay and revocation before rejecting an unavailable job', async t => {
   const queries = []
   const connections = t.mock.method(Pool.prototype, 'connect', async () => ({
     async query(sql) { queries.push(sql); return { rows: [] } },
@@ -41,9 +41,10 @@ test('runtime is lazy and checks only consent revocation before rejecting an una
   const response = await runtime.handleCloudAi(job, identity)
   assert.equal(response.statusCode,503)
   assert.deepEqual(JSON.parse(response.body),{error:'capacity_unavailable'})
-  assert.equal(connections.mock.callCount(),1)
-  assert.equal(queries.length,4)
-  assert.match(queries[2],/^SELECT 1 FROM cloud_ai.consents/)
+  assert.equal(connections.mock.callCount(),2)
+  assert.equal(queries.length,8)
+  assert.match(queries[2],/^SELECT \* FROM cloud_ai.jobs WHERE account_id=/)
+  assert.match(queries[6],/^SELECT 1 FROM cloud_ai.consents/)
   assert.equal(reads.filter(key => key === 'CLOUD_AI_MEDIA_KEY').length, 1)
   assert.equal(reads.includes('CLOUD_AI_ENABLED'), false)
   assert.equal(runtime.close(), runtime.close())
@@ -82,4 +83,52 @@ test('runtime graph loads no Salad, pilot, or local-only broker modules', () => 
       await runtime.close()
     }).catch(error=>{console.error(error);process.exitCode=1})
   `], { windowsHide: true })
+})
+
+test('request and maintenance telemetry emits only the fixed redacted fields', async t => {
+  const records = [], telemetry = event => records.push(event)
+  const token = 'private-user-access-token'
+  const speech = 'private-prompt-and-reference-text'
+  const audio = require('./fixtures.cjs').wav().toString('base64')
+  const jobId = randomUUID()
+  t.mock.method(Pool.prototype, 'connect', async () => ({
+    async query(sql) {
+      if (sql.includes('SELECT * FROM cloud_ai.jobs WHERE job_id=')) return { rows: [{
+        job_id: jobId, account_id: identity.accountId, cost: 1, status: 'queued',
+        created_at: new Date(), prompt: speech,
+      }] }
+      if (sql.includes('cloud_ai.reference_uploads')) throw new Error([token, speech, audio].join(' '))
+      return { rows: [], rowCount: 0 }
+    },
+    release() {},
+  }))
+  const runtime = createCloudAiRuntimeFromEnv(config, { telemetry })
+  t.after(() => runtime.close())
+  const headers = { authorization: `Bearer ${token}` }
+  await runtime.handleCloudAi({ ...job, headers, body: JSON.stringify({ ...JSON.parse(job.body), text: speech, refText: speech }) }, identity)
+  await runtime.handleCloudAi({ httpMethod: 'POST', path: `/cloud-ai/references/${token}`, headers,
+    body: audio, isBase64Encoded: true }, identity)
+  await runtime.handleCloudAi({ httpMethod: 'GET', path: `/cloud-ai/jobs/${jobId}`, headers,
+    queryStringParameters: { token } }, identity)
+  await runtime.handleCloudAi({ httpMethod: 'GET', path: `/${token}`, headers }, { accountId: token })
+  await runCloudAiMaintenance(config, { signal: AbortSignal.abort(), telemetry })
+  await assert.rejects(runCloudAiMaintenance({ ...config, CLOUD_AI_MEDIA_KEY: token }, { telemetry }), CloudAiConfigError)
+  assert.deepEqual(records.map(({ route, status, errorCode, jobId }) => ({ route, status, errorCode, jobId })), [
+    { route: 'job.create', status: 503, errorCode: 'capacity_unavailable', jobId: null },
+    { route: 'reference.stage', status: 503, errorCode: 'cloud_unavailable', jobId: null },
+    { route: 'job.read', status: 200, errorCode: null, jobId },
+    { route: 'unknown', status: 401, errorCode: 'unauthenticated', jobId: null },
+    { route: 'maintenance', status: 200, errorCode: null, jobId: null },
+    { route: 'maintenance', status: 503, errorCode: 'cloud_unavailable', jobId: null },
+  ])
+  for (const record of records) {
+    assert.deepEqual(Object.keys(record), ['route', 'status', 'errorCode', 'durationMs', 'accountIdHash', 'jobId'])
+    assert.ok(Number.isInteger(record.durationMs) && record.durationMs >= 0)
+  }
+  assert.match(records[0].accountIdHash, /^[0-9a-f]{64}$/)
+  assert.equal(records[0].accountIdHash, records[2].accountIdHash)
+  assert.equal(records[3].accountIdHash, null)
+  const serialized = JSON.stringify(records)
+  for (const secret of [identity.accountId, token, speech, audio, 'private-db-example',
+    config.CLOUD_AI_DATABASE_URL, config.CLOUD_AI_MEDIA_KEY]) assert.equal(serialized.includes(secret), false)
 })
