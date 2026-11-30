@@ -1,34 +1,15 @@
-# Offline desktop Cloud AI preview
+# Step 6 desktop Cloud AI preview
 
+For v1.6 API integration, use the [local dev backend](cloud-ai-dev-server/README.md).
+The packaged Electron preview supports Step 6 with a loopback session and pinned CA.
 From the repository root, run:
 
 ```powershell
-node node_modules/vite/bin/vite.js --config tools/desktop-cloud-preview/vite.config.mjs
+node tools/desktop-cloud-preview/packaged-smoke.cjs step6 '<session file>' '<CA file>'
 ```
 
-Open <http://127.0.0.1:5178/tools/desktop-cloud-preview/>. This uses the real AI Clone
-dialog with a synthetic clip in an isolated browser profile. Local AI opens by
-default. The mock Local bridge exercises transcription, variations and the save
-callback. Cloud AI uses the existing Cloud handler and test-only in-memory
-fixtures. It simulates admission, a credit hold, cancellation, capture, and WAV
-delivery. The Cloud panel requires a separate opt-in before submitting a
-bodyless request. The browser cannot supply audio, transcripts, or consent
-evidence. The server supplies the fixed eSpeak sample and test-only consent
-grant. Test balances reset on restart.
-
-The preview is available only through this separate development entry. The
-Electron app does not inject the simulation client. The normal desktop build
-strips the development branch. Existing Pro and Store rules still apply.
-
-```powershell
-node --test tests/cloud-ai/desktop-preview.test.cjs
-node tools/desktop-cloud-preview/browser-test.cjs '<path to an installed Playwright package>'
-```
-
-The browser check exercises the dialog with deterministic responses and tests the
-localhost HTTP flow separately. It blocks external network requests. This
-preview requires the Cloud AI foundation and synthetic fixture already in the
-current worktree.
+To run the automated packaged Step 6 rehearsal, set `SLIPUP_CLOUD_TEST_PG_BIN`
+and `CLOUD_AI_TEST_OPENSSL`, then run `node --test tests/cloud-ai/step6-rehearsal.test.cjs`.
 
 Production integration still needs an approved Electron entry, server-authenticated
 accounts, verified consent, and private reference upload and cleanup. The real GPU
@@ -37,8 +18,8 @@ setting credit pricing or customer-facing progress expectations.
 
 ## Privileged client contract
 
-`electron/cloudAiClient.ts` is exercised with injected ports in the preview and
-tests. It has no live endpoint, IPC registration or session issuer. The client
+`electron/cloudAiClient.ts` is exercised with injected ports in tests.
+It has no live endpoint, IPC registration or session issuer. The client
 keeps the bearer in the privileged process, requires a separate explicit upload
 opt-in, validates canonical 24 kHz mono PCM16 WAV bytes within the existing
 0.8–7-second reference window, and checks that a trusted consent grant binds
@@ -62,8 +43,7 @@ registration and narrow preload surface. They check the expected main window,
 top frame, and exact document URL (ignoring the hash route), reject extra input
 fields and suppress results if the frame is no longer trusted. No channel is
 registered by default. Neither factory is wired into the shipping Electron
-entry. The browser preview still uses its independent development bridge.
-The tests use mocked IPC events. A real isolated Electron preload and renderer
+entry. The tests use mocked IPC events. A real isolated Electron preload and renderer
 security review remain required. A compromised script within the trusted top
 document could still invoke the exposed methods.
 
@@ -85,8 +65,7 @@ stored key and body without re-uploading audio. Because the backend has no
 read-only lookup by idempotency key, an explicit retry may admit the original
 request if it never reached the server and its consent remains valid. An
 unresolved retry is retained for reconciliation. A completed result stays
-recoverable until it is explicitly dismissed. The current browser preview
-still keeps its own short-lived simulated state.
+recoverable until it is explicitly dismissed.
 
 Before enabling a real integration, define retention and recovery for expired
 or permanently unresolved journals and safe cleanup of abandoned encrypted

@@ -33,13 +33,7 @@ async function withPackagedPreview(run) {
       }),
     ])
     copyFileSync(join(repo, 'tools/gpu-smoke/reference.espeak-ng.wav'), join(app, 'fixture.wav'))
-    for (const name of ['localhost-cert.pem', 'localhost-key.pem']) {
-      copyFileSync(join(repo, 'tests/cloud-ai/tls-fixtures', name), join(app, name))
-    }
     writeFileSync(join(app, 'package.json'), '{"name":"slipup-cloud-ai-offline-rehearsal","version":"0.0.0","main":"main.cjs"}')
-    writeFileSync(join(app, 'index.html'), '<!doctype html><meta charset="utf-8">' +
-      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; media-src blob:">' +
-      '<title>SlipUpClipz Cloud AI offline rehearsal</title><p>Synthetic Cloud AI rehearsal</p>')
     writeFileSync(join(app, 'step6.html'), '<!doctype html><meta charset="utf-8">' +
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'self\'; media-src blob:; connect-src blob:">' +
       '<title>SlipUpClipz Step 6 preview</title><div id="root"></div><script defer src="./step6.js"></script>')
@@ -74,17 +68,16 @@ async function launchPreview(archive, args, { inherit = false, signal, onOutput,
   })
 }
 
+async function runCli(args) {
+  if (args.length !== 3 || args[0] !== 'step6') throw Error('Usage: packaged-smoke.cjs step6 SESSION_FILE CA_FILE')
+  const [mode, session, ca] = args
+  return withPackagedPreview(archive =>
+    launchPreview(archive, [join(dirname(resolve(session)), 'desktop-profile'), mode, resolve(session), resolve(ca)],
+      { inherit: true, windowsHide: false }))
+}
+
 if (require.main === module) {
-  const args = process.argv.slice(2)
-  withPackagedPreview((archive, scratch) => {
-    if (args.length === 3 && args[0] === 'step6') {
-      const [mode, session, ca] = args
-      return launchPreview(archive, [join(dirname(resolve(session)), 'desktop-profile'), mode, resolve(session), resolve(ca)],
-        { inherit: true, windowsHide: false })
-    }
-    if (args.length) throw Error('Usage: packaged-smoke.cjs [step6 SESSION_FILE CA_FILE]')
-    return launchPreview(archive, [join(scratch, 'profile')], { inherit: true, signal: AbortSignal.timeout(35_000) })
-  }).catch(error => {
+  runCli(process.argv.slice(2)).catch(error => {
     console.error('FAIL isolated Electron package rehearsal:', error.message)
     process.exitCode = 1
   })

@@ -302,10 +302,11 @@ for (const [initialStatus, secondAbsence] of [['pending', 404], ['stopped', 404]
 test('Only the live Step 6 CLI opts out of hiding the Electron window', async () => {
   for (const args of [[], ['step6', 'session.json', 'ca.pem']]) {
     const spawnOptions = []
+    let builds = 0
     let finish
     const packaged = new Promise(resolvePackage => { finish = resolvePackage })
     const cli = runTool('packaged-smoke.cjs', args, {
-      'esbuild': { build: async () => {} },
+      'esbuild': { build: async () => { builds++ } },
       '@electron/asar': { createPackage: async () => {} },
       'electron': 'fixture-electron',
       'node:os': { tmpdir: () => 'fixture' },
@@ -319,12 +320,18 @@ test('Only the live Step 6 CLI opts out of hiding the Electron window', async ()
         return child
       } },
     }, { env: { ELECTRON_NO_SANDBOX: '1', NODE_TLS_REJECT_UNAUTHORIZED: '0' } })
+    if (!args.length) {
+      assert.equal(await cli.exited, 1)
+      assert.equal(builds, 0)
+      assert.deepEqual(spawnOptions, [])
+      continue
+    }
     await Promise.race([packaged, cli.exited.then(() => assert.fail(cli.output.join('\n')))])
     assert.deepEqual(cli.output, [])
     assert.equal(spawnOptions.length, 1)
-    assert.equal(spawnOptions[0].windowsHide, args.length === 0)
+    assert.equal(spawnOptions[0].windowsHide, false)
     assert.equal(spawnOptions[0].stdio, 'inherit')
-    assert.equal(spawnOptions[0].signal instanceof AbortSignal, args.length === 0)
+    assert.equal(spawnOptions[0].signal, undefined)
     await cli.exports.launchPreview('app.asar', ['profile', 'step6', 'session.json', 'ca.pem', 'queue'])
     assert.equal(spawnOptions[1].windowsHide, true)
     assert.deepEqual(spawnOptions[1].env, {})
