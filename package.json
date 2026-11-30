@@ -32,6 +32,7 @@
     "@netlify/blobs": "^10.7.9",
     "electron-store": "^11.0.2",
     "electron-updater": "^6.8.9",
+    "pg": "8.23.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-router-dom": "^7.6.3",
