@@ -43,23 +43,30 @@ function readIdentityOverrides() {
       process.env.MICROSOFT_STORE_APPLICATION_ID || fromFile.applicationId || undefined,
     displayName: fromFile.displayName || undefined,
     // AppX Identity requires Major > 0. The public version stays 0.1.6.
-    // 1.0.6.0 is the next Store package version after the published 1.0.5.0.
     storePackageVersion:
       process.env.MICROSOFT_STORE_PACKAGE_VERSION ||
       fromFile.storePackageVersion ||
-      '1.0.6',
+      '1.0.7',
   }
 }
 
 const identity = readIdentityOverrides()
+const builderVersion = identity.storePackageVersion
+const versionParts = builderVersion.split('.').map(Number)
+const [major, minor, patch] = versionParts
+if (!/^[1-9]\d*\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(builderVersion) ||
+  versionParts.some((part) => part > 65535) ||
+  (major === 1 && minor === 0 && patch < 7)) {
+  throw new Error('Store package version must be 1.0.7 or newer, in Major.Minor.Patch format.')
+}
 const publicVersion = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version
 const outputDir = process.env.MSIX_OUTPUT_DIR || 'release-msix'
 mkdirSync(path.join(root, outputDir), { recursive: true })
 
 const configArgs = [
   `--config.directories.output=${outputDir}`,
-  // Store Identity Version becomes 1.0.6.0; does not modify package.json on disk.
-  `--config.extraMetadata.version=${identity.storePackageVersion}`,
+  // AppX uses the embedded version and appends a zero revision.
+  `--config.extraMetadata.version=${builderVersion}`,
   // Keep the output filename aligned with the public product version.
   `--config.appx.artifactName=SlipUpClipz-${publicVersion}.\${ext}`,
 ]

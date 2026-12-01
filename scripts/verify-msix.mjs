@@ -9,6 +9,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { verifyAsarExclusions } from './verify-asar-exclusions.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
@@ -75,9 +76,11 @@ try {
   }
 
   const archMatch = manifest.match(/ProcessorArchitecture="([^"]+)"/)
-  const versionMatch = manifest.match(/\bVersion="([^"]+)"/)
-  if (versionMatch?.[1] !== '1.0.6.0') {
-    fail(`Expected AppX Identity Version 1.0.6.0, found ${versionMatch?.[1] || 'missing'}`)
+  const versionMatch = manifest.match(/<Identity\b[^>]*\bVersion="([^"]+)"/)
+  const identity = JSON.parse(readFileSync(path.join(root, 'build', 'microsoft-store.identity.json'), 'utf8'))
+  const expectedVersion = `${process.env.MICROSOFT_STORE_PACKAGE_VERSION || identity.storePackageVersion}.0`
+  if (versionMatch?.[1] !== expectedVersion) {
+    fail(`Expected AppX Identity Version ${expectedVersion}, found ${versionMatch?.[1] || 'missing'}`)
   }
   if (archMatch?.[1] !== 'x64') {
     fail(`Expected architecture x64, found ${archMatch?.[1] || 'missing'}`)
@@ -90,6 +93,7 @@ try {
 
   const { missingAiAppModulesFromDir } = require('../shared/aiAppResources.cjs')
   const resourcesRoot = path.join(unpackDir, 'app', 'resources')
+  verifyAsarExclusions(path.join(resourcesRoot, 'app.asar'))
   const missingAi = missingAiAppModulesFromDir(existsSync, path.join, resourcesRoot)
   if (missingAi.length) {
     fail(`app/resources/ai-app missing required modules: ${missingAi.join(', ')}`)

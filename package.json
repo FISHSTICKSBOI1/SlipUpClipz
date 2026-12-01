@@ -159,7 +159,7 @@
       ],
       "backgroundColor": "#1C1C1C",
       "showNameOnTiles": true,
-      "setBuildNumber": true,
+      "setBuildNumber": false,
       "minVersion": "10.0.17763.0",
       "maxVersionTested": "10.0.22621.0",
       "addAutoLaunchExtension": false,
