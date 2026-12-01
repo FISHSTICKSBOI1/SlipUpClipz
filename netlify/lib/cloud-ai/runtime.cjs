@@ -8,8 +8,9 @@ const { createCloudService, CloudError } = require('./service.cjs')
 const { createVerifiedCloudHandler } = require('./http.cjs')
 const { createBrokerOutputMedia } = require('./private-audio.cjs')
 const { createUnavailableProvider } = require('./provider/capabilities.cjs')
-const { routeFor, defaultSink, report, reportDeletionOverdue } = require('./telemetry.cjs')
+const { routeFor, defaultSink, report, reportDeletionOverdue, reportOutboxStuck } = require('./telemetry.cjs')
 const { DEFAULT_LIMITS } = require('./pg/rate-limits.cjs')
+const { DEFAULT_RETRY } = require('./pg/events.cjs')
 
 class CloudAiConfigError extends Error {
   constructor() {
@@ -32,7 +33,7 @@ function createCloudAiRuntimeFromEnv(env = process.env, { telemetry = defaultSin
   function initialize() {
     if (closed) throw new CloudError('cloud_unavailable', 503)
     if (runtime) return runtime
-    let config, key, limits
+    let config, key, limits, outboxRetry
     try {
       config = loadProductionDatabaseConfig('runtime', { env })
       limits = {
@@ -40,6 +41,12 @@ function createCloudAiRuntimeFromEnv(env = process.env, { telemetry = defaultSin
         maxActivePerAccount: integer(env, 'CLOUD_AI_ACTIVE_JOBS_PER_ACCOUNT', DEFAULT_LIMITS.maxActivePerAccount, 1000),
         maxReferencesPerMinute: integer(env, 'CLOUD_AI_REFERENCE_GRANTS_PER_MINUTE', DEFAULT_LIMITS.maxReferencesPerMinute, 10000),
       }
+      outboxRetry = {
+        base: integer(env, 'CLOUD_AI_OUTBOX_RETRY_BASE_MS', DEFAULT_RETRY.base, 2147483647),
+        max: integer(env, 'CLOUD_AI_OUTBOX_RETRY_MAX_MS', DEFAULT_RETRY.max, 2147483647),
+        stuckAfterAttempts: integer(env, 'CLOUD_AI_OUTBOX_STUCK_AFTER_ATTEMPTS', DEFAULT_RETRY.stuckAfterAttempts, 2147483647),
+      }
+      if (outboxRetry.base > outboxRetry.max) throw new CloudAiConfigError()
       const encoded = env.CLOUD_AI_MEDIA_KEY
       if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encoded)) throw new CloudAiConfigError()
       key = Buffer.from(encoded, 'base64')
@@ -50,7 +57,7 @@ function createCloudAiRuntimeFromEnv(env = process.env, { telemetry = defaultSin
     }
     let repository
     try {
-      repository = createPostgresRepository({ config, mediaKey: key, privateReferences: true, limits, creditIntake })
+      repository = createPostgresRepository({ config, mediaKey: key, privateReferences: true, limits, creditIntake, outboxRetry })
       telemetryKey = createHmac('sha256', key).update('cloud-ai-telemetry-v1').digest()
     } finally { key.fill(0) }
     const service = createCloudService({
@@ -103,6 +110,9 @@ function createCloudAiRuntimeFromEnv(env = process.env, { telemetry = defaultSin
     async readOutbox(options) { return initialize().repository.readOutbox(options) },
     async ackOutbox(options) { return initialize().repository.ackOutbox(options) },
     async withOutboxReceipt(options, callback) { return initialize().repository.withOutboxReceipt(options, callback) },
+    async recordConsumerFailure(options) { return initialize().repository.recordConsumerFailure(options) },
+    async consumerEventState(options) { return initialize().repository.consumerEventState(options) },
+    async resetStuckEvent(options) { return initialize().repository.resetStuckEvent(options) },
     async grantCredits(options) {
       const { repository } = initialize()
       if (!repository.grantCredits) throw new CloudError('cloud_unavailable', 503)
@@ -128,16 +138,17 @@ async function runCloudAiMaintenance(env = process.env, { now = Date.now, signal
   const runtime = createCloudAiRuntimeFromEnv(env)
   let status = 503, errorCode = 'cloud_unavailable'
   try {
-    const summary = await runtime.maintain({
+    const { outboxAlerts, ...summary } = await runtime.maintain({
       at: typeof now === 'function' ? now() : now,
       signal,
       limit: integer(env, 'CLOUD_AI_MAINTENANCE_BATCH_SIZE', 20, 100),
       metadataRetentionMs: integer(env, 'CLOUD_AI_JOB_METADATA_RETENTION_DAYS', 90, 3650) * 86_400_000,
     })
     reportDeletionOverdue(telemetry, summary.deletionAlertsRaised)
+    for (const { consumer, eventId } of outboxAlerts) reportOutboxStuck(telemetry, consumer, eventId)
     status = 200
     errorCode = null
-    return summary
+    return { ...summary, outboxAlertsRaised: outboxAlerts.length }
   } finally {
     try { await runtime.close() } finally { report(telemetry, { route: 'maintenance', status, errorCode, started }) }
   }

@@ -1,7 +1,7 @@
 'use strict'
 
 const { fail } = require('../domain.cjs')
-const { emitEvent } = require('./events.cjs')
+const { emitEvent, maintainOutbox } = require('./events.cjs')
 const { WINDOW_MS } = require('./rate-limits.cjs')
 const DELETION_ALERT_MS = 24 * 60 * 60 * 1000
 
@@ -209,7 +209,9 @@ function maintenanceOperations({ tx, one, date, settle, permitted, lockJob, cons
       ) SELECT (SELECT count(*)::int FROM marked) AS alerted,
         (SELECT count(*)::int FROM cloud_ai.account_deletion_requests
          WHERE completed_at IS NULL AND requested_at<=$1) AS total`, [date(at - DELETION_ALERT_MS), limit, now]))
-      return { ...summary, deletionsOverdue: overdue.total, deletionAlertsRaised: overdue.alerted,
+      const outbox = signal?.aborted ? { outboxStuckByConsumer: {}, outboxAlerts: [] }
+        : await tx(c => maintainOutbox(c, now, limit))
+      return { ...summary, ...outbox, deletionsOverdue: overdue.total, deletionAlertsRaised: overdue.alerted,
         aborted: signal?.aborted === true }
     },
   }

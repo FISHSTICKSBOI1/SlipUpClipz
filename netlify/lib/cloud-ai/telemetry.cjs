@@ -39,4 +39,8 @@ function reportDeletionOverdue(sink, count) {
   if (Number.isSafeInteger(count) && count > 0) emit(sink, { code: 'deletion_overdue', count })
 }
 
-module.exports = { routeFor, defaultSink, report, reportDeletionOverdue }
+function reportOutboxStuck(sink, consumer, eventId) {
+  emit(sink, { code: 'outbox_consumer_stuck', consumer, eventId })
+}
+
+module.exports = { routeFor, defaultSink, report, reportDeletionOverdue, reportOutboxStuck }

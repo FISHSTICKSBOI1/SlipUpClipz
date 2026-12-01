@@ -27,6 +27,7 @@ test('production manifest pins the ordered shared database migrations', () => {
     '016_api_hardening.sql',
     '017_outbox_pull.sql',
     '018_outbox_receipts.sql',
+    '019_outbox_consumer_failures.sql',
   ])
   assert.equal(production[0].checksum, migrationFiles()[0].checksum)
 })
@@ -699,13 +700,16 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
         return 'processed'
       }
       const first = runtime.withOutboxReceipt(options, callback)
-      let second
+      let second, failure
       try {
         await Promise.race([ready, first.then(() => assert.fail('callback exited early'))])
         second = runtime.withOutboxReceipt(options, callback)
+        failure = runtime.recordConsumerFailure({ ...options, errorCode: 'outbox_processing_failed' })
         assert.deepEqual(await state(), untouched)
       } finally { proceed() }
       assert.deepEqual(await Promise.all([first, second]), [{ skipped: false, result: 'processed' }, { skipped: true }])
+      assert.deepEqual(await failure, { attempts: 0, nextAttemptAt: null, stuck: false })
+      assert.equal(await runtime.consumerEventState(options), null)
       assert.equal(calls, 1)
       assert.deepEqual(await state(), { spending_frozen: true, acked: true, receipt: true })
       assert.equal((await runtime.readOutbox({ consumer })).events.some(event => event.eventId === eventId), false)
@@ -724,6 +728,120 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       const app = await open('cloud_ai_app')
       await assert.rejects(app.query('UPDATE cloud_ai.outbox_receipts SET recorded_at=recorded_at'), { code: '42501' })
       await assert.rejects(app.query('DELETE FROM cloud_ai.outbox_receipts'), { code: '42501' })
+    })
+
+    await t.test('consumer retry windows, rollback, stuck alerts, reset, and grants', async () => {
+      const consumer = 'entitlements'
+      const owner = 'retry-test'
+      const { grantId } = await grant('outbox-retry', owner)
+      const sibling = await grant('outbox-retry-sibling', owner)
+      const retryRuntime = createCloudAiRuntimeFromEnv({ ...hardenedEnv,
+        CLOUD_AI_OUTBOX_RETRY_BASE_MS: '10000', CLOUD_AI_OUTBOX_RETRY_MAX_MS: '25000',
+        CLOUD_AI_OUTBOX_STUCK_AFTER_ATTEMPTS: '4',
+      })
+      try {
+        const read = () => retryRuntime.readOutbox({ consumer })
+        const { eventId } = (await read()).events.find(event => event.payload.grantId === grantId)
+        const args = { consumer, eventId }
+        const lookup = () => retryRuntime.consumerEventState(args)
+        const errorCode = 'outbox_processing_failed'
+        const record = now => retryRuntime.recordConsumerFailure({ ...args, errorCode, now })
+        const start = Date.now() + 60_000
+        assert.equal(await lookup(), null)
+        await assert.rejects(retryRuntime.withOutboxReceipt(args, async tx => {
+          await tx.query('UPDATE cloud_ai.accounts SET spending_frozen=true WHERE account_id=$1', [owner])
+          throw Error('rollback')
+        }), { code: errorCode })
+        assert.equal((await admin.query('SELECT spending_frozen FROM cloud_ai.accounts WHERE account_id=$1',
+          [owner])).rows[0].spending_frozen, false)
+        await assert.rejects(retryRuntime.recordConsumerFailure({ ...args, errorCode: 'arbitrary text', now: start }),
+          { code: 'invalid_outbox_error_code' })
+        let now = start
+        for (const [index, delay] of [10_000, 20_000, 25_000, null].entries()) {
+          const reports = await Promise.all([record(now), record(now + 1), record(now + 2)])
+          const state = await lookup()
+          assert.ok(state.lastFailedAt >= now && state.lastFailedAt <= now + 2)
+          const nextAttemptAt = delay === null ? null : state.lastFailedAt + delay
+          const expected = { attempts: index + 1, nextAttemptAt, stuck: delay === null }
+          for (const report of reports) assert.deepEqual(report, expected)
+          assert.equal(state.firstFailedAt >= start && state.firstFailedAt <= start + 2, true)
+          assert.equal(state.lastErrorCode, errorCode)
+          assert.equal(state.attempts, expected.attempts)
+          assert.equal(state.stuck, expected.stuck)
+          const { events } = await read()
+          assert.ok(events.some(event => event.payload.grantId === sibling.grantId))
+          assert.ok(!events.some(event => event.eventId === eventId))
+          await assert.rejects(retryRuntime.withOutboxReceipt(args, () => assert.fail('deferred callback ran')),
+            { code: 'outbox_retry_deferred' })
+          now = (state.nextAttemptAt ?? now) + 3
+        }
+        await assert.rejects(retryRuntime.consumerEventState({ ...args, consumer: '05' }),
+          { code: 'unregistered_outbox_consumer' })
+        const app = await open('cloud_ai_app')
+        const table = 'cloud_ai.outbox_consumer_failures'
+        await assert.rejects(app.query(`UPDATE ${table} SET consumer=consumer`), { code: '42501' })
+        await assert.rejects(app.query(`INSERT INTO ${table}(consumer,event_id,attempts,alerted_at)
+          VALUES($1,$2,0,now())`, [consumer, eventId]), { code: '42501' })
+        await assert.rejects(app.query(`DELETE FROM ${table}`), { code: '42501' })
+        await assert.rejects(app.query(`INSERT INTO ${table}(consumer,event_id,attempts)
+          VALUES('05',$1,0)`, [eventId]), { code: '23503' })
+        await assert.rejects(app.query(`UPDATE ${table} SET last_error_code='arbitrary text'
+          WHERE consumer=$1 AND event_id=$2`, [consumer, eventId]), { code: '23514' })
+
+        // Add a second subscription in a rolled-back fixture. Production registers only entitlements.
+        const { deliveryOperations } = require('../../netlify/lib/cloud-ai/pg/events.cjs')
+        const siblingId = (await read()).events.find(event => event.payload.grantId === sibling.grantId).eventId
+        await admin.query('BEGIN')
+        try {
+          await admin.query(`ALTER TABLE cloud_ai.event_subscriptions DROP CONSTRAINT event_subscriptions_consumer_check`)
+          await admin.query(`INSERT INTO cloud_ai.event_subscriptions(consumer,event_id) VALUES('fixture',$1)`, [siblingId])
+          await admin.query(`INSERT INTO ${table}
+            (consumer,event_id,attempts,last_error_code,first_failed_at,last_failed_at,stuck_at)
+            VALUES('fixture',$1,1,$2,now(),now(),now())`, [siblingId, errorCode])
+          const delivery = deliveryOperations(fn => fn(admin), async (c, sql, values) =>
+            (await c.query(sql, values)).rows[0])
+          assert.ok((await delivery.readOutbox({ consumer })).events.some(event => event.eventId === siblingId))
+          assert.equal(await delivery.consumerEventState({ consumer, eventId: siblingId }), null)
+        } finally { await admin.query('ROLLBACK') }
+
+        const alerts = []
+        const run = () => runCloudAiMaintenance(hardenedEnv, { now, telemetry: event => {
+          if (event.code === 'outbox_consumer_stuck') alerts.push(event)
+        } })
+        const summaries = await Promise.all([run(), run()])
+        assert.equal(summaries.reduce((count, summary) => count + summary.outboxAlertsRaised, 0), 1)
+        for (const summary of summaries) assert.deepEqual(summary.outboxStuckByConsumer, { entitlements: 1 })
+        assert.deepEqual(alerts, [{ code: 'outbox_consumer_stuck', consumer, eventId }])
+        for (let cycle = 0; cycle < 2; cycle++) {
+          assert.deepEqual(await retryRuntime.resetStuckEvent({ ...args, operator: 'ops:retry-test' }), { reset: true })
+          const reset = await lookup()
+          assert.deepEqual(await retryRuntime.resetStuckEvent({ ...args, operator: 'ops:other' }), { reset: false })
+          assert.deepEqual(await lookup(), reset)
+          assert.deepEqual(reset, { attempts: 0, nextAttemptAt: null, stuck: false, lastErrorCode: null,
+            firstFailedAt: null, lastFailedAt: null, stuckAt: null, alertedAt: now,
+            resetBy: 'ops:retry-test', resetAt: reset.resetAt })
+          assert.ok(Number.isSafeInteger(reset.resetAt))
+          assert.ok((await read()).events.some(event => event.eventId === eventId))
+          if (cycle === 0) {
+            // Drive the next cycle with a past clock to test eligibility after backoff expires.
+            let at = Date.now() - 120_000
+            for (let attempt = 1; attempt <= 4; attempt++) {
+              const state = await record(at)
+              assert.equal(state.attempts, attempt)
+              if (state.nextAttemptAt !== null) {
+                assert.ok((await read()).events.some(event => event.eventId === eventId))
+                at = state.nextAttemptAt
+              }
+            }
+            assert.equal((await run()).outboxAlertsRaised, 0)
+          }
+        }
+        assert.deepEqual((await run()).outboxStuckByConsumer, { entitlements: 0 })
+        await retryRuntime.ackOutbox(args)
+        assert.deepEqual(await record(now), { attempts: 0, nextAttemptAt: null, stuck: false })
+        assert.equal((await lookup()).attempts, 0)
+        assert.equal(alerts.length, 1)
+      } finally { await retryRuntime.close() }
     })
 
     await t.test('production grantCredits rejects dev before resolving a SKU', async () => {

@@ -32,7 +32,7 @@ function defaultConfig() {
 }
 function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, privateReferences=false,
   confirmReferenceErasure, sharedGpu=false, sharedGpuControllerPool, step6Provider, creditIntake,
-  productionContract=config.transactionSettings !== undefined, mediaKey, limits:limitOverrides, additionalGrantSource }={}) {
+  productionContract=config.transactionSettings !== undefined, mediaKey, limits:limitOverrides, additionalGrantSource, outboxRetry }={}) {
   const limits=Object.freeze({...DEFAULT_LIMITS,...limitOverrides})
   if(Object.values(limits).some(n=>!Number.isInteger(n)||n<1||n>2147483647))fail('invalid_request')
   const step6=step6For(step6Provider)
@@ -174,7 +174,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     ...(privateReferences ? postgresReferences(tx,one,date,confirmErasure,productionContract,limits) : {}),
     ...(privateAudio && {privateAudio}),
     ...(productionContract && {
-      ...deliveryOperations(tx,one,fn=>tx(fn,pool,1)),
+      ...deliveryOperations(tx,one,fn=>tx(fn,pool,1),outboxRetry),
       ...(privateAudio && maintenanceOperations({tx,one,date,settle,permitted,lockJob,consentSQL})),
       recordConsent: ({owner,version})=>tx(async c=>{
         await account(c,owner)
