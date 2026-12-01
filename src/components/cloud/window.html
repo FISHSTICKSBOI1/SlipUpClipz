@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SlipUpClipz Voice AI</title>
+  <title>Voice AI | SlipUpClipz</title>
   <link rel="stylesheet" href="window.css">
   <script src="window.js" defer></script>
 </head>
@@ -17,69 +17,87 @@
       </nav>
     </header>
 
-    <p id="error" class="error" role="alert" hidden></p>
-    <section id="signed-out" aria-label="Sign in">
+    <p id="activity" class="notice" role="status">Checking your Cloud AI session&hellip;</p>
+    <p id="error" class="error" role="alert"></p>
+    <section id="signed-out" class="panel" aria-labelledby="sign-in-title" hidden>
+      <h2 id="sign-in-title" tabindex="-1">Cloud AI account</h2>
       <p>Sign in to generate audio with prepaid Cloud AI credits.</p>
-      <button id="sign-in" type="button">Sign in with your browser</button>
-      <button id="cancel-sign-in" type="button" hidden>Cancel sign-in</button>
-      <button id="reset-saved-sign-in" type="button" hidden>Reset saved sign-in</button>
+      <div class="actions">
+        <button id="sign-in" class="primary" type="button">Sign in with your browser</button>
+        <button id="cancel-sign-in" type="button" hidden>Cancel sign-in</button>
+        <button id="reset-saved-sign-in" type="button" hidden>Reset saved sign-in</button>
+      </div>
     </section>
 
     <div id="account" hidden>
-      <section class="account" aria-label="Cloud AI account">
-        <div>
-          <p>Signed in</p>
-          <strong id="balance">Loading credits…</strong>
+      <section class="panel" aria-labelledby="account-title">
+        <div class="account">
+          <div>
+            <h2 id="account-title" tabindex="-1">Cloud AI credits</h2>
+            <p class="muted">Signed in</p>
+          </div>
+          <div class="actions">
+            <button id="refresh" type="button">Refresh account</button>
+            <button id="sign-out" type="button">Sign out</button>
+          </div>
         </div>
-        <button id="refresh" type="button">Refresh</button>
-        <button id="sign-out" type="button">Sign out</button>
-        <p id="buy" class="placeholder" hidden>Buy credits · Purchasing is coming soon.</p>
+        <p id="balance" class="balance" role="status"></p>
+        <p id="buy" class="notice warning" hidden>Buy credits &middot; Purchasing is coming soon.</p>
       </section>
 
-      <form id="generate" hidden>
-        <h2>Generate audio</h2>
-        <div id="consent-text"></div>
-        <label class="attestation">
-          <input id="attestation" type="checkbox" required>
-          <span>I agree to the Cloud AI processing terms above and confirm that I have the speaker’s permission to use this recording and generate audio in their voice.</span>
-        </label>
-        <div class="reference">
-          <button id="pick" type="button">Choose reference WAV</button>
-          <span id="reference-name">No file selected</span>
+      <form id="generate" class="panel" aria-labelledby="generate-title" hidden>
+        <h2 id="generate-title" tabindex="-1">Generate audio</h2>
+        <fieldset class="inset">
+          <legend>Consent and speaker permission</legend>
+          <p id="consent-text"></p>
+          <label class="attestation">
+            <input id="attestation" type="checkbox" required aria-describedby="consent-text">
+            <span>I agree to the Cloud AI processing terms and confirm that I have the speaker's permission to use this recording and generate audio in their voice.</span>
+          </label>
+        </fieldset>
+        <div>
+          <div class="actions">
+            <button id="pick" type="button" aria-describedby="reference-format reference-name">Choose reference WAV</button>
+            <span id="reference-name" class="muted" role="status">No file selected</span>
+          </div>
+          <p id="reference-format" class="hint">24 kHz mono PCM WAV, 16-bit, 0.8&ndash;7 seconds, up to 1 MiB.</p>
         </div>
-        <p class="hint">Use a 24 kHz mono PCM WAV, 16-bit, 0.8–7 seconds, up to 1 MiB.</p>
         <label for="transcript">Exactly what the speaker says in the recording</label>
         <textarea id="transcript" required maxlength="300" rows="2"></textarea>
         <label for="prompt">Text to generate</label>
         <textarea id="prompt" required maxlength="500" rows="3"></textarea>
-        <button id="submit" type="submit">Generate · 1 credit</button>
+        <button id="submit" class="primary" type="submit" aria-describedby="submit-hint">Generate &middot; 1 credit</button>
+        <p id="submit-hint" class="hint"></p>
       </form>
 
-      <section id="recovery" aria-label="Recover submission" hidden>
+      <section id="recovery" class="panel" aria-labelledby="recovery-title" hidden>
+        <h2 id="recovery-title" tabindex="-1">Recover submission</h2>
         <p>The submission is unconfirmed. Check for the original job or retry the same request.</p>
-        <button id="lookup" type="button">Check submission</button>
-        <button id="retry" type="button">Retry same request</button>
+        <div class="actions">
+          <button id="lookup" class="primary" type="button">Check submission</button>
+          <button id="retry" type="button">Retry same request</button>
+        </div>
       </section>
 
-      <section id="job" aria-labelledby="job-title" hidden>
-        <h2 id="job-title">Generation</h2>
-        <p id="progress" role="status"></p>
+      <section id="job" class="panel" aria-labelledby="job-title" hidden>
+        <h2 id="job-title" tabindex="-1">Generation</h2>
+        <p id="progress" class="notice" role="status"></p>
         <div class="actions">
           <button id="cancel" type="button" hidden>Cancel generation</button>
-          <button id="load-audio" type="button" hidden>Load audio</button>
+          <button id="load-audio" class="primary" type="button" hidden>Load audio</button>
           <button id="new-job" type="button" hidden>New generation</button>
         </div>
-        <audio id="player" controls preload="none" hidden></audio>
-        <a id="save" download="slipup-cloud.wav" hidden>Save WAV</a>
+        <audio id="player" aria-label="Generated audio playback" controls preload="none" hidden></audio>
+        <a id="save" class="button primary" download="slipup-cloud.wav" hidden>Save WAV</a>
       </section>
 
-      <details>
+      <details class="panel">
         <summary>Privacy controls</summary>
         <div class="actions">
           <button id="revoke" type="button" disabled>Revoke recorded consent</button>
           <button id="delete-data" type="button">Request Cloud AI data deletion</button>
         </div>
-        <p id="deletion" role="status" hidden></p>
+        <p id="deletion" class="notice" role="status"></p>
       </details>
     </div>
   </main>
