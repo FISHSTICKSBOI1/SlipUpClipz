@@ -7,6 +7,7 @@ import { MAX_WAV_BYTES } from '../shared/aiReference.ts'
 import html from '../src/components/cloud/window.html?raw'
 import style from '../src/components/cloud/window.css?raw'
 import script from '../src/components/cloud/window.js?raw'
+import type { loadCloudAiDevSession } from './cloudAiDevSession.ts'
 import { createCloudAiAuth } from './cloudAiAuth.ts'
 import { CLOUD_AI_DOCUMENT, CLOUD_AI_WINDOW_FLAG } from './cloudAiBridge.ts'
 import { CloudDesktopError, createCloudAiClient } from './cloudAiClient.ts'
@@ -50,8 +51,10 @@ async function pickReference(window: BrowserWindow) {
   }
 }
 
-export function prepareCloudAiWindow(getMainWindow: () => BrowserWindow | null, preload: string) {
-  const { config, reason } = loadDesktopCloudConfig({ isPackaged: app.isPackaged, appRoot: app.getAppPath(), env: process.env })
+export function prepareCloudAiWindow(getMainWindow: () => BrowserWindow | null, preload: string,
+  devSession?: ReturnType<typeof loadCloudAiDevSession>) {
+  const dev = app.isPackaged === false ? devSession : null
+  const { config, reason } = dev ? { config: dev.config, reason: null } : loadDesktopCloudConfig({ isPackaged: app.isPackaged, appRoot: app.getAppPath(), env: process.env })
   if (reason) console.warn(reason)
   if (!config) return null
   protocol.registerSchemesAsPrivileged([{ scheme, privileges: { standard: true, secure: true, stream: true } }])
@@ -78,7 +81,7 @@ export function prepareCloudAiWindow(getMainWindow: () => BrowserWindow | null, 
     let windowLifetime: AbortController | undefined
     const tenant = createHash('sha256').update(JSON.stringify([config.issuer, config.clientId, config.audience])).digest('hex')
     const directory = join(app.getPath('userData'), 'cloud-ai-v1', tenant)
-    const auth = createCloudAiAuth({
+    const auth = dev?.createAuth(() => clearReference()) ?? createCloudAiAuth({
       issuer: config.issuer, clientId: config.clientId, audience: config.audience,
       openBrowser: url => shell.openExternal(url),
       store: createCloudRefreshStore(directory, safeStorage),
@@ -87,7 +90,7 @@ export function prepareCloudAiWindow(getMainWindow: () => BrowserWindow | null, 
     const client = createCloudAiClient({
       contract: 'v1.5', enabled: true, consentVersion: config.consentVersion,
       session: auth.session, refresh: auth.refresh, invalidate: auth.invalidate,
-      request: createCloudAiHttps(config.apiOrigin),
+      request: createCloudAiHttps(config.apiOrigin, dev?.ca),
       recovery: createCloudRecovery(join(directory, 'recovery'), cloudEncryption(safeStorage)),
     })
     const { clearReference } = registerProductionCloudAiIpc((channel, listener) => ipcMain.handle(channel, listener), {

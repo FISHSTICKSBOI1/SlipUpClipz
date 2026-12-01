@@ -95,7 +95,10 @@ test('production Cloud startup has no local AI, child process or GPU dependency 
       }) },
       shell: {}, safeStorage: {}, Menu: { getApplicationMenu: () => null },
     }
-    const { prepareCloudAiWindow } = evaluate(code, electron, { process: { env } }, {
+    const packagedEnv = new Proxy({ ...env, SLIPUP_CLOUD_AI_DEV_SESSION: '1',
+      SLIPUP_CLOUD_DESKTOP_DEV_READY: '{"baseUrl":"https://127.0.0.1:9443","caPath":"unused","tokenKeyPath":"unused"}',
+    }, { get() { throw new Error('Packaged Cloud startup accessed the environment') } })
+    const { prepareCloudAiWindow } = evaluate(code, electron, { process: { env: packagedEnv } }, {
       readFileSync(path: string) {
         assert.match(path, /build[\\/]cloud-ai[\\/]production\.json$/)
         if (productionFile === null) throw Object.assign(new Error('Missing fixture'), { code: 'ENOENT' })
