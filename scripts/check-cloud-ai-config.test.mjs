@@ -92,6 +92,19 @@ test('rejects a bad client ID', () => {
 test('the CLI reads the default production config', () => {
   const result = spawnSync(process.execPath, [checkerPath], { encoding: 'utf8' })
   assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /^Cloud AI disabled in this build$/m)
+})
+
+test('both release entry points call the Cloud AI config checker', () => {
+  for (const script of ['preflight-release.mjs', 'package-msix.mjs']) {
+    const source = readFileSync(new URL(script, import.meta.url), 'utf8')
+    const cloudCheck = source.match(/^ *(await import\('\.\/check-cloud-ai-config\.mjs'\)\.then\(\(\{ checkCloudAiConfig \}\) => checkCloudAiConfig\(\)\))/m)
+    assert.ok(cloudCheck, script)
+    if (script === 'package-msix.mjs') {
+      const builderCall = source.match(/const pack = spawnSync\(\s*process\.execPath,\s*\[electronBuilderCli,/)
+      assert.ok(builderCall && cloudCheck.index < builderCall.index, 'Cloud AI check must precede electron-builder')
+    }
+  }
 })
 
 test('the CLI rejects invalid JSON at the supplied path', () => {

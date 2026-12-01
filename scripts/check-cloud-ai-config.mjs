@@ -113,6 +113,7 @@ export function checkCloudAiConfig(configPath = defaultConfigPath) {
     }
   }
   if (errors.length > 0) fail(configPath, errors.join('\n  '))
+  if (config.enabled === false) console.log('Cloud AI disabled in this build')
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

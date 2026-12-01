@@ -9,6 +9,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { loadAsar, verifyAsarExclusions } from './verify-asar-exclusions.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
@@ -19,6 +20,7 @@ function fail(message) {
 }
 
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version
+if (version !== '0.1.6') fail(`Expected public package.json version 0.1.6, found ${version}`)
 const outputDir = process.env.MSIX_OUTPUT_DIR || 'release-msix'
 const appxPath = path.join(root, outputDir, `SlipUpClipz-${version}.appx`)
 if (!existsSync(appxPath)) {
@@ -75,21 +77,30 @@ try {
   }
 
   const archMatch = manifest.match(/ProcessorArchitecture="([^"]+)"/)
-  const versionMatch = manifest.match(/\bVersion="([^"]+)"/)
-  if (versionMatch?.[1] !== '1.0.6.0') {
-    fail(`Expected AppX Identity Version 1.0.6.0, found ${versionMatch?.[1] || 'missing'}`)
+  const versionMatch = manifest.match(/<Identity\b[^>]*\bVersion="([^"]+)"/)
+  const identityPath = path.join(root, 'build', 'microsoft-store.identity.json')
+  const identity = existsSync(identityPath) ? JSON.parse(readFileSync(identityPath, 'utf8')) : {}
+  const builderVersion = process.env.MICROSOFT_STORE_PACKAGE_VERSION || identity.storePackageVersion || '1.0.7'
+  const expectedVersion = `${builderVersion}.0`
+  if (versionMatch?.[1] !== expectedVersion) {
+    fail(`Expected AppX Identity Version ${expectedVersion}, found ${versionMatch?.[1] || 'missing'}`)
   }
   if (archMatch?.[1] !== 'x64') {
     fail(`Expected architecture x64, found ${archMatch?.[1] || 'missing'}`)
   }
 
-  const publicVersion = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version
-  if (publicVersion !== '0.1.6') {
-    fail(`Expected public package.json version 0.1.6, found ${publicVersion}`)
-  }
-
   const { missingAiAppModulesFromDir } = require('../shared/aiAppResources.cjs')
   const resourcesRoot = path.join(unpackDir, 'app', 'resources')
+  const asarPath = path.join(resourcesRoot, 'app.asar')
+  verifyAsarExclusions(asarPath)
+  const packagedMetadata = JSON.parse(loadAsar().extractFile(asarPath, 'package.json').toString('utf8'))
+  if (packagedMetadata.slipUpClipzPublicVersion !== version) {
+    fail(`Expected packaged slipUpClipzPublicVersion ${version}, found ${packagedMetadata.slipUpClipzPublicVersion}`)
+  }
+  if (packagedMetadata.version !== builderVersion) {
+    fail(`Expected packaged version ${builderVersion}, found ${packagedMetadata.version}`)
+  }
+
   const missingAi = missingAiAppModulesFromDir(existsSync, path.join, resourcesRoot)
   if (missingAi.length) {
     fail(`app/resources/ai-app missing required modules: ${missingAi.join(', ')}`)
@@ -144,7 +155,7 @@ try {
   console.log(`  publisherDisplayName: SlipUpClipz LLC`)
   console.log(`  version : ${versionMatch[1]}`)
   console.log(`  arch    : ${archMatch[1]}`)
-  console.log(`  public package.json version (unchanged): ${publicVersion}`)
+  console.log(`  packaged public version: ${packagedMetadata.slipUpClipzPublicVersion}`)
   console.log('  exe     : app/SlipUpClipz.exe present')
   console.log('  ai app  : required Python modules present, voice-engine python.exe absent')
   console.log('  pin url : null')
