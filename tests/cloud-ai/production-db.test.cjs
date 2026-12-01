@@ -708,7 +708,7 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
         assert.deepEqual(await state(), untouched)
       } finally { proceed() }
       assert.deepEqual(await Promise.all([first, second]), [{ skipped: false, result: 'processed' }, { skipped: true }])
-      assert.deepEqual(await failure, { attempts: 0, nextAttemptAt: null, stuck: false })
+      assert.deepEqual(await failure, { attempts: 0, nextAttemptAt: null, stuck: false, becameStuck: false })
       assert.equal(await runtime.consumerEventState(options), null)
       assert.equal(calls, 1)
       assert.deepEqual(await state(), { spending_frozen: true, acked: true, receipt: true })
@@ -763,7 +763,8 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
           assert.ok(state.lastFailedAt >= now && state.lastFailedAt <= now + 2)
           const nextAttemptAt = delay === null ? null : state.lastFailedAt + delay
           const expected = { attempts: index + 1, nextAttemptAt, stuck: delay === null }
-          for (const report of reports) assert.deepEqual(report, expected)
+          assert.deepEqual(reports.map(report => report.becameStuck).sort(), [false, false, expected.stuck])
+          for (const { becameStuck, ...report } of reports) assert.deepEqual(report, expected)
           assert.equal(state.firstFailedAt >= start && state.firstFailedAt <= start + 2, true)
           assert.equal(state.lastErrorCode, errorCode)
           assert.equal(state.attempts, expected.attempts)
@@ -775,6 +776,7 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
             { code: 'outbox_retry_deferred' })
           now = (state.nextAttemptAt ?? now) + 3
         }
+        assert.deepEqual(await record(now), { attempts: 4, nextAttemptAt: null, stuck: true, becameStuck: false })
         await assert.rejects(retryRuntime.consumerEventState({ ...args, consumer: '05' }),
           { code: 'unregistered_outbox_consumer' })
         const app = await open('cloud_ai_app')
@@ -828,17 +830,19 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
             for (let attempt = 1; attempt <= 4; attempt++) {
               const state = await record(at)
               assert.equal(state.attempts, attempt)
+              assert.equal(state.becameStuck, attempt === 4)
               if (state.nextAttemptAt !== null) {
                 assert.ok((await read()).events.some(event => event.eventId === eventId))
                 at = state.nextAttemptAt
               }
             }
+            assert.deepEqual(await record(at + 1), { attempts: 4, nextAttemptAt: null, stuck: true, becameStuck: false })
             assert.equal((await run()).outboxAlertsRaised, 0)
           }
         }
         assert.deepEqual((await run()).outboxStuckByConsumer, { entitlements: 0 })
         await retryRuntime.ackOutbox(args)
-        assert.deepEqual(await record(now), { attempts: 0, nextAttemptAt: null, stuck: false })
+        assert.deepEqual(await record(now), { attempts: 0, nextAttemptAt: null, stuck: false, becameStuck: false })
         assert.equal((await lookup()).attempts, 0)
         assert.equal(alerts.length, 1)
       } finally { await retryRuntime.close() }

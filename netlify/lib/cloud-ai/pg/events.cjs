@@ -125,10 +125,11 @@ function deliveryOperations(tx, one, receiptTx, overrides) {
       const at = new Date(now)
       return tx(async c => {
         const subscription = await lockSubscription(c, args)
-        if (subscription.acknowledged_at || await findReceipt(c, args)) return retryState()
+        if (subscription.acknowledged_at || await findReceipt(c, args))
+          return { ...retryState(), becameStuck: false }
         const previous = await findFailure(c, args)
         if (previous?.stuck_at || (previous?.next_attempt_at && +previous.next_attempt_at > now))
-          return retryState(previous)
+          return { ...retryState(previous), becameStuck: false }
         const attempts = (previous?.attempts ?? 0) + 1
         const stuck = attempts >= stuckAfterAttempts
         const next = stuck ? null : new Date(now + Math.min(max, base * 2 ** Math.min(attempts - 1, 31)))
@@ -140,7 +141,7 @@ function deliveryOperations(tx, one, receiptTx, overrides) {
             last_failed_at=EXCLUDED.last_failed_at,next_attempt_at=EXCLUDED.next_attempt_at,stuck_at=EXCLUDED.stuck_at
           RETURNING attempts,next_attempt_at,stuck_at`,
         [...args, attempts, errorCode, previous?.first_failed_at ?? at, at, next, stuck ? at : null])
-        return retryState(row)
+        return { ...retryState(row), becameStuck: stuck }
       })
     },
     async consumerEventState({ consumer, eventId } = {}) {
