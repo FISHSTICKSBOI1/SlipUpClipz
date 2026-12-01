@@ -5,16 +5,20 @@ const Module = require('node:module')
 const { test } = require('node:test')
 const { createMaintenanceEntry } = require('../../netlify/lib/cloud-ai-maintenance-entry.cjs')
 
-const env = { CLOUD_AI_ENABLED: 'true', PRIVATE_VALUE: 'private env value' }
+const env = { CONTEXT: 'production', CLOUD_AI_ENABLED: 'true', PRIVATE_VALUE: 'private env value' }
 const event = { headers: { 'x-nf-event': 'schedule' }, body: 'private request body' }
 
 test('the v1 function declares the schedule and skips a disabled run without requiring the runtime', async t => {
   const functionPath = require.resolve('../../netlify/functions/cloud-ai-maintenance.cjs')
   const previous = process.env.CLOUD_AI_ENABLED
+  const previousContext = process.env.CONTEXT
   process.env.CLOUD_AI_ENABLED = 'TRUE'
+  process.env.CONTEXT = 'production'
   t.after(() => {
     if (previous === undefined) delete process.env.CLOUD_AI_ENABLED
     else process.env.CLOUD_AI_ENABLED = previous
+    if (previousContext === undefined) delete process.env.CONTEXT
+    else process.env.CONTEXT = previousContext
     delete require.cache[functionPath]
   })
   const requireModule = Module.prototype.require
@@ -69,7 +73,33 @@ test('both scheduler headers invoke maintenance with the clock and signal, and l
     assert.ok(options.signal instanceof AbortSignal)
     assert.equal(options.signal.aborted, false)
   }
-  assert.deepEqual(info.mock.calls.map(call => call.arguments), [[counts], [counts], [counts]])
+  assert.deepEqual(info.mock.calls.map(call => call.arguments),
+    Array(3).fill(['cloud_ai_maintenance_completed', counts]))
+})
+
+test('maintenance requires both exact flags outside production', async t => {
+  t.mock.method(console, 'info', () => {})
+  const loadRuntime = t.mock.fn(() => ({ runCloudAiMaintenance: async () => ({}) }))
+  for (const CONTEXT of ['deploy-preview', 'branch-deploy', 'dev', undefined, 'unknown']) {
+    for (const flags of [
+      { CLOUD_AI_ENABLED: 'true' },
+      { CLOUD_AI_ENABLED: 'TRUE', CLOUD_AI_ALLOW_NONPROD: 'true' },
+      { CLOUD_AI_ENABLED: 'true', CLOUD_AI_ALLOW_NONPROD: 'TRUE' },
+    ]) {
+      const entry = createMaintenanceEntry({ env: { CONTEXT, ...flags }, loadRuntime })
+      const response = await entry(event)
+      assert.equal(response.statusCode, 503)
+      assert.deepEqual(JSON.parse(response.body), { error: 'cloud_unavailable' })
+    }
+  }
+  assert.equal(loadRuntime.mock.callCount(), 0)
+  const entry = createMaintenanceEntry({
+    env: { ...env, CONTEXT: 'dev', CLOUD_AI_ALLOW_NONPROD: 'true' }, loadRuntime,
+  })
+  assert.equal((await entry({ headers: {} })).statusCode, 404)
+  assert.equal(loadRuntime.mock.callCount(), 0)
+  assert.equal((await entry(event)).statusCode, 200)
+  assert.equal(loadRuntime.mock.callCount(), 1)
 })
 
 test('the signal aborts at the injected timeout', async t => {

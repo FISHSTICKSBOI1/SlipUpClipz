@@ -1,14 +1,6 @@
 'use strict'
 
-const summaryFields = [
-  'jobsSettled',
-  'referencesErased',
-  'outputsErased',
-  'textsErased',
-  'jobsScrubbed',
-  'deletionsCompleted',
-  'submissionsPruned',
-]
+const { contextAllowsCloudAi, maintenanceFields, numericFields, safeLog } = require('./auth/cloud-ai-policy.cjs')
 
 function jsonResponse(statusCode, body) {
   return {
@@ -26,6 +18,7 @@ function createMaintenanceEntry({ env, loadRuntime, now = Date.now, timeoutMs = 
     if (scheduled !== 'schedule' && !agent.includes('Netlify Clockwork')) {
       return jsonResponse(404, { error: 'not_found' })
     }
+    if (!contextAllowsCloudAi(env)) return jsonResponse(503, { error: 'cloud_unavailable' })
     if (env.CLOUD_AI_ENABLED !== 'true') return jsonResponse(200, { skipped: 'disabled' })
 
     let runtime
@@ -33,7 +26,7 @@ function createMaintenanceEntry({ env, loadRuntime, now = Date.now, timeoutMs = 
       runtime = loadRuntime()
       if (typeof runtime?.runCloudAiMaintenance !== 'function') throw new TypeError()
     } catch {
-      console.error('cloud_ai_runtime_unavailable')
+      safeLog('cloud_ai_runtime_unavailable')
       return jsonResponse(503, { error: 'cloud_unavailable' })
     }
 
@@ -45,19 +38,15 @@ function createMaintenanceEntry({ env, loadRuntime, now = Date.now, timeoutMs = 
         signal: controller.signal,
         telemetry: () => {},
       })
-      const counts = {}
-      for (const field of summaryFields) {
-        const value = summary[field]
-        if (Number.isFinite(value)) counts[field] = value
-      }
-      console.info(counts)
+      const counts = numericFields(summary, maintenanceFields)
+      safeLog('cloud_ai_maintenance_completed', counts)
       return jsonResponse(200, counts)
     } catch (error) {
       if (error?.code === 'cloud_ai_config_invalid') {
-        console.error('cloud_ai_config_invalid')
+        safeLog('cloud_ai_config_invalid')
         return jsonResponse(503, { error: 'cloud_unavailable' })
       }
-      console.error('cloud_ai_maintenance_failed')
+      safeLog('cloud_ai_maintenance_failed')
       return jsonResponse(500, { error: 'internal_error' })
     } finally {
       clearTimeout(timer)

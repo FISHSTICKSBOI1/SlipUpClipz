@@ -1,13 +1,14 @@
 'use strict'
 
 const { createCloudAiEntry } = require('../lib/cloud-ai-entry.cjs')
+const { safeLog } = require('../lib/auth/cloud-ai-policy.cjs')
 
-// The website checkout will add this _redirects rewrite above its catch-all:
-// /cloud-ai/*  /.netlify/functions/cloud-ai  200
 exports.handler = createCloudAiEntry({
   env: process.env,
   createRuntime(env) {
     const { createCloudAiRuntimeFromEnv } = require('../lib/cloud-ai/runtime.cjs')
-    return createCloudAiRuntimeFromEnv(env)
+    return createCloudAiRuntimeFromEnv(env, {
+      telemetry: record => safeLog('cloud_ai_request', record),
+    })
   },
 })
