@@ -1,12 +1,21 @@
 import unittest
 
-from server_temp_outputs import (
-    CUDA_FAILURE_MESSAGE,
-    GPU_OUT_OF_MEMORY_MESSAGE,
-    NO_CUDA_DEVICE_MESSAGE,
-    UNSUPPORTED_GPU_MESSAGE,
-    classify_cuda_error,
-)
+try:
+    from .server_temp_outputs import (
+        CUDA_FAILURE_MESSAGE,
+        GPU_OUT_OF_MEMORY_MESSAGE,
+        NO_CUDA_DEVICE_MESSAGE,
+        UNSUPPORTED_GPU_MESSAGE,
+        classify_cuda_error,
+    )
+except ImportError:
+    from server_temp_outputs import (
+        CUDA_FAILURE_MESSAGE,
+        GPU_OUT_OF_MEMORY_MESSAGE,
+        NO_CUDA_DEVICE_MESSAGE,
+        UNSUPPORTED_GPU_MESSAGE,
+        classify_cuda_error,
+    )
 
 
 class HardwareErrorTests(unittest.TestCase):

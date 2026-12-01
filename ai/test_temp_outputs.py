@@ -13,7 +13,10 @@ import time
 import unittest
 import uuid
 
-import server_temp_outputs as temps
+try:
+    from . import server_temp_outputs as temps
+except ImportError:
+    import server_temp_outputs as temps
 
 
 class TempOutputTests(unittest.TestCase):
