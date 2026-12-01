@@ -98,7 +98,12 @@ test('the CLI reads the default production config', () => {
 test('both release entry points call the Cloud AI config checker', () => {
   for (const script of ['preflight-release.mjs', 'package-msix.mjs']) {
     const source = readFileSync(new URL(script, import.meta.url), 'utf8')
-    assert.match(source, /^await import\('\.\/check-cloud-ai-config\.mjs'\)\.then\(\(\{ checkCloudAiConfig \}\) => checkCloudAiConfig\(\)\)/m, script)
+    const cloudCheck = source.match(/^ *(await import\('\.\/check-cloud-ai-config\.mjs'\)\.then\(\(\{ checkCloudAiConfig \}\) => checkCloudAiConfig\(\)\))/m)
+    assert.ok(cloudCheck, script)
+    if (script === 'package-msix.mjs') {
+      const builderCall = source.match(/const pack = spawnSync\(\s*process\.execPath,\s*\[electronBuilderCli,/)
+      assert.ok(builderCall && cloudCheck.index < builderCall.index, 'Cloud AI check must precede electron-builder')
+    }
   }
 })
 
