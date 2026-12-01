@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { formatDisplayedVersion } from './appVersionFormat.ts'
+import { formatDisplayedVersion, publicVersionFromStorePackage } from './appVersionFormat.ts'
 
 describe('formatDisplayedVersion', () => {
   it('shows the packaged version unchanged', () => {
@@ -13,5 +13,11 @@ describe('formatDisplayedVersion', () => {
 
   it('does not add a second dev suffix', () => {
     assert.equal(formatDisplayedVersion('0.1.5-dev', false), '0.1.5-dev')
+  })
+
+  it('shows Store package 1.0.6 as the public version 0.1.6', () => {
+    assert.equal(publicVersionFromStorePackage('1.0.6'), '0.1.6')
+    assert.equal(publicVersionFromStorePackage('1.0.6.0'), '0.1.6')
+    assert.equal(publicVersionFromStorePackage('0.1.6'), '0.1.6')
   })
 })

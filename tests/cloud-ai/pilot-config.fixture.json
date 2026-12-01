@@ -1,0 +1,12 @@
+{
+  "tunnelId": "11111111-2222-3333-4444-555555555555",
+  "workerHost": "worker.example.test",
+  "enrollHost": "enroll.example.test",
+  "auth0Tenant": "pilot-fixture.us.auth0.com",
+  "auth0Audience": "urn:example:pilot",
+  "auth0Connection": "PilotFixtureConnection",
+  "saladOrganization": "pilot-org",
+  "saladProject": "pilot-project",
+  "imageRepository": "ghcr.io/pilot-fixture/worker",
+  "registryUsername": "pilot-fixture"
+}

@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { mkdirSync, renameSync, rmSync, statfsSync, writeFileSync, existsSync } from 'node:fs'
 import path from 'node:path'
+import { STORE_LOCAL_AI_MESSAGE } from '../shared/storeEdition.js'
 import {
   archiveMatchesPin,
   componentFilesReady,
@@ -26,11 +27,7 @@ export async function installVerifiedArchive(options: {
   onProgress?: (progress: InstallProgress) => void
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   if (!storeMayDownloadExecutables(options.windowsStore)) {
-    return {
-      ok: false,
-      error:
-        'This Microsoft Store installation does not download executable files. AI Voice Clip Cloning is included only when this package contains the voice engine.',
-    }
+    return { ok: false, error: STORE_LOCAL_AI_MESSAGE }
   }
 
   const report = (percent: number, stage: string) => options.onProgress?.({ percent, stage })

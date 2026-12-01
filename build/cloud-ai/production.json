@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "enabled": false,
+  "auth0Domain": "",
+  "clientId": "",
+  "audience": "",
+  "apiBaseUrl": "",
+  "consentVersion": "",
+  "consentText": "",
+  "consentSha256": ""
+}

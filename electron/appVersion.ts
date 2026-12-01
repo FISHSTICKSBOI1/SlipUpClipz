@@ -2,7 +2,8 @@ import { app } from 'electron'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { formatDisplayedVersion } from './appVersionFormat.js'
+import { formatDisplayedVersion, publicVersionFromStorePackage } from './appVersionFormat.js'
+import { isMicrosoftStorePackage } from '../shared/updateChannel.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -18,6 +19,10 @@ function readPackageVersion(): string {
 
 /** Packaged builds use Electron's embedded version. Dev builds read package.json. */
 export function getDisplayedAppVersion(): string {
-  if (app.isPackaged) return formatDisplayedVersion(app.getVersion(), true)
-  return formatDisplayedVersion(readPackageVersion(), false)
+  if (!app.isPackaged) return formatDisplayedVersion(readPackageVersion(), false)
+  const packagedVersion = app.getVersion()
+  const shown = isMicrosoftStorePackage(process.windowsStore, process.execPath)
+    ? publicVersionFromStorePackage(packagedVersion)
+    : packagedVersion
+  return formatDisplayedVersion(shown, true)
 }

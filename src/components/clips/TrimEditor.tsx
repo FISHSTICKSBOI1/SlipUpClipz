@@ -13,6 +13,7 @@ import {
   type CutMarkers,
 } from '../../lib/audioTrim'
 import { isTextEntryTarget, spaceTrimDecision } from '../../lib/trimPlayback'
+import { isMicrosoftStoreApp } from '../../lib/storeEdition'
 import { estimateSilenceFloor } from '../../lib/waveform'
 import { useAudioTrimEditor } from '../../hooks/useAudioTrimEditor'
 import type { RecordingResult } from '../../types/clip'
@@ -756,7 +757,7 @@ export function TrimEditor({
           )}
         </div>
         {notice && <p className="helper-text">{notice}</p>}
-        {hasRemovals && (
+        {hasRemovals && !isMicrosoftStoreApp() && (
           <p className="helper-text">
             AI Clone transcribes the audio that remains. Review that transcript before generating.
           </p>

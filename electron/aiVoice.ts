@@ -1,6 +1,8 @@
 import { ipcMain, type BrowserWindow } from 'electron'
 import { MAX_REFERENCE_TEXT_CHARS, MAX_WAV_BYTES } from '../shared/aiReference.js'
 import { requiresProLicense } from '../shared/appTypes.js'
+import { STORE_LOCAL_AI_MESSAGE } from '../shared/storeEdition.js'
+import { isMicrosoftStorePackage } from '../shared/updateChannel.js'
 import { AI_GENERATION_STOPPED, PORT_IN_USE_MESSAGE, removeOwnedSessionTemps, type AiWorkerController, type WorkerSession } from './aiWorkerControl.js'
 import { getAiOutputDirectory, getAiWorker } from './aiWorker.js'
 import { isProLicense } from './license.js'
@@ -124,14 +126,24 @@ function ensureAiEntitlement(): void {
   }
 }
 
+function storePackage(): boolean {
+  return isMicrosoftStorePackage(process.windowsStore, process.execPath)
+}
+
+function refuseStoreAi(): { ready: false; message: string } {
+  return { ready: false, message: STORE_LOCAL_AI_MESSAGE }
+}
+
 export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): void {
   ipcMain.handle('ai:health', async (event) => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) return refuseStoreAi()
     return worker().health()
   })
 
   ipcMain.handle('ai:restart', async (event) => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) return { ok: false as const, code: 'failed' as const, message: STORE_LOCAL_AI_MESSAGE }
     ensureAiEntitlement()
     return worker().restartOwnedEngine()
   })
@@ -152,6 +164,7 @@ export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): v
 
   ipcMain.handle('ai:transcribe', async (event, input: TranscribeInput): Promise<TranscribeResult> => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) throw new Error(STORE_LOCAL_AI_MESSAGE)
     ensureAiEntitlement()
     const audioWav = assertWavPayload(input?.audioWav)
     const form = wavFormData(audioWav)
@@ -176,6 +189,7 @@ export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): v
 
   ipcMain.handle('ai:generate', async (event, input: GenerateInput): Promise<Uint8Array> => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) throw new Error(STORE_LOCAL_AI_MESSAGE)
     ensureAiEntitlement()
     const audioWav = assertWavPayload(input?.audioWav)
     const text = input.text?.trim()

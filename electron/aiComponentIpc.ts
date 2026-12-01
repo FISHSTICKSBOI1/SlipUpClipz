@@ -20,9 +20,12 @@ import {
 import { freeBytesAt, installVerifiedArchive } from './aiComponentInstall.js'
 import { PREPARING_DOWNLOAD_STAGE, voiceDownloadDecision } from '../shared/voiceInstallClick.js'
 import { currentLicenseSnapshot, revalidateStoredLicenseBeforeDownload } from './license.js'
+import { STORE_LOCAL_AI_MESSAGE } from '../shared/storeEdition.js'
+import { isMicrosoftStorePackage } from '../shared/updateChannel.js'
 
-const STORE_MESSAGE =
-  'This Microsoft Store installation includes Voice Cloning only when the voice engine is in the package. It does not download it separately.'
+function storePackage(): boolean {
+  return isMicrosoftStorePackage(process.windowsStore, process.execPath)
+}
 
 const UNAVAILABLE_MESSAGE = 'Voice Cloning setup is temporarily unavailable.'
 
@@ -80,7 +83,24 @@ function publish(getWindow: () => BrowserWindow | null, next: Partial<ComponentV
 }
 
 function refresh(getWindow: () => BrowserWindow | null): ComponentView {
-  const store = process.windowsStore === true
+  const store = storePackage()
+  if (store) {
+    return publish(getWindow, {
+      status: 'missing',
+      distribution: 'microsoft-store',
+      progressPercent: null,
+      stage: null,
+      error: null,
+      canDownload: false,
+      canChooseFile: false,
+      requiresPro: false,
+      setupUnavailable: false,
+      updateAvailable: false,
+      runtime: 'missing',
+      downloadBytes: 0,
+      requiredFreeBytes: 0,
+    })
+  }
   const pin = readAiComponentPin(pinFile())
   const dir = componentDirectory(localAppDataDirectory(app.getPath('appData')))
   const bundled = app.isPackaged && componentFilesReady(bundledRuntimeDirectory(process.resourcesPath))
@@ -151,7 +171,7 @@ async function installFromFile(
       archivePath,
       componentDir: componentDirectory(localAppDataDirectory(app.getPath('appData'))),
       pin,
-      windowsStore: process.windowsStore === true,
+      windowsStore: storePackage(),
       signal,
       onProgress: (progress) => {
         const scaled = afterDownload ? 70 + Math.round(progress.percent * 0.3) : progress.percent
@@ -200,8 +220,9 @@ export function registerAiComponentIpc(getWindow: () => BrowserWindow | null): v
   })
 
   ipcMain.handle('ai-component:choose-file', async () => {
-    if (app.isPackaged || process.windowsStore === true) {
-      return { ok: false, error: process.windowsStore === true ? STORE_MESSAGE : UNAVAILABLE_MESSAGE }
+    if (storePackage()) return { ok: false, error: STORE_LOCAL_AI_MESSAGE }
+    if (app.isPackaged) {
+      return { ok: false, error: UNAVAILABLE_MESSAGE }
     }
     if (currentLicenseSnapshot().access === 'free') {
       return { ok: false, error: PRO_MESSAGE }
@@ -231,6 +252,10 @@ export function registerAiComponentIpc(getWindow: () => BrowserWindow | null): v
   })
 
   ipcMain.handle('ai-component:download', async () => {
+    if (storePackage()) {
+      refresh(getWindow)
+      return { ok: false, error: STORE_LOCAL_AI_MESSAGE }
+    }
     if (view.status === 'installing') return { ok: true }
     const fail = (error: string) => {
       const failed = { status: 'failed' as const, error, stage: null, progressPercent: null }
@@ -268,7 +293,6 @@ export function registerAiComponentIpc(getWindow: () => BrowserWindow | null): v
       error: null,
     })
     try {
-      if (process.windowsStore === true) return fail(STORE_MESSAGE)
       const entitlement = await requirePaidPro()
       if (!entitlement.ok) return fail(entitlement.error)
       if (!downloadUrlAllowed(pin.url, pin.archiveName) || !pin.url) {
