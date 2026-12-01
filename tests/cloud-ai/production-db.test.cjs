@@ -844,6 +844,82 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       } finally { await retryRuntime.close() }
     })
 
+    await t.test('outbox retry holds later events for the same purchase and consumer', async () => {
+      const consumer = 'entitlements'
+      const owner = 'outbox-ordering-hold'
+      const errorCode = 'outbox_processing_failed'
+      const retryRuntime = createCloudAiRuntimeFromEnv({ ...hardenedEnv,
+        CLOUD_AI_OUTBOX_RETRY_BASE_MS: '10000', CLOUD_AI_OUTBOX_STUCK_AFTER_ATTEMPTS: '2',
+      })
+      repos.push(retryRuntime)
+      const read = async cursor => (await retryRuntime.readOutbox({ consumer, cursor })).events.map(e => e.eventId)
+      const rejectReceipt = eventId => assert.rejects(retryRuntime.withOutboxReceipt({ consumer, eventId },
+        () => assert.fail('held callback ran')), { code: 'outbox_retry_deferred' })
+
+      for (const mode of ['ack', 'reset', 'receipt']) {
+        const original = `hold-${mode}`
+        const win = `${original}-dispute:won`
+        owners.set(`stripe:${original}`, owner)
+        disputes.set(`stripe:${win}`, `stripe:${original}`)
+        const { grantId } = await grant(original, owner)
+        const { reversalId } = await reverse(original, 'chargeback')
+        const reinstatement = await grant(win, owner)
+        const sibling = await grant(`${original}-sibling`, owner)
+        const { events } = await retryRuntime.readOutbox({ consumer })
+        const eventId = events.find(e => e.payload.grantId === grantId).eventId
+        const reversal = events.find(e => e.payload.reversalId === reversalId)
+        const restored = events.find(e => e.payload.grantId === reinstatement.grantId)
+        const siblingId = events.find(e => e.payload.grantId === sibling.grantId).eventId
+        assert.equal(reversal.payload.purchaseEventId, `stripe:${original}`)
+        assert.equal(restored.payload.purchaseEventId, `stripe:${win}`)
+        const family = [eventId, reversal.eventId, restored.eventId]
+        const args = { consumer, eventId }
+        const ack = id => retryRuntime.ackOutbox({ consumer, eventId: id })
+        const record = now => retryRuntime.recordConsumerFailure({ ...args, errorCode, now })
+        const visible = async cursor => (await read(cursor)).filter(id => [...family, siblingId].includes(id))
+        const future = Date.now() + 60_000
+        const deferred = await record(mode === 'receipt' ? Date.now() - 60_000 : future)
+        assert.equal(deferred.stuck, false)
+        assert.deepEqual(await visible(), mode === 'receipt' ? [eventId, siblingId] : [siblingId])
+        assert.deepEqual(await visible(eventId), [siblingId])
+        await rejectReceipt(reversal.eventId)
+        await rejectReceipt(restored.eventId)
+
+        if (mode === 'ack') {
+          await ack(eventId)
+        } else if (mode === 'reset') {
+          assert.equal((await record(deferred.nextAttemptAt)).stuck, true)
+          assert.deepEqual(await visible(), [siblingId])
+          await rejectReceipt(reversal.eventId)
+          assert.deepEqual(await retryRuntime.resetStuckEvent({ ...args, operator: 'ops:ordering-test' }), { reset: true })
+          assert.deepEqual(await visible(), [...family, siblingId])
+
+          // Register a fixture subscription with an earlier position and a stuck state for the same grant.
+          const { deliveryOperations } = require('../../netlify/lib/cloud-ai/pg/events.cjs')
+          const transaction = fn => fn(admin)
+          const delivery = deliveryOperations(transaction, async (c, sql, values) =>
+            (await c.query(sql, values)).rows[0], transaction)
+          await admin.query('BEGIN')
+          try {
+            await admin.query('ALTER TABLE cloud_ai.event_subscriptions DROP CONSTRAINT event_subscriptions_consumer_check')
+            await admin.query(`INSERT INTO cloud_ai.event_subscriptions(consumer,event_id,stream_position)
+              OVERRIDING SYSTEM VALUE VALUES('fixture',$1,0)`, [eventId])
+            await admin.query(`INSERT INTO cloud_ai.outbox_consumer_failures
+              (consumer,event_id,attempts,last_error_code,first_failed_at,last_failed_at,stuck_at)
+              VALUES('fixture',$1,1,$2,now(),now(),now())`, [eventId, errorCode])
+            assert.ok((await delivery.readOutbox({ consumer })).events.some(e => e.eventId === reversal.eventId))
+            assert.equal((await delivery.withOutboxReceipt({ consumer, eventId: reversal.eventId }, () => {})).skipped, false)
+          } finally { await admin.query('ROLLBACK') }
+          await ack(eventId)
+        } else {
+          assert.equal((await retryRuntime.withOutboxReceipt(args, () => {})).skipped, false)
+        }
+
+        assert.deepEqual(await visible(), [reversal.eventId, restored.eventId, siblingId])
+        for (const id of [reversal.eventId, restored.eventId, siblingId]) await ack(id)
+      }
+    })
+
     await t.test('production grantCredits rejects dev before resolving a SKU', async () => {
       const { createCloudAiRuntimeFromEnv } = require('../../netlify/lib/cloud-ai/runtime.cjs')
       const production = createCloudAiRuntimeFromEnv(hardenedEnv, {

@@ -9,6 +9,26 @@ const isEventId = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9
 const DEFAULT_RETRY = Object.freeze({ base: 1_000, max: 300_000, stuckAfterAttempts: 10 })
 const failureCodes = new Set(['outbox_processing_failed', 'database_unavailable', 'dependency_unavailable'])
 const failureTable = 'cloud_ai.outbox_consumer_failures'
+const purchaseKey = 'COALESCE(p.intake_key,p.purchase_event_id::text)'
+const orderingKey = `COALESCE(p.reinstates_line,${purchaseKey})`
+const purchaseJoins = `LEFT JOIN cloud_ai.purchase_reversals r ON e.kind='credits.reversed' AND r.reversal_id=e.subject_id
+  LEFT JOIN cloud_ai.reversal_applications a ON a.reversal_id=r.reversal_id
+  LEFT JOIN cloud_ai.purchase_events p ON p.purchase_event_id=CASE WHEN e.kind='credits.granted'
+    THEN e.subject_id ELSE a.purchase_event_id END`
+const retryExcluded = '(f.stuck_at IS NOT NULL OR f.next_attempt_at>statement_timestamp())'
+// Once a retry is due, the failed event can run again, but its successors still wait.
+const orderingBlockers = `WITH ordering_blockers AS (
+  SELECT ${orderingKey} AS ordering_key,min(s.stream_position) AS first_position
+  FROM ${failureTable} f JOIN cloud_ai.event_subscriptions s USING(consumer,event_id)
+  JOIN cloud_ai.account_events e USING(event_id)
+  ${purchaseJoins}
+  WHERE f.consumer=$1 AND f.attempts>0 AND s.acknowledged_at IS NULL AND ${creditKinds}
+    AND NOT EXISTS (SELECT 1 FROM cloud_ai.outbox_receipts receipt
+      WHERE receipt.consumer=f.consumer AND receipt.event_id=f.event_id)
+  GROUP BY ${orderingKey}
+)`
+const earlierBlocker = `LEFT JOIN ordering_blockers b ON b.ordering_key=${orderingKey}
+  AND b.first_position<s.stream_position`
 const retryState = row => ({
   attempts: row?.attempts ?? 0,
   nextAttemptAt: row?.next_attempt_at?.getTime() ?? null,
@@ -73,16 +93,16 @@ function deliveryOperations(tx, one, receiptTx, overrides) {
           if (!anchor) fail('invalid_outbox_cursor')
           position = anchor.stream_position
         }
-        const { rows } = await c.query(`SELECT e.event_id,e.kind,e.occurred_at,e.account_id,e.subject_id,e.credits,
-            COALESCE(p.intake_key,p.purchase_event_id::text) AS purchase_key,r.intake_reason AS reason
+        const { rows } = await c.query(`${orderingBlockers}
+          SELECT e.event_id,e.kind,e.occurred_at,e.account_id,e.subject_id,e.credits,
+            ${purchaseKey} AS purchase_key,r.intake_reason AS reason
           FROM cloud_ai.event_subscriptions s JOIN cloud_ai.account_events e USING(event_id)
           LEFT JOIN ${failureTable} f USING(consumer,event_id)
-          LEFT JOIN cloud_ai.purchase_reversals r ON e.kind='credits.reversed' AND r.reversal_id=e.subject_id
-          LEFT JOIN cloud_ai.reversal_applications a ON a.reversal_id=r.reversal_id
-          JOIN cloud_ai.purchase_events p ON p.purchase_event_id=CASE WHEN e.kind='credits.granted'
-            THEN e.subject_id ELSE a.purchase_event_id END
+          ${purchaseJoins}
+          ${earlierBlocker}
           WHERE s.consumer=$1 AND s.stream_position>$2 AND s.acknowledged_at IS NULL AND ${creditKinds}
-            AND f.stuck_at IS NULL AND (f.next_attempt_at IS NULL OR f.next_attempt_at<=statement_timestamp())
+            AND p.purchase_event_id IS NOT NULL
+            AND ${retryExcluded} IS NOT TRUE AND b.first_position IS NULL
           ORDER BY s.stream_position LIMIT $3`, [consumer, position, limit + 1])
         const page = rows.slice(0, limit)
         // An exhausted scan restarts at the oldest pending event on the next poll.
@@ -157,8 +177,12 @@ function deliveryOperations(tx, one, receiptTx, overrides) {
           await acknowledge(c, args)
           return { skipped: true }
         }
-        if (await one(c, `SELECT 1 FROM ${failureTable} WHERE consumer=$1 AND event_id=$2
-          AND (stuck_at IS NOT NULL OR next_attempt_at>statement_timestamp())`, args))
+        if (await one(c, `${orderingBlockers}
+          SELECT 1 FROM cloud_ai.event_subscriptions s JOIN cloud_ai.account_events e USING(event_id)
+          LEFT JOIN ${failureTable} f USING(consumer,event_id)
+          ${purchaseJoins}
+          ${earlierBlocker}
+          WHERE s.consumer=$1 AND s.event_id=$2 AND (${retryExcluded} OR b.first_position IS NOT NULL)`, args))
           fail('outbox_retry_deferred', 409)
         let active = true, result
         try {
