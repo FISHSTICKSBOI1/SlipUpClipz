@@ -11,7 +11,7 @@ test('watchdog arm confirms exact group, price and lease with a short-lived sign
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   let at = Date.now(), evidence, ready = false
   const target = { group: 'slipupclipz-cloud-desktop-test', groupId: randomUUID(), leaseId: randomUUID(),
-    image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:'+'a'.repeat(64),
+    image: 'ghcr.io/pilot-fixture/worker@sha256:'+'a'.repeat(64),
     hourlyMicros: 200_000, deadline: at + 1_800_000 }
   const sign = createArmSigner({ privateKey, supervisionReady:async()=>ready, now:()=>at })
   const verify = createArmVerifier({ publicKey, readArm:async()=>evidence, now:()=>at })
@@ -31,7 +31,7 @@ test('one start per durable pilot and no release without an independently signed
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const at = Date.now()
   const binding = { group: 'slipupclipz-cloud-desktop-local', groupId: randomUUID(), leaseId: randomUUID(),
-    image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + 'f'.repeat(64),
+    image: 'ghcr.io/pilot-fixture/worker@sha256:' + 'f'.repeat(64),
     deadline: at + 120_000, hourlyMicros: 200_000 }
   const lease = { id: binding.leaseId, phase: 'ready', deadline: binding.deadline, lastObservationAt: at }
   const state = { lease, disabled: false }
@@ -78,9 +78,9 @@ test('one start per durable pilot and no release without an independently signed
 
 test('independent retirement requires exact stopped identity, zero instances, and confirmed removal', async () => {
   const target = { group: 'slipupclipz-cloud-desktop-local', groupId: randomUUID() }
-  const base = 'https://api.salad.com/api/public/organizations/slipupclipz/projects/default/containers'
+  const base = 'https://api.salad.com/api/public/organizations/pilot-org/projects/pilot-project/containers'
   const path = base + '/' + target.group
-  const group = { id: target.groupId, name: target.group, organization_name: 'slipupclipz', project_name: 'default',
+  const group = { id: target.groupId, name: target.group, organization_name: 'pilot-org', project_name: 'pilot-project',
     current_state: { status: 'stopped', instance_status_counts: {
       allocating_count: 0, creating_count: 0, running_count: 0, stopping_count: 0,
     } } }

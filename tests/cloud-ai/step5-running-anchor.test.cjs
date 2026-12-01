@@ -19,7 +19,7 @@ const group = 'slipupclipz-cloud-desktop-synthetic-step5-abcdef'
 const [leaseId, groupId, generationId, instanceId] = Array.from({ length: 4 }, () => randomUUID())
 const machineId = 'machine-one'
 const fingerprint = '1'.repeat(64)
-const image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + '2'.repeat(64)
+const image = 'ghcr.io/pilot-fixture/worker@sha256:' + '2'.repeat(64)
 const iso = at => new Date(at).toISOString()
 const hardCeiling = epoch + step5Windows.hardCeilingMs
 const instance = { instance_id: instanceId, machine_id: machineId, state: 'running' }
@@ -27,7 +27,7 @@ const running = { instanceId, machineId }
 
 function line(at, received = at, key = fingerprint) {
   return { time: iso(at), receive_time: iso(received), resource: { type: 'container', labels: {
-    project_name: 'default', container_group_name: group, instance_id: instanceId, machine_id: machineId,
+    project_name: 'pilot-project', container_group_name: group, instance_id: instanceId, machine_id: machineId,
   } }, json_log: { v: 1, lease: leaseId, slipup_enrollment_key: key } }
 }
 
@@ -126,7 +126,7 @@ async function rehearse(t, { pull, drift = snapshot => snapshot, step = ms => ms
       payload = { items }
     }
     else if (deleted) return send(404)
-    else payload = { name: group, id: groupId, organization_name: 'slipupclipz', project_name: 'default',
+    else payload = { name: group, id: groupId, organization_name: 'pilot-org', project_name: 'pilot-project',
       replicas: 1, priority: 'high', pending_change: false, autostart_policy: false, restart_policy: 'never',
       startup_probe: target.startup_probe, readiness_probe: target.readiness_probe, liveness_probe: target.liveness_probe,
       create_time: iso(epoch - 60_000), container: { image, command: target.command, image_caching: true,

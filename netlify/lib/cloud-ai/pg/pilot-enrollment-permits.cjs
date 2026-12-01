@@ -1,5 +1,6 @@
 'use strict'
 
+const { pilotSetting } = require('../pilot-config.cjs')
 const { createHash, randomBytes } = require('node:crypto')
 const { error } = require('../provider/protocol.cjs')
 
@@ -9,7 +10,7 @@ const deny = () => error('pilot_enrollment_denied')
 
 function target(binding) {
   const ids = [binding?.leaseId, binding?.groupId, binding?.instanceId, binding?.generationId]
-  if (binding?.organization !== 'slipupclipz' || binding.project !== 'default' ||
+  if (binding?.organization !== pilotSetting('saladOrganization') || binding.project !== pilotSetting('saladProject') ||
       !ids.every(id => typeof id === 'string' && uuid.test(id)) ||
       !Number.isSafeInteger(binding.deadline) || binding.deadline <= 0) throw deny()
   return [...ids,binding.deadline]

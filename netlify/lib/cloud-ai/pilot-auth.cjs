@@ -1,15 +1,15 @@
 'use strict'
 
+const { pilotSetting } = require('./pilot-config.cjs')
 const { createHash } = require('node:crypto')
-const issuer = 'https://dev-wv0hznonput2zx5n.us.auth0.com/'
-const audience = 'urn:slipupclipz:cloud-ai:pilot'
+const pilotIssuer = () => 'https://' + pilotSetting('auth0Tenant') + '/'
 const scope = 'cloud-ai:generate'
 const subjectPattern = /^auth0\|[a-zA-Z0-9_-]{1,240}$/
-const accountId = subject => 'pilot_' + createHash('sha256').update(issuer + '\0' + subject).digest('hex')
+const accountId = (issuer, subject) => 'pilot_' + createHash('sha256').update(issuer + '\0' + subject).digest('hex')
 const authenticators = new WeakMap()
 
 async function readPilotJwks(send = fetch) {
-  const res = await send(new URL('.well-known/jwks.json', issuer), {
+  const res = await send(new URL('.well-known/jwks.json', pilotIssuer()), {
     redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(5000),
   })
   if (res.status !== 200 || !res.body) throw Error('pilot_auth_keys_unavailable')
@@ -31,9 +31,11 @@ async function createAuth0PilotVerifier({ clientId, subjects, jwks, jose, now = 
       jwks.keys.some(k => !k || typeof k.kid !== 'string' || !k.kid || k.kty !== 'RSA' ||
         ['d','p','q','dp','dq','qi','oth','k'].some(field => field in k)) ||
       new Set(jwks.keys.map(key => key.kid)).size !== jwks.keys.length) throw Error('pilot_auth_configuration')
+  const issuer = pilotIssuer()
+  const audience = pilotSetting('auth0Audience')
   const { jwtVerify, createLocalJWKSet } = jose ?? await import('jose')
   const keys = createLocalJWKSet(structuredClone(jwks))
-  const accounts = new Map(subjects.map(subject => [subject, accountId(subject)]))
+  const accounts = new Map(subjects.map(subject => [subject, accountId(issuer, subject)]))
   const policy = Object.freeze({ accounts: Object.freeze([...accounts.values()]),
     async authenticate(token) {
       try {
@@ -63,5 +65,6 @@ async function createAuth0PilotVerifier({ clientId, subjects, jwks, jose, now = 
   return policy
 }
 
-module.exports = { createAuth0PilotVerifier, readPilotJwks, issuer, audience, scope,
+module.exports = { createAuth0PilotVerifier, readPilotJwks, get issuer() { return pilotIssuer() },
+  get audience() { return pilotSetting('auth0Audience') }, scope,
   pilotAccountsFor: authenticate => authenticators.get(authenticate) }

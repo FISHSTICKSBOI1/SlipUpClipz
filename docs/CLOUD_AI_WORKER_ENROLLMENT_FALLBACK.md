@@ -27,7 +27,7 @@ Step 3 runs 1 and 3 showed `GET http://169.254.169.254/v1/token` (`Metadata: tru
 5. **Worker enrolls** through the existing protocol, reaching the enrollment endpoint through the Cloudflare Access app:
    - The server returns a nonce only if a permit exists for exactly this key hash.
    - The worker signs `enrollmentProof` (binding, nonce, evidence digest, public key).
-   - `verifyIdentity` (new adapter `log-attested`) returns `{audience, keySha256, organization:'slipupclipz', project:'default', groupId, instanceId, issuedAt: attestation time, expiresAt: startup deadline}`, read from the attestation row, **not** from anything the worker sends.
+   - `verifyIdentity` (new adapter `log-attested`) returns `{audience, keySha256, organization:'<PILOT_SALAD_ORGANIZATION>', project:'<PILOT_SALAD_PROJECT>', groupId, instanceId, issuedAt: attestation time, expiresAt: startup deadline}`, read from the attestation row, **not** from anything the worker sends.
    - `verifyInventory` re-reads the management API: exactly one instance, the same `instance_id` and `machine_id`, state running, matching profile.
    - `consume` burns the permit atomically. `issue` returns an mTLS certificate for the enrolled key and generation, valid no later than the run deadline.
 6. **Retirement is unchanged.** The generation is revoked at Stop; the receipt and absence proofs are the same as step 3.

@@ -15,8 +15,8 @@ const { createRetirementVerifier } = require('../../netlify/lib/cloud-ai/provide
 const group = 'slipupclipz-cloud-desktop-step3-test'
 const groupId = '00000000-0000-4000-8000-000000000001'
 const leaseId = '00000000-0000-4000-8000-000000000002'
-const path = '/api/public/organizations/slipupclipz/projects/default/containers/' + group
-const logsPath = '/api/public/organizations/slipupclipz/log-entries'
+const path = '/api/public/organizations/pilot-org/projects/pilot-project/containers/' + group
+const logsPath = '/api/public/organizations/pilot-org/log-entries'
 const key = 'fixture-watchdog-key-secret'
 const epoch = Date.parse('2026-01-01T00:01:00Z')
 const keys = generateKeyPairSync('ed25519', {
@@ -90,7 +90,7 @@ async function fixture(t, options = {}) {
       if (state.deleted) return reply(404)
       const drift = options.drift || (options.driftDuringRun && running)
       return reply(200, {
-        name: group, id: groupId, organization_name: 'slipupclipz', project_name: 'default',
+        name: group, id: groupId, organization_name: 'pilot-org', project_name: 'pilot-project',
         replicas: drift ? 2 : 1, priority: 'high', pending_change: false, autostart_policy: false, restart_policy: 'never',
         startup_probe: approved.startup_probe, liveness_probe: approved.liveness_probe, readiness_probe: approved.readiness_probe,
         container: {
@@ -154,7 +154,7 @@ test('captures only sanitized probe evidence, drains, deletes and verifies a rec
   assert.ok(f.state.output.some(line => line.startsWith('MANUAL FALLBACK')))
   assert.ok(!/secret-text-log|secret-claim-value|unexpected-capability-field/.test(JSON.stringify(evidence)))
   assert.deepEqual(f.state.calls.find(call => call.url === logsPath).body, {
-    query: `resource.type = "container" and resource.labels.project_name = "default" and resource.labels.container_group_name = "${group}"`,
+    query: `resource.type = "container" and resource.labels.project_name = "pilot-project" and resource.labels.container_group_name = "${group}"`,
     start_time: '2026-01-01T00:00:00Z', end_time: '2026-01-01T00:01:00Z', page_size: 100, sort_order: 'desc',
   })
   assert.deepEqual(f.state.output, [
@@ -298,7 +298,7 @@ test('Step 3 group creation uses only the pinned profile and the reader record',
   assert.equal(await pilotCli(['create', group, '--profile', 'step3', '--reader-dpapi', 'fixture-record'], deps), 0)
   const { body } = f.state.calls[0]
   assert.deepEqual(body.container.command, ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_host_preflight.py; exec sleep 900'])
-  assert.equal(body.container.image, 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9')
+  assert.equal(body.container.image, 'ghcr.io/pilot-fixture/worker@sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9')
   for (const [type, exit] of [['startup', 0], ['readiness', 1], ['liveness', 0]]) {
     assert.deepEqual(body[type + '_probe'], {
       exec: { command: ['/bin/sh', '-c', 'exit ' + exit] }, initial_delay_seconds: 0, period_seconds: 10,

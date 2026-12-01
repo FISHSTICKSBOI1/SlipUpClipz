@@ -1,5 +1,6 @@
 'use strict'
 
+const { pilotSetting, isPilotImage } = require('../pilot-config.cjs')
 const { isDeepStrictEqual } = require('node:util')
 const { registerIsolatedLifecycle } = require('./capabilities.cjs')
 const brand = new WeakSet()
@@ -7,7 +8,6 @@ const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
 const objects = ['allocating_count', 'creating_count', 'running_count', 'stopping_count']
 const groupStates = new Set(['pending', 'running', 'stopped', 'succeeded', 'failed', 'deploying'])
 const groupName = /^slipupclipz-cloud-desktop-[a-z0-9-]{1,34}$/
-const pinnedImage = /^ghcr\.io\/fishsticksboi1\/slipupclipz-salad-pilot@sha256:[0-9a-f]{64}$/
 const gpu3090 = 'a5db5c50-cbcb-4596-ae80-6a0c8090d80f'
 
 function matchesSaladGroup(group, approved) {
@@ -33,9 +33,9 @@ function emptyStopped(group, instances) {
 
 /** Staging-only control plane. The watchdog and worker registry are trusted server-side ports. */
 function createIsolatedSaladProvider({ target, key, authority, send = fetch }) {
-  if (target?.organization !== 'slipupclipz' || target.project !== 'default' ||
+  if (target?.organization !== pilotSetting('saladOrganization') || target.project !== pilotSetting('saladProject') ||
       !groupName.test(target.group ?? '') || !uuid.test(target.id ?? '') ||
-      !pinnedImage.test(target.image ?? '') || target.gpuClass !== gpu3090 || target.priority !== 'high' ||
+      !isPilotImage(target.image ?? '') || target.gpuClass !== gpu3090 || target.priority !== 'high' ||
       !Number.isSafeInteger(target.hourlyMicros) || target.hourlyMicros <= 0 ||
       !Array.isArray(target.command) || !target.command.length ||
       !['startup_probe', 'readiness_probe', 'liveness_probe'].every(name => target[name]?.exec?.command?.length) ||
@@ -43,7 +43,7 @@ function createIsolatedSaladProvider({ target, key, authority, send = fetch }) {
       !['claimOneShotStart', 'nextObservation', 'registeredWorker', 'sealedStop']
         .every(name => typeof authority?.[name] === 'function')) throw Error('salad_pilot_configuration')
   const approved = structuredClone(target)
-  const path = 'https://api.salad.com/api/public/organizations/slipupclipz/projects/default/containers/' + approved.group
+  const path = `https://api.salad.com/api/public/organizations/${pilotSetting('saladOrganization')}/projects/${pilotSetting('saladProject')}/containers/` + approved.group
 
   async function request(suffix, method, signal) {
     try {
@@ -67,7 +67,7 @@ function createIsolatedSaladProvider({ target, key, authority, send = fetch }) {
   async function exactGroup(signal) {
     const group = await request('', 'GET', signal)
     if (group?.id !== approved.id || group.name !== approved.group ||
-        group.organization_name !== 'slipupclipz' || group.project_name !== 'default') throw Error('salad_target_unverified')
+        group.organization_name !== pilotSetting('saladOrganization') || group.project_name !== pilotSetting('saladProject')) throw Error('salad_target_unverified')
     return group
   }
 

@@ -1,5 +1,6 @@
 'use strict'
 
+const { pilotSetting, pilotImage } = require('../../netlify/lib/cloud-ai/pilot-config.cjs')
 // Usage: node salad-pilot-group.cjs create|read GROUP [PROBES_OR_RUN_PARAMS_JSON] --profile step2|step3|step4|step5
 
 const { readFile } = require('node:fs/promises')
@@ -11,10 +12,10 @@ const {
 const { matchesLogPilot, step5Image, runningAnchorMode, step5Admission, step4Image, step4Environment, step4TokenNames, tokenValue, tokenHash } =
   require('../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
 
-const organization = 'slipupclipz'
-const project = 'default'
+const organization = pilotSetting('saladOrganization')
+const project = pilotSetting('saladProject')
 const origin = 'https://api.salad.com'
-const image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f'
+const image = pilotImage('sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f')
 const probeNames = ['startup_probe', 'readiness_probe', 'liveness_probe']
 const credential = /^[\x21-\x7e]{1,512}$/
 // Leave time for the inventory request and the Step 6 guard's startup wait.
@@ -28,7 +29,7 @@ const createFailureReasons = new Set([
 const profiles = {
   step2: { image, command: ['/opt/qwen/venv/bin/python', '-B', '/opt/qwen/salad_host_preflight.py'] },
   step3: {
-    image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9',
+    image: pilotImage('sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9'),
     command: ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_host_preflight.py; exec sleep 900'],
     startup_probe: step3Probe(0),
     readiness_probe: step3Probe(1),
@@ -37,13 +38,13 @@ const profiles = {
 }
 profiles.step4 = {
   ...profiles.step3,
-  image: step4Image,
+  image: step4Image(),
   command: ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py; exec sleep 900'],
 }
 
 profiles.step5 = {
   ...profiles.step4,
-  image: step5Image,
+  image: step5Image(),
   windowMode: runningAnchorMode,
   command: ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py --step5; exec sleep 900'],
 }
@@ -180,7 +181,7 @@ async function manageGroup({ action, group, profile = 'step2', probes, reader, p
   if (profile === 'step5' && (!/^slipupclipz-cloud-desktop-synthetic-step5-[0-9a-f]{6}$/.test(group) ||
       (step5ImageOverride !== undefined && !connection.allowTestLoopback))) throw Error('step5 target')
   const approved = approvedGroup(profile, probes, step5ImageOverride)
-  if (profile === 'step5' && action === 'create' && approved.image === step5Image && /:0{64}$/.test(step5Image)) {
+  if (profile === 'step5' && action === 'create' && approved.image === step5Image() && /:0{64}$/.test(approved.image)) {
     throw Error('Step 5 image pending')
   }
   let expected
@@ -271,7 +272,7 @@ async function manageGroup({ action, group, profile = 'step2', probes, reader, p
 // Decrypt the existing CurrentUser DPAPI reader record (UTF-16LE, no entropy) in a child PowerShell.
 // The token returns over the child's stdout pipe only: never argv, environment, console or logs.
 function readReaderDpapi(record) {
-  return { username: 'fishsticksboi1', password: readDpapiSecret(record, 'ghcr-salad-pilot-reader.dpapi') }
+  return { username: pilotSetting('registryUsername'), password: readDpapiSecret(record, 'ghcr-salad-pilot-reader.dpapi') }
 }
 
 // Same mechanism for any approved record name (e.g. salad-pilot-watchdog-member.dpapi).

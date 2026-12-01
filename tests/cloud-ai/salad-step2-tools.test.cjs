@@ -24,7 +24,7 @@ const watchdogKey = 'fixture-watchdog-key'
 const keys = generateKeyPairSync('ed25519', {
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' },
 })
-const collection = '/api/public/organizations/slipupclipz/projects/default/containers'
+const collection = '/api/public/organizations/pilot-org/projects/pilot-project/containers'
 const path = collection + '/' + group
 const definition = {
   name: group, replicas: 1, priority: 'high', autostart_policy: false, restart_policy: 'never',
@@ -69,7 +69,7 @@ async function fixture(t) {
         return reply(404)
       }
       return reply(200, {
-        ...definition, id: target.groupId, organization_name: 'slipupclipz', project_name: 'default',
+        ...definition, id: target.groupId, organization_name: 'pilot-org', project_name: 'pilot-project',
         pending_change: state.pendingChange,
         current_state: { status: state.stopped, instance_status_counts: state.counts },
       })

@@ -1,4 +1,0 @@
-1:28:30 AM rcv 1:28:29 AM inst=34637ca4 mach=dee84a34 keys=json_log+severity {"cgroup_root_writable_by_probe":false,"cgroup_v2_visible":false,"independent_execution_fencing_verified":false,"instance_compute_inventory_available":true,"non_root":tru
-1:28:30 AM rcv 1:28:29 AM inst=34637ca4 mach=dee84a34 keys=json_log+severity {"salad_identity":{"error":"imds_fetch_failed_http_500"}}
-1:28:30 AM rcv 1:28:29 AM inst=34637ca4 mach=dee84a34 keys=json_log+severity {"rehearsal":"forwarders_ready"}
-1:28:30 AM rcv 1:28:29 AM inst=34637ca4 mach=dee84a34 keys=json_log+severity {"slipup_enrollment_key":"<long>","v":1,"lease":"8559d2f8-20de-4fad-81e8-ad43b5593836"}

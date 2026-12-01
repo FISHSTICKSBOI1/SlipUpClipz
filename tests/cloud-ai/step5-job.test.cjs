@@ -27,24 +27,34 @@ function pcm(frames = 12_000) {
   return buffer
 }
 
-const attempt = require('../../agent-inbox/claude/step5-attempt3-raw-items.json')
-const generated = attempt.items.find(item => item.json_log?.rehearsal === 'generated')
-const receivedAt = Date.parse(generated.receive_time)
-const from = Date.parse('2026-11-27T09:55:00.6Z')
-const runDeadline = Date.parse('2026-11-27T10:00:46Z')
+// Synthetic provider records for the in-flight receipt and clock-skew cases.
+const replayGroup = 'slipupclipz-cloud-desktop-synthetic-step5-aabbcc'
+const replayInstance = '11111111-1111-4111-8111-111111111111'
+const replayMachine = '22222222-2222-4222-8222-222222222222'
+const from = Date.parse('2026-01-01T00:00:00.600Z')
+const runDeadline = from + 345_400
+const receivedAt = from + 34_426
+const replayResource = { type: 'container', labels: { project_name: 'pilot-project',
+  container_group_name: replayGroup, instance_id: replayInstance, machine_id: replayMachine } }
+const replayItems = [
+  { resource: replayResource, json_log: { rehearsal: 'assigned' },
+    time: new Date(from + 4_000).toISOString(), receive_time: new Date(from + 4_100).toISOString() },
+  { resource: replayResource, json_log: { rehearsal: 'generated', duration_s: 1.44, gen_seconds: 25 },
+    time: new Date(from + 34_000).toISOString(), receive_time: new Date(receivedAt).toISOString() },
+]
 
 async function setup(t, replayFrom) {
   const root = mkdtempSync(join(tmpdir(), 'slipup-step5-unit-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
-  const group = replayFrom === undefined ? 'slipupclipz-cloud-desktop-synthetic-step5-aabbcc' : attempt.group
+  const group = replayGroup
   const syntheticPolicy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', fixtures: [fixture],
-    target: { id: randomUUID(), group, organization: 'slipupclipz', project: 'default',
-      image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + '1'.repeat(64) } })
+    target: { id: randomUUID(), group, organization: 'pilot-org', project: 'pilot-project',
+      image: 'ghcr.io/pilot-fixture/worker@sha256:' + '1'.repeat(64) } })
   let at = replayFrom ?? Date.now()
   const binding = { generationId: randomUUID(), instanceId: randomUUID(), leaseId: randomUUID(),
     machineId: 'test-machine', deadline: at + 90_000, runDeadline: at + 30_000 }
   if (replayFrom !== undefined) Object.assign(binding, { runDeadline, deadline: runDeadline + 60_000,
-    instanceId: 'a55e497f-f740-4684-9ca1-5d309c5ad4f7', machineId: 'c64f8449-0d0e-7852-9a81-ab7b01c87305' })
+    instanceId: replayInstance, machineId: replayMachine })
   const instance = { id: binding.instanceId, machine_id: binding.machineId, state: 'running' }
   const worker = { id: randomUUID(), hostGeneration: binding.generationId, credentialPin: 'fixture-pin', expiresAt: binding.deadline }
   let inventory = [instance]
@@ -72,7 +82,7 @@ async function setup(t, replayFrom) {
   }
   function proof(changes, receiveSkewMs = 0) {
     const time = new Date(at += 1000).toISOString()
-    logs = [{ resource: { type: 'container', labels: { project_name: 'default', container_group_name: group,
+    logs = [{ resource: { type: 'container', labels: { project_name: 'pilot-project', container_group_name: group,
       instance_id: binding.instanceId, machine_id: binding.machineId, ...changes } },
     json_log: { rehearsal: 'generated', duration_s: 0.5, gen_seconds: 1 }, time, receive_time: new Date(at + receiveSkewMs).toISOString() }]
   }
@@ -149,10 +159,10 @@ for (const [label, mutate] of [
 }
 
 for (const [label, skew] of [['in-flight ingestion', 0], ['host 500 ms behind', -500], ['host 750 ms ahead', 750]]) {
-  test('accepts attempt 3 records with ' + label, async t => {
+  test('accepts synthetic provider records with ' + label, async t => {
     const state = await setup(t, from + skew)
     await state.reference(state.worker)
-    state.replay(receivedAt - 300 + skew, attempt.items)
+    state.replay(receivedAt - 300 + skew, replayItems)
     assert.deepEqual(await state.upload(pcm(34_560)), { received: true })
     assert.equal(state.job.verified(state.binding), true)
   })
@@ -171,10 +181,10 @@ for (const [label, reason, mutate, end = receivedAt - 300] of [
     item.json_log.gen_seconds = (Date.parse(item.time) - from + 1001) / 1000
   }],
 ]) {
-  test('denies attempt 3 replay with ' + label, async t => {
+  test('denies synthetic provider replay with ' + label, async t => {
     const state = await setup(t, from)
     await state.reference(state.worker)
-    const items = structuredClone(attempt.items)
+    const items = structuredClone(replayItems)
     mutate(items.find(item => item.json_log?.rehearsal === 'generated'), items)
     state.replay(end, items)
     await assert.rejects(state.upload(pcm(34_560)), { message: 'step5_job_denied', reason })

@@ -91,13 +91,13 @@ if (mode === 'step5-job') {
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(typeof input === 'string' ? input : input.url)
     if (url.origin !== 'https://api.salad.com') refuse('fetch', url.hostname)
-    if (url.pathname === '/api/public/organizations/slipupclipz/log-entries' && init.method === 'POST') {
+    if (url.pathname === '/api/public/organizations/pilot-org/log-entries' && init.method === 'POST') {
       record({ event: 'step5-log-entries' })
       const items = JSON.parse(fs.readFileSync(path.join(dir, 'step5-logs.json'), 'utf8'))
-      return Response.json({ organization_name: 'slipupclipz', items })
+      return Response.json({ organization_name: 'pilot-org', items })
     }
     const snapshot = JSON.parse(fs.readFileSync(path.join(dir, 'step5-inventory.json'), 'utf8'))
-    const base = '/api/public/organizations/slipupclipz/projects/default/containers/' + snapshot.record.name
+    const base = '/api/public/organizations/pilot-org/projects/pilot-project/containers/' + snapshot.record.name
     if (init.method === 'GET' && url.pathname === base) return Response.json(snapshot.record)
     if (init.method === 'GET' && url.pathname === base + '/instances') return Response.json({ instances: snapshot.instances })
     refuse('fetch', url.hostname)
@@ -121,7 +121,7 @@ function groupRecord() {
   const { approvedGroup } = require('../../../tools/desktop-cloud-preview/salad-pilot-group.cjs')
   const { step4Environment } = require('../../../netlify/lib/cloud-ai/provider/log-attestation.cjs')
   const approved = approvedGroup('step4')
-  return { name: params.group, id: groupId, organization_name: 'slipupclipz', project_name: 'default',
+  return { name: params.group, id: groupId, organization_name: 'pilot-org', project_name: 'pilot-project',
     replicas: 1, priority: 'high', pending_change: false, autostart_policy: false, restart_policy: 'never',
     startup_probe: approved.startup_probe, readiness_probe: approved.readiness_probe, liveness_probe: approved.liveness_probe,
     create_time: createdAt,
@@ -138,12 +138,12 @@ globalThis.fetch = async function fakeFetch(input, init = {}) {
   const url = new URL(typeof input === 'string' ? input : input.url)
   const method = (init.method ?? 'GET').toUpperCase()
   if (url.hostname !== 'api.salad.com') refuse('fetch', url.hostname)
-  const base = '/api/public/organizations/slipupclipz/projects/default/containers/' + params.group
+  const base = '/api/public/organizations/pilot-org/projects/pilot-project/containers/' + params.group
   const suffix = url.pathname.startsWith(base) ? url.pathname.slice(base.length) : null
   record({ event: 'salad', method, path: suffix === null ? 'other:' + createHash('sha256').update(url.pathname).digest('hex').slice(0, 12) : suffix || '/' })
-  if (mode === 'approve' && method === 'POST' && url.pathname === '/api/public/organizations/slipupclipz/log-entries') {
+  if (mode === 'approve' && method === 'POST' && url.pathname === '/api/public/organizations/pilot-org/log-entries') {
     const items = status === 'running' && fingerprintTime ? [{
-      resource: { type: 'container', labels: { project_name: 'default', container_group_name: params.group,
+      resource: { type: 'container', labels: { project_name: 'pilot-project', container_group_name: params.group,
         instance_id: instanceId, machine_id: machineId } },
       json_log: { slipup_enrollment_key: fingerprint, lease: params.leaseId, v: 1 },
       time: fingerprintTime, receive_time: fingerprintTime,
@@ -156,7 +156,7 @@ globalThis.fetch = async function fakeFetch(input, init = {}) {
       }, 20_000).unref()
     }
     firstLogServed = true
-    return reply(200, { organization_name: 'slipupclipz', items })
+    return reply(200, { organization_name: 'pilot-org', items })
   }
   if (suffix === null) return reply(500)
   if (method === 'GET' && suffix === '') return deleted ? reply(404) : reply(200, groupRecord())

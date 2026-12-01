@@ -24,7 +24,7 @@ test('Python worker SPKI and P1363 proof pass the Node enrollment verifier', asy
   const at = 1_800_000_000_000
   const uuid = digit => `12345678-1234-4abc-8def-123456789ab${digit}`
   const binding = {
-    organization: 'slipupclipz', project: 'default', groupId: uuid(1), instanceId: uuid(2),
+    organization: 'pilot-org', project: 'pilot-project', groupId: uuid(1), instanceId: uuid(2),
     leaseId: uuid(3), generationId: uuid(4), deadline: at + 30_000,
   }
   const nonce = 'a1'.repeat(32)

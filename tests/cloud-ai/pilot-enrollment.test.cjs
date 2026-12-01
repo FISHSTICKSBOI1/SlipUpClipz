@@ -13,7 +13,7 @@ const rejected = { code: 'pilot_enrollment_denied' }
 function fixture() {
   const start = 1_790_000_000_000
   let at = start, live = true, issuanceFailure = false
-  const binding = { organization: 'slipupclipz', project: 'default', groupId: randomUUID(),
+  const binding = { organization: 'pilot-org', project: 'pilot-project', groupId: randomUUID(),
     instanceId: randomUUID(), leaseId: randomUUID(), generationId: randomUUID(), deadline: start + 30 * 60_000 }
   const provider = ec(), worker = createPilotEnrollmentKey()
   const claims = { audience, keySha256: hash(Buffer.from(worker.publicKey,'base64url')), organization: binding.organization,

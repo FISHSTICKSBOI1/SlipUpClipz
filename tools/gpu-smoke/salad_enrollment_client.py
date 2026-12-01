@@ -11,6 +11,7 @@ import ssl
 import sys
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from salad_enrollment_key import SaladEnrollmentKey
@@ -164,6 +165,22 @@ def _response(body):
         raise EnrollmentError('enrollment_response_invalid', check='json') from None
 
 
+def _pilot_target():
+    path = os.environ.get('SLIPUP_PILOT_CONFIG')
+    if not path and os.environ.get('LOCALAPPDATA'):
+        path = Path(os.environ['LOCALAPPDATA']) / 'SlipUpClipzDev/cloud-ai-pilot-control/pilot-config.json'
+    try:
+        if not path or not Path(path).is_absolute():
+            raise ValueError()
+        config = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+        target = (config['saladOrganization'], config['saladProject'])
+        if not all(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', value) for value in target):
+            raise ValueError()
+        return target
+    except (OSError, KeyError, TypeError, ValueError):
+        raise EnrollmentError('enrollment_pilot_config_missing_or_invalid') from None
+
+
 def enroll(origin, ca_pem, startup_deadline_ms, *, lease=None, context_factory=None):
     """Return a CA-pinned mTLS context scoped to this worker's enrollment."""
     lease = os.environ.get('SLIPUP_PILOT_LEASE') if lease is None else lease
@@ -183,6 +200,7 @@ def enroll(origin, ca_pem, startup_deadline_ms, *, lease=None, context_factory=N
     deadline = time.monotonic() + min(300, startup_deadline_ms / 1000 - time.time())
     if time.monotonic() >= deadline:
         raise EnrollmentError('enrollment_startup_deadline')
+    organization, project = _pilot_target()
     key = SaladEnrollmentKey()
     print(key.fingerprint_line(lease), flush=True)
     public = {'publicKey': key.public_key}
@@ -219,8 +237,8 @@ def enroll(origin, ca_pem, startup_deadline_ms, *, lease=None, context_factory=N
         raise EnrollmentError('enrollment_response_invalid', check='attestation')
     try:
         binding = challenge['binding']
-        if (binding['leaseId'] != lease or binding['organization'] != 'slipupclipz'
-                or binding['project'] != 'default'
+        if (binding['leaseId'] != lease or binding['organization'] != organization
+                or binding['project'] != project
                 or not all(_UUID.fullmatch(binding[field]) for field in
                            ('generationId', 'instanceId', 'groupId'))
                 or type(binding['deadline']) is not int or binding['deadline'] <= time.time() * 1000):

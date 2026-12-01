@@ -60,7 +60,7 @@ Branch `codex/cloud-ai-shared-lifecycle` preserves checkpoint `47cd99d007a515601
 ### Live evidence and open operator actions
 
 - The exact Auth0 development issuer answered the public discovery request over HTTPS. The response identified the expected `/authorize`, `/oauth/token` and JWKS endpoints and advertised S256 PKCE. The public JWKS returned two RSA signing keys. This does not establish the pilot API, Native client grant, connection, synthetic accounts or a real login. The available browser session exposed no authenticated Auth0 management controls. The local login rehearsal is ready for the verified Native client ID and an independently verified pilot user subject. Use the settings in the [operator runbook](CLOUD_AI_HOSTED_DESKTOP_REHEARSAL.md#owner-handoff).
-- The operator reported creating tunnel `88722346-9e72-4f12-8a48-775735073aff`. The Windows loopback connector readiness listener was absent at the final check. The exact test hostname and saved service-only policy and TCP route were unavailable for verification. Cloudflare step 1 is to confirm an unused hostname in the approved test zone. After that, establish Service Auth before publishing the TCP route, start the connector through the private launcher, and run the remote mTLS tests. No dashboard mutations were performed in this handoff.
+- The operator reported creating tunnel `<PILOT_TUNNEL_ID>`. The Windows loopback connector readiness listener was absent at the final check. The exact test hostname and saved service-only policy and TCP route were unavailable for verification. Cloudflare step 1 is to confirm an unused hostname in the approved test zone. After that, establish Service Auth before publishing the TCP route, start the connector through the private launcher, and run the remote mTLS tests. No dashboard mutations were performed in this handoff.
 
 ### Implementation and focused verification
 
@@ -84,8 +84,8 @@ Baseline `d1ee669531345a08e1ceda77e345aa2cf68f53e5` is preserved. Implementation
 
 ### Network and identity evidence
 
-- Exact pilot hostname `cloud-ai-pilot.slipupclipz.com`. Both authoritative nameservers, `annalise.ns.cloudflare.com` and `ezra.ns.cloudflare.com`, returned NXDOMAIN. A second Google Public DNS check returned NXDOMAIN for A, AAAA, CNAME, TXT, MX and NS. These were read-only public DNS checks. The live mTLS launcher now pins that exact hostname and rejects other hosts before taking credentials.
-- Next dashboard action is creating the shortest available Cloudflare Access service token named `slipupclipz-cloud-ai-pilot-rehearsal`. Apply the exact-host **Service Auth** policy before publishing the TCP route. The separate Auth0 API, client grant and synthetic roster still require a verified dashboard configuration and a genuine browser sign-in. No dashboard or DNS changes were made.
+- Exact pilot hostname `<PILOT_WORKER_HOST>`. Both authoritative nameservers, `annalise.ns.cloudflare.com` and `ezra.ns.cloudflare.com`, returned NXDOMAIN. A second Google Public DNS check returned NXDOMAIN for A, AAAA, CNAME, TXT, MX and NS. These were read-only public DNS checks. The live mTLS launcher now pins that exact hostname and rejects other hosts before taking credentials.
+- Next dashboard action is creating the shortest available Cloudflare Access service token named `<PILOT_ACCESS_TOKEN_NAME>`. Apply the exact-host **Service Auth** policy before publishing the TCP route. The separate Auth0 API, client grant and synthetic roster still require a verified dashboard configuration and a genuine browser sign-in. No dashboard or DNS changes were made.
 
 ### Implementation and evidence
 
@@ -182,26 +182,26 @@ The operator configured both dashboards by hand. The management-API launchers ar
 ### Compared with the implementation
 | Item | Code expects | Reported | Result |
 |---|---|---|---|
-| Access app / host | Self-hosted, exact `cloud-ai-pilot.slipupclipz.com` | Same | OK. Confirm it is the **only** policy on the app (no default Allow) |
-| Policy | Service Auth, Include only the `slipupclipz-cloud-ai-pilot-rehearsal` token | Same | OK |
+| Access app / host | Self-hosted, exact `<PILOT_WORKER_HOST>` | Same | OK. Confirm it is the **only** policy on the app (no default Allow) |
+| Policy | Service Auth, Include only the `<PILOT_ACCESS_TOKEN_NAME>` token | Same | OK |
 | Route / DNS | `tcp://127.0.0.1:45485`, proxied CNAME to `<tunnel>.cfargotunnel.com` | Same, auto-created | OK |
 | Service token expiry | Short-lived | Nov 26, 2026 7:46 PM | **The live Access/mTLS test must finish before then**, or a new token is needed |
-| Auth0 API | `urn:slipupclipz:cloud-ai:pilot`, RS256, ≤900 s, scope `cloud-ai:generate` | Same | OK |
+| Auth0 API | `<PILOT_AUTH0_AUDIENCE>`, RS256, ≤900 s, scope `cloud-ai:generate` | Same | OK |
 | RBAC / permissions | The verifier needs **both** the `scope` and the `permissions` claim to contain `cloud-ai:generate` | RBAC on, Add Permissions on | OK |
 | Native app | Auth code + PKCE S256, callback `http://127.0.0.1:54322/auth/callback`, `azp` = Native client ID, no refresh token | Same, offline access off | OK |
-| DB connection name | Was hardcoded as `slipupclipz-cloud-ai-pilot` | `SlipUpClipz-Cloud-AI-Pilot` | **Mismatch, fixed in T-002** (Auth0 can't rename connections) |
+| DB connection name | Was hardcoded as `<PILOT_AUTH0_CONNECTION_LEGACY>` | `<PILOT_AUTH0_CONNECTION>` | **Mismatch, fixed in T-002** (Auth0 can't rename connections) |
 | Subjects | 1–2 subjects matching `auth0\|<id>`, pinned in private config | Two users created | **Pending:** read each user's `user_id` |
 | Email verification | Not checked by the verifier (access tokens carry no `email_verified`) | Unknown | Not a gate for synthetic users. Don't treat it as an identity proof |
 | Auto-created M2M test app | Not used. The verifier rejects `gty=client-credentials`, any `azp` other than the Native client, and `<id>@clients` subjects | Exists with a grant to the pilot API | **Revoke the grant** (see below) |
 
 ### T-002 (Codex through the bridge, reviewed by Claude)
-- Codex pinned the rehearsal launcher and script to the exact connection name `SlipUpClipz-Cloud-AI-Pilot`, keeping the strict equality check.
+- Codex pinned the rehearsal launcher and script to the exact connection name `<PILOT_AUTH0_CONNECTION>`, keeping the strict equality check.
 - Codex added test cases: a token with the scope but without the permission is rejected, as is a non-matching permissions array. (The verifier already required the permission.)
 - Inside Codex's sandbox both tests skipped, because `jose` couldn't be resolved there. Claude reran them with `CLOUD_AI_PILOT_DEPENDENCIES=%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\dependencies`: **2 passed, 0 failed, 0 skipped.**
 - Note for bridge tasks: `jose` lives only in that pilot dependencies folder, so set that variable for auth tests.
 
 ### Operator actions still required (dashboard and local only, no spending)
-1. **M2M test app.** In Auth0, open APIs → SlipUpClipz Cloud AI Pilot → Machine to Machine Applications and turn off authorization for the auto-created "(Test Application)". Deleting the app is optional; a revoked grant is enough and can be undone.
+1. **M2M test app.** In Auth0, open APIs → <PILOT_AUTH0_API_NAME> → Machine to Machine Applications and turn off authorization for the auto-created "(Test Application)". Deleting the app is optional; a revoked grant is enough and can be undone.
 2. **Subjects.** In User Management → Users, copy each test user's `user_id` (`auth0|…`). Enter them only at masked prompts, never in chat or files.
 3. **Native client ID.** It's public. Enter it at the rehearsal prompt.
 4. **Cloudflare.** Confirm the Access application has exactly one policy.
@@ -209,14 +209,14 @@ The operator configured both dashboards by hand. The management-API launchers ar
    ```
    powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tools/desktop-cloud-preview/Invoke-CloudAiPilotAuth0Rehearsal.ps1
    ```
-6. **Access/mTLS test.** Only with separate approval, because it activates the tunnel connector. Before the service token expires, run `Start-CloudAiPilotTunnel.ps1` and then `Invoke-CloudAiPilotMtlsRehearsal.ps1 -Hostname cloud-ai-pilot.slipupclipz.com`.
+6. **Access/mTLS test.** Only with separate approval, because it activates the tunnel connector. Before the service token expires, run `Start-CloudAiPilotTunnel.ps1` and then `Invoke-CloudAiPilotMtlsRehearsal.ps1 -Hostname <PILOT_WORKER_HOST>`.
 
 Still NO-GO: worker enrollment from Salad, the live Access/mTLS denial and pass test, real Auth0 sign-in, private hosted audio delivery, and independently verified Stop/retirement.
 
 ## Auth0 genuine sign-in checkpoint and bridge verification (2026-11-26)
 
 ### Auth0
-- The operator ran `Invoke-CloudAiPilotAuth0Rehearsal.ps1` for the first synthetic test user. The genuine Auth0 sign-in succeeded with **exit code 0** (operator report). This proves a real authorization-code + PKCE login on the dev tenant, the exact connection `SlipUpClipz-Cloud-AI-Pilot`, the pinned Native client, a matching subject in the ID token and access token, and the API scope and permission.
+- The operator ran `Invoke-CloudAiPilotAuth0Rehearsal.ps1` for the first synthetic test user. The genuine Auth0 sign-in succeeded with **exit code 0** (operator report). This proves a real authorization-code + PKCE login on the dev tenant, the exact connection `<PILOT_AUTH0_CONNECTION>`, the pinned Native client, a matching subject in the ID token and access token, and the API scope and permission.
 - The second user is still pending. Rerun the same launcher unchanged and enter the second `user_id` (Codex confirmed in T-005).
 
 ### Bridge verification (sanitized)
@@ -313,7 +313,7 @@ Order matters: each step answers the next step's open question for the least mon
   - Base blobs are hard-linked (the largest, 3.69 GB, shows 6 links), so the build took no extra disk. D: has 6.2 GB free.
   - Run locally, the entry point printed the capability line and `{"salad_identity": {"error": "imds_fetch_failed"}}` (expected off Salad) and exited with 78.
 - **Not verified:** the in-image Python version wasn't read directly. The code needs 3.8 or later, and the image's PyTorch/Qwen stack implies at least 3.9. The image hasn't run on Linux or Salad.
-- **Next (step 2, needs operator approval):** push this exact manifest to the private `ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f…` and pin it as `target.image` in the pilot configuration. Then create the stopped group and run the watchdog Stop/retirement rehearsal.
+- **Next (step 2, needs operator approval):** push this exact manifest to the private `<PILOT_IMAGE_REPOSITORY>@sha256:8f40c20f…` and pin it as `target.image` in the pilot configuration. Then create the stopped group and run the watchdog Stop/retirement rehearsal.
 
 ## Step 2 runbook — private image push and $0 stopped-group Stop/retirement rehearsal (prepared 2026-11-26, NOT authorized)
 
@@ -323,7 +323,7 @@ Order matters: each step answers the next step's open question for the least mon
 
 ### Tooling gaps (must exist before step 2 can run)
 Delegate these to Codex as **one** task, T-009, offline, with tests against local fakes only:
-1. **Digest-preserving push** `tools/gpu-smoke/push_oci_layout.py`. No push tool is installed (no skopeo, crane, oras or regctl), and `docker push` may recompress layers. Use the stdlib OCI distribution API: HEAD each blob, POST then PUT monolithic or chunked uploads, PUT the manifest by digest. Push only the manifest `sha256:8f40c20f…` from `salad-identity-probe-oci`, to `ghcr.io/fishsticksboi1/slipupclipz-salad-pilot`. Take the **write:packages** publisher credential from its existing DPAPI record through a masked prompt or DPAPI decryption in-process; never as an argument, environment variable or log line. Afterwards GET the manifest and require the identical digest.
+1. **Digest-preserving push** `tools/gpu-smoke/push_oci_layout.py`. No push tool is installed (no skopeo, crane, oras or regctl), and `docker push` may recompress layers. Use the stdlib OCI distribution API: HEAD each blob, POST then PUT monolithic or chunked uploads, PUT the manifest by digest. Push only the manifest `sha256:8f40c20f…` from `salad-identity-probe-oci`, to `<PILOT_IMAGE_REPOSITORY>`. Take the **write:packages** publisher credential from its existing DPAPI record through a masked prompt or DPAPI decryption in-process; never as an argument, environment variable or log line. Afterwards GET the manifest and require the identical digest.
 2. **Exact group create** `tools/desktop-cloud-preview/salad-pilot-group.cjs create|read`. Build exactly the shape `salad-shared.cjs` `matches()` accepts: one replica, RTX 3090 class `a5db5c50-…`, `priority: high`, `autostart_policy: false`, `restart_policy: never`, no networking, queue or autoscaling, `image_caching: true`, 4 vCPU / 16 GiB / 50 GiB, no environment variables, the full argv command `["/opt/qwen/venv/bin/python","-B","/opt/qwen/salad_host_preflight.py"]` (Salad's command replaces ENTRYPOINT), and `registry_authentication` with the **read:packages** reader credential only. Name `slipupclipz-cloud-desktop-<suffix>`. After create, require `read` to return `stopped` with zero instances, then run the full `matches()` check.
 3. **Watchdog rehearsal runner** `tools/desktop-cloud-preview/salad-watchdog-rehearsal.cjs`. A separate process holding the **dedicated watchdog Salad key** (DPAPI, its own record, never the controller key). Sequence: Stop (accept 202 only as an acknowledgement); require **two fresh reads**, at least 15 s apart, showing `stopped` and empty `/instances` with all four counts zero; DELETE; require GET to return 404 twice; then sign the `salad-retirement.cjs` Ed25519 receipt for the exact group UUID, name, image, lease and deadline, and verify it with the public key. A 202, empty inventory or HTTP error alone never counts as retirement.
 
@@ -367,12 +367,12 @@ If any tool fails while a group exists: Salad portal → Container Groups → ex
   - The window broke because `Start-Process` stripped the inner quotes from an inline `-Command`. Fixed with `tools/gpu-smoke/Invoke-PilotImagePush.ps1`, run with `-File` (0 parse errors).
   - The push itself failed: authentication with the existing publisher DPAPI record **succeeded**, but GHCR answers the upload POST with `Location: /v2/<repo>/blobs/upload/<session>` (singular), which the strict check (OCI spec form `/uploads/`) rejected before any data was sent. Fix: accept both forms on the same origin and repository; all other checks unchanged.
 - The push now prints sanitized stage lines and a fixed `reason=` on failure, never URLs, headers or credentials. Push tests: 8/8 OK. The diagnosis printed only the path *shape*, with the session ID masked.
-- **Result:** `PASS OCI_PUSH` for `ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f`. 18 of 21 blobs were already in the registry and were skipped; only the 3 new blobs were sent. The registry returned the identical manifest digest.
+- **Result:** `PASS OCI_PUSH` for `<PILOT_IMAGE_REPOSITORY>@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f`. 18 of 21 blobs were already in the registry and were skipped; only the 3 new blobs were sent. The registry returned the identical manifest digest.
 - **Privacy check:** an anonymous token request and an anonymous manifest GET both returned **401**. The saved **reader** DPAPI record (`read:packages`) returned **200** with the **identical digest**. Both credentials were the existing November 24 records; nothing was regenerated or displayed.
 - **Starting Salad credit:** $49.87 (operator). No Salad group exists yet. Next is step 2b, group creation, which waits for the operator's go-ahead.
 
 ## Step 2b/2c — stopped group created and retired by the independent watchdog: PASSED (2026-11-26)
-- **Create** (operator): `GROUP_ID d57c754b-cd56-4efc-94d7-15ab2f16df9f`, `PASS SALAD_PILOT_GROUP`. The group `slipupclipz-cloud-desktop-step2-eeee74` went from Preparing to **Stopped with 0 instances**, and the operator's Read also exited 0. The GHCR reader came from the saved `ghcr-salad-pilot-reader.dpapi` record.
+- **Create** (operator): `GROUP_ID <PILOT_GROUP_ID_11>`, `PASS SALAD_PILOT_GROUP`. The group `<PILOT_GROUP_NAME_2>` went from Preparing to **Stopped with 0 instances**, and the operator's Read also exited 0. The GHCR reader came from the saved `ghcr-salad-pilot-reader.dpapi` record.
 - **First Retire attempt:** `FAIL SALAD_WATCHDOG_REHEARSAL`, exit 1. The operator believes the watchdog key was pasted twice. The tool printed no reason at that point. A read-only check afterwards with the saved watchdog record showed the group **unchanged** (stopped, all counts 0, no instances, autostart off, exact image), which fits a failed authentication on the first GET with no changes made.
 - **Fixes:**
   - `salad-watchdog-rehearsal.cjs` now reports `stage=<fixed step> http=<status>` on failure, never keys, URLs or provider bodies.
@@ -394,7 +394,7 @@ If any tool fails while a group exists: Salad portal → Container Groups → ex
 **Branch `codex/cloud-ai-shared-lifecycle`.** Last development commit `df5333d6`; this record is the commit after it. Nothing pushed.
 
 ### Verified clean at shutdown
-- **Salad** `slipupclipz/default`, listed with the watchdog record: 3 groups, all **stopped** with every instance count 0. They're the pre-existing benchmark groups `slipupclipz-qwen06b-4090-ab-02`, `slipupclipz-qwen06b-4090-cache-batch-03` and `slipupclipz-qwen06b-4090-pilot-01`; none was created tonight. The step 2 group `d57c754b-cd56-4efc-94d7-15ab2f16df9f` is absent (404). No running GPU.
+- **Salad** `<PILOT_SALAD_TARGET>`, listed with the watchdog record: 3 groups, all **stopped** with every instance count 0. They're the pre-existing benchmark groups `<PILOT_GROUP_NAME_3>`, `<PILOT_GROUP_NAME_4>` and `<PILOT_GROUP_NAME_5>`; none was created tonight. The step 2 group `<PILOT_GROUP_ID_11>` is absent (404). No running GPU.
 - **Local:** no `cloudflared` process; no listeners on 45485/45486/45487/54322; no push or pilot processes; `.agents/locks.json` is empty; there's no `bridge.lock`. The running `codex*` processes belong to the Codex desktop app, not to bridge tasks.
 - **Uncommitted work preserved as is (Codex's):**
   - modified: `docs/CLOUD_AI_HOSTED_DESKTOP_REHEARSAL.md`, `tools/desktop-cloud-preview/tunnel-mtls-rehearsal.cjs`
@@ -405,8 +405,8 @@ If any tool fails while a group exists: Salad portal → Container Groups → ex
 |---|---|
 | Auth0 dev provisioning and genuine sign-in (user 1) | exit 0. User 2 is optional: rerun `Invoke-CloudAiPilotAuth0Rehearsal.ps1` |
 | Cloudflare Access service-auth and end-to-end mTLS | 4 PASS lines, exit 0. **The rehearsal service token expired Nov 26 at 7:46 PM**; a new short-lived token is needed for any later tunnel test |
-| Probe image built and pushed privately | `ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f`; anonymous 401, reader 200 with identical digest |
-| Step 2: stopped group created, watchdog retirement | Group `d57c754b…` retired; receipt verified; independent 404 |
+| Probe image built and pushed privately | `<PILOT_IMAGE_REPOSITORY>@sha256:8f40c20f24da67038c299e0894ba09d9e9d1f07e95f07c23c291cec4360fbc8f`; anonymous 401, reader 200 with identical digest |
+| Step 2: stopped group created, watchdog retirement | Group `<PILOT_GROUP_ID_11>` retired; receipt verified; independent 404 |
 
 ### Saved credential records (CurrentUser DPAPI, UTF-16LE, no entropy; values never displayed)
 - GHCR publisher (`write:packages`): `%LOCALAPPDATA%\SlipUpClipzDev\ghcr-salad-pilot-publisher.dpapi`. Used by `push_oci_layout.py --publisher-dpapi`.
@@ -460,7 +460,7 @@ At HEAD `dd3863db`: Codex's uncommitted files were preserved, `.agents/locks.jso
 ### Salad facts checked in the docs (and what is NOT documented)
 - **IMDS:** `GET http://169.254.169.254/v1/token` with header `Metadata: true` returns **JSON `{"jwt": "..."}`**. The JWKS is at `https://matrix-rest-api.salad.com/.well-known/workload-jwks.json`. **Not documented:** claim names, `alg`, audience, lifetime.
 - **Liveness probe failure reallocates the container to another node.** Startup failure probably does too (inferred). What `restart_policy: never` does when the container exits is **undocumented**. There is **no per-group runtime or billing cap**. Stop returns 202, and instances can take "up to several minutes" to stop; whether Stopping is billed isn't stated.
-- **Logs:** `POST /organizations/slipupclipz/log-entries` with `resource.labels.container_group_name/instance_id/machine_id`. JSON stdout lines arrive as `json_log`. Daily query limits exist (429), with no published numbers.
+- **Logs:** `POST /<PILOT_SALAD_ORGANIZATION_PATH>/log-entries` with `resource.labels.container_group_name/instance_id/machine_id`. JSON stdout lines arrive as `json_log`. Daily query limits exist (429), with no published numbers.
 
 ### Defect found and fixed: probe metadata response format
 The probe treated the IMDS response body as a bare JWT, so on Salad it would always have reported `invalid_token`. Fixed in `248af45f`: the probe now requires exactly the `{"jwt": <string>}` envelope. Probe tests: 13 OK. The probe image was rebuilt locally and reproducibly as **v2 `sha256:e3d2fc21f227ab0d0deb099e46e08daa723313c21a0fe12f28906af076d82cb0`** (new layer 4,162 bytes). **v2 isn't pushed yet; pushing it is part of the approval below.** The v1 image (`8f40c20f...`) stays in GHCR, unused.
@@ -494,7 +494,7 @@ The probe treated the IMDS response body as a bare JWT, so on Salad it would alw
 - Not related to this work: 13 `gpu-smoke` RunPod/worker tests error on this machine's Python 3.10 (`hashlib.file_digest` needs 3.11), in files unchanged since `a4c78cf4`.
 
 ### Prepared locally (Prepare phase; no live resources)
-`%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step3\` holds `params.json` (group `slipupclipz-cloud-desktop-step3-d1380d`, lease `96562f33-a0df-44cd-a249-0886c9a509c7`) and a fresh Ed25519 rehearsal key pair. The private key must be deleted after the run.
+`%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step3\` holds `params.json` (group `<PILOT_GROUP_NAME_6>`, lease `<PILOT_LEASE_ID_12>`) and a fresh Ed25519 rehearsal key pair. The private key must be deleted after the run.
 
 ### Remaining assumptions, to be settled by the run
 1. The IMDS JWT is ES256 (Salad's JWKS holds P-256 keys) and carries organization, project, group and machine claims. `salad-identity.cjs` `ASSUMED_CONTRACT` and the probe's allowlist will be corrected from the evidence.
@@ -516,7 +516,7 @@ One RTX 3090 High replica, `MAX_MINUTES=10`. Billed time is Running only; downlo
 3. **Create (stopped):** `... -Phase Create`. Enter the **management** key. Expect `GROUP_ID <uuid>` and `PASS SALAD_PILOT_GROUP`; the ID is saved to `step3\group-id.txt`. Wait until the portal shows **Stopped, 0 instances**.
 4. **Run:** `... -Phase Run -MaxMinutes 10`. Expect `GUARD armed pid=...`, then `PHASE ...` lines, `CAPTURED capability`, `CAPTURED identity`, `PHASE stopping/stopped`, `PASS SALAD_STEP3_PROBE`, `GUARD disarmed`.
    - **Failure conditions:** any `FAIL SALAD_STEP3 stage=...`, `STOP_NOT_CONFIRMED`, `MANUAL FALLBACK`, or a reason other than captured (deadline, reallocation, multiple-instances, group-failed, profile-drift). The tool retires the group in every case. **Never rerun Start automatically.**
-5. **Emergency, at any time:** `... -Phase Emergency`. Or in the portal: Container Groups → `slipupclipz-cloud-desktop-step3-d1380d` → **Stop**, wait for 0 instances, then **Delete**.
+5. **Emergency, at any time:** `... -Phase Emergency`. Or in the portal: Container Groups → `<PILOT_GROUP_NAME_6>` → **Stop**, wait for 0 instances, then **Delete**.
 6. **Cleanup:** confirm the group is gone in the portal and the balance is roughly unchanged. Claude verifies the 404 independently, checks `step3\run\receipt.json` and `evidence.json`, and deletes `retirement-private.pem`.
 
 ### Approval needed next
@@ -527,7 +527,7 @@ One combined go-ahead for: (a) **pushing v2** to the private GHCR package; (b) *
 ### What ran
 - **Quote** (read-only, watchdog key): RTX 3090 (24 GB) High **$0.200/h**. Groups before the run: only the three older stopped benchmark groups.
 - **Push v2** (`sha256:e3d2fc21...`) with the saved publisher record: `PASS OCI_PUSH`. Only the new layer, config and manifest were sent.
-- **Create** with the saved **management** record (new `--management-dpapi`, commit `68561f27`): group `slipupclipz-cloud-desktop-step3-d1380d`, ID `a6cf2d98-2683-49ac-a498-0c1ec6d5b99f`. The immediate verify failed only because the group was still `pending` (`pending_change=true`); a field-name-only diff showed every configuration field matched. After about 1 min it settled at stopped with `pending_change=false`, and `read --profile step3` printed `PASS SALAD_PILOT_GROUP`.
+- **Create** with the saved **management** record (new `--management-dpapi`, commit `68561f27`): group `<PILOT_GROUP_NAME_6>`, ID `<PILOT_GROUP_ID_13>`. The immediate verify failed only because the group was still `pending` (`pending_change=true`); a field-name-only diff showed every configuration field matched. After about 1 min it settled at stopped with `pending_change=false`, and `read --profile step3` printed `PASS SALAD_PILOT_GROUP`.
 - **Run:** `Invoke-SaladStep3.ps1 -Phase Run -MaxMinutes 10`. The guard was armed first (pid 28184), then the supervisor started the group once.
 
 ### Evidence (`step3-run1\run\evidence.json`, sanitized)
@@ -548,13 +548,13 @@ One combined go-ahead for: (a) **pushing v2** to the private GHCR package; (b) *
 - **Probe v3** was rebuilt locally and reproducibly: **`sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9`** (new layer 4,356 bytes). It's pinned in the `step3` profile and the push allowlist. **Not pushed.**
 
 ### Prepared for run 2 (local only)
-Run 1's artifacts were moved, not deleted, to `cloud-ai-pilot-control\step3-run1\`. Fresh `step3\params.json`: group **`slipupclipz-cloud-desktop-step3-3e0c57`**, lease `e3a13b43-b1a1-4e2d-9240-6e19329f1141`, new Ed25519 rehearsal key pair.
+Run 1's artifacts were moved, not deleted, to `cloud-ai-pilot-control\step3-run1\`. Fresh `step3\params.json`: group **`<PILOT_GROUP_NAME_7>`**, lease `<PILOT_LEASE_ID_14>`, new Ed25519 rehearsal key pair.
 
 ### Next exact action (needs operator approval)
 Run 2 = push v3, create the stopped group, one `-Phase Run -MaxMinutes 12`. That's 12 rather than 10, because the image download took about 7 min and ate into the 10-minute window; download time isn't billed. Expected cost ≈ $0.002-0.02; worst case about $0.10. It answers *why* IMDS failed (HTTP status or network-error class) and, if the token is obtainable, its claims, so `ASSUMED_CONTRACT` can be corrected.
 
 ## Step 3 run 2 — ended by an accidental operator emergency stop (2026-11-26)
-- **Setup:** pushed v3 (`ca770035...`): `PASS OCI_PUSH`. Created group `slipupclipz-cloud-desktop-step3-3e0c57`, ID `94ffe12e-159d-44b8-9fa9-240ac8c08ac7`; it settled stopped and printed `PASS SALAD_PILOT_GROUP`.
+- **Setup:** pushed v3 (`ca770035...`): `PASS OCI_PUSH`. Created group `<PILOT_GROUP_NAME_7>`, ID `<PILOT_GROUP_ID_15>`; it settled stopped and printed `PASS SALAD_PILOT_GROUP`.
 - **Run (`-MaxMinutes 12`):** the guard was armed (pid 19596) and the supervisor started the group once. Salad events: Started 19:17:42Z, Instance Allocated 19:17:46Z, Downloading 19:17:50Z, **Stopped 19:19:19Z**.
 - **Cause:** the operator accidentally clicked the app's Run button on the emergency-fallback code block in Claude's message, starting `Invoke-SaladStep3.ps1 -Phase Emergency` (pid 32836). It stopped and deleted the group during the image download. Its receipt `step3\emergency\receipt.json` **verifies** (1 Stop attempt, stopped and empty twice, deleted). The supervisor then failed closed: `FAIL SALAD_STEP3 stage=stop http=404` plus the manual fallback, with no Stop or Delete of its own.
 - **After the run:** group 404; the project lists only the three older stopped groups; the run 2 guard was stopped after checking its command line and confirmed gone. The instance **never reached Running**, so the **cost is about $0** (download isn't billed).
@@ -562,7 +562,7 @@ Run 2 = push v3, create the stopped group, one `-Phase Run -MaxMinutes 12`. That
 - **No probe evidence from run 2.** The v3 diagnosis of the IMDS failure is still pending. **Next:** run 3 with the same v3 image needs fresh `step3` params (move `step3` to `step3-run2` first) and **operator approval**.
 
 ## Step 3 run 3 — PASS; IMDS token endpoint returns HTTP 500 (2026-11-26)
-- **Group** `slipupclipz-cloud-desktop-step3-de4905`, ID `75ae6bcb-7764-4012-86a1-4b7533a28937`, created from the saved DPAPI records: `PASS SALAD_PILOT_GROUP` after the usual brief pending state. Image v3 `ca770035...`.
+- **Group** `<PILOT_GROUP_NAME_8>`, ID `<PILOT_GROUP_ID_16>`, created from the saved DPAPI records: `PASS SALAD_PILOT_GROUP` after the usual brief pending state. Image v3 `ca770035...`.
 - **Run** `-MaxMinutes 12`: guard armed (pid 16040), then `CAPTURED identity`, `CAPTURED capability`, `PASS SALAD_STEP3_PROBE`, then **`GUARD disarmed (supervisor passed)`**. That confirms the launcher fix from run 1. Exit 0.
 - **Evidence** (`step3\run\evidence.json`): reason `captured`; first Running 19:32:26Z, ended 19:32:56Z (about **30 s Running**, ≈ $0.002); 1 Stop attempt; elapsed 625 s, mostly the image download, which isn't billed.
   - **Identity:** `imds_fetch_failed_http_500`. The IMDS endpoint is **reachable**, and `GET /v1/token` with `Metadata: true` returns a **server error**. It isn't a network block (that would show as refused, timeout or an OS errno), and it isn't a missing or forbidden header (403/404).
@@ -575,7 +575,7 @@ Run 2 = push v3, create the stopped group, one `-Phase Run -MaxMinutes 12`. That
 3. **Identity:** Salad's workload-identity token endpoint currently answers **500** in our containers, so IMDS-based worker enrollment **cannot work today**. The claim contract (`ASSUMED_CONTRACT`) is still unverified.
 
 ### Next exact action (needs operator decision; no further GPU runs planned)
-- Ask Josh: *"Inside our container, `GET http://169.254.169.254/v1/token` with `Metadata: true` returns HTTP 500 (two clean runs, RTX 3090 High, org `slipupclipz`). Is workload identity enabled for our organization, or does it need a setting or feature flag? What claims, `alg`, audience and lifetime does it issue? Is cgroup v2 delegation available in any configuration?"*
+- Ask Josh: *"Inside our container, `GET http://169.254.169.254/v1/token` with `Metadata: true` returns HTTP 500 (two clean runs, RTX 3090 High, org `<PILOT_SALAD_ORGANIZATION>`). Is workload identity enabled for our organization, or does it need a setting or feature flag? What claims, `alg`, audience and lifetime does it issue? Is cgroup v2 delegation available in any configuration?"*
 - Fallback if Salad can't provide identity: an operator-approved, one-time, short-lived enrollment secret delivered at Start through Salad's environment variables. That's weaker, because the secret is visible to the provider and to anyone with project access. It's an architecture decision for the owner.
 - Billed this session: about $0.004 in total across runs 1 and 3 (run 2 never reached Running). Confirm against the portal balance (start $49.87).
 
@@ -630,7 +630,7 @@ The building blocks are done, but the **control-host composition** for a live ru
 1. A `step4` group profile: v4 image; command `/bin/sh -c "/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py; exec sleep 900"`; and the **pinned env names** `SLIPUP_PILOT_LEASE`, `SLIPUP_PILOT_CA_PEM`, `SLIPUP_PILOT_STARTUP_DEADLINE_MS`, `SLIPUP_PILOT_ENROLL_HOST`, `SLIPUP_PILOT_WORKER_HOST`, `TUNNEL_SERVICE_TOKEN_ID`, `TUNNEL_SERVICE_TOKEN_SECRET`. `matchesLogPilot` currently requires env == `{SLIPUP_PILOT_LEASE}`; it must compare the others exactly, with secret values by hash and never logged.
 2. A control-host launcher phase that starts, on loopback, the disposable/pilot PostgreSQL (migrations through 011 and roles), the worker mTLS listener (existing 45485) **and** the enrollment listener (new port, e.g. 45489), using the pilot CA whose server certificate carries SAN `IP:127.0.0.1`. Then it runs the step 3 supervisor in `log-attested-synthetic` mode with the operator prompt.
 3. **Operator dashboard work at rehearsal time:**
-   - Create a **second Access-protected TCP route** to `127.0.0.1:<enroll port>` (new hostname, e.g. `cloud-ai-pilot-enroll.slipupclipz.com`) under the same Service Auth policy.
+   - Create a **second Access-protected TCP route** to `127.0.0.1:<enroll port>` (new hostname, e.g. `<PILOT_ENROLL_HOST>`) under the same Service Auth policy.
    - Create a **fresh short-lived Access service token**; the earlier rehearsal token expired.
    - Start the Windows connector.
 
@@ -679,11 +679,11 @@ The building blocks are done, but the **control-host composition** for a live ru
 ## Step 4 live rehearsal, attempt 1: retired before Start (2026-11-26)
 
 - **Pre-run fixes (Claude):** `35d0e419` widened the startup and run windows (startup up to 18 min, supervisor up to 22 min) to cover the 7–10 minute image download. The step 4 launcher's `Get-Acl` was replaced with .NET. `5829c897` made Create read the saved `salad-pilot-api-key.dpapi` record (`--management-dpapi`), so only the two Access token values are typed.
-- **Setup:** image v4 `87da91fe...` pushed (`PASS OCI_PUSH`). A private 7-day pilot CA and server certificate are in `step4-tls`. The owner added the enrollment TCP route `cloud-ai-pilot-enroll.slipupclipz.com` → `127.0.0.1:45489` to the same Access app and minted a fresh service token.
+- **Setup:** image v4 `87da91fe...` pushed (`PASS OCI_PUSH`). A private 7-day pilot CA and server certificate are in `step4-tls`. The owner added the enrollment TCP route `<PILOT_ENROLL_HOST>` → `127.0.0.1:45489` to the same Access app and minted a fresh service token.
 - **Access check without credentials (Claude, before and after the connector started):** both hostnames returned **403** with no credentials and **401** with a fake service token.
 - **Run:**
   - `PASS SALAD_STEP4_PREPARE` (16 min startup window).
-  - Create: group `slipupclipz-cloud-desktop-synthetic-step4-*`, ID `86e6c7d9-987b-47b6-8b28-ee14f17da696`. A read-only diagnosis showed all 7 env names present and every non-secret value identical.
+  - Create: group `slipupclipz-cloud-desktop-synthetic-step4-*`, ID `<PILOT_GROUP_ID_17>`. A read-only diagnosis showed all 7 env names present and every non-secret value identical.
   - The group stayed **`pending` (`pending_change=true`) for about 10 min** (~15:33 → 15:43), against about 1 min in step 3. This was the first use of the v4 digest, so Salad was probably validating the image. By the time the group reached `stopped` with every field matched, only about 5 min of startup window remained.
 - **Decision:** **Start was never issued, so nothing was billed.** The emergency phase stopped and deleted the group. Output: `RETIRED_WITHOUT_RECEIPT … deleted and absent twice; revocation unconfirmed`. Revocation could not be confirmed because the control host was not running and no enrollment occurred, so no certificate or generation was issued. Claude independently confirmed the **group 404**; only the three older stopped groups remain.
 - **Observations:**
@@ -701,7 +701,7 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Correction: the check script's "Access cookie required" criterion was wrong, because Access issues no `CF_Authorization` cookie to service tokens.
 - **Run:**
   - Prepare: `PASS SALAD_STEP4_PREPARE`.
-  - Create: group `slipupclipz-cloud-desktop-synthetic-step4-9d11f1`, ID `0220de07-5463-4675-aaf5-1afd0ab3c3a0`. It was already `stopped` with every field and env value matched about 12 s after Create; the v4 digest was already validated.
+  - Create: group `<PILOT_GROUP_NAME_9>`, ID `<PILOT_GROUP_ID_18>`. It was already `stopped` with every field and env value matched about 12 s after Create; the v4 digest was already validated.
 - **Timeline (from `evidence.json`):**
   - Start at 16:06:09.
   - An instance appeared at 16:07:41 and stayed in **`deploying` (image download) through 16:18:26**.
@@ -878,7 +878,7 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Connector started at 17:50 in a labeled window.
   - Fresh Access token: `PASS ACCESS_TOKEN_BOTH_HOSTNAMES` (502 with it, 403 without).
   - Prepare: 17:52:49.
-  - Create: group `slipupclipz-cloud-desktop-synthetic-step4-b74077` was **stopped and matched about 24 s after Create**.
+  - Create: group `<PILOT_GROUP_NAME_10>` was **stopped and matched about 24 s after Create**.
 - **Run.** This is the first time the full live path got this far:
   - `GUARD armed`, both prompts, `PASS SALAD_STEP4_CONTROL_HOST_READY`, `PHASE stopped`.
   - Start at 17:55:46; `deploying` twice; **`running` at 17:56:17, 31 s after Start**.
@@ -962,7 +962,7 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Claude stopped the expiring 17:50 connector; a fresh one ran from 18:31.
   - Token check with the rotated secret: `PASS` (502 with the token, 403 without).
   - Prepare: 18:34:38.
-  - Create: group `slipupclipz-cloud-desktop-synthetic-step4-0bc64d`, stopped and matched about 16 s after Create.
+  - Create: group `<PILOT_GROUP_NAME_11>`, stopped and matched about 16 s after Create.
 - **Run:**
   - Start at 18:37:00; running at 18:37:32.
   - `ENROLLMENT_APPROVAL` with the new detail lines and "**approval time available: 120 s (until 18:40:17)**".
@@ -1059,7 +1059,7 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Start at 19:52:35; running at 19:53:53. The prompt opened about 19:54:38 and the operator approved at about 19:55:16.
   - Inventory polls every 15 s showed the same single running instance until 20:05:33.
   - Then `ALERT ATTESTATION_COMPROMISED`, `FAIL SALAD_STEP4 stage=attestation-drift`, Stop, delete; retired 20:05:58.
-- **Worker log** (Salad; the same instance a2d6cec8 and machine 7d9fe4e9 on every line):
+- **Worker log** (Salad; the same instance <PILOT_INSTANCE_ID>and machine <PILOT_MACHINE_ID>on every line):
   - 19:53:45 `forwarders_ready` and the fingerprint.
   - **19:54:14 `challenge_retry phase=tls outcome=timeout consecutive=1`**: the slim v2 retry absorbed a blip that would have ended attempt 5.
   - **19:55:19 `enrollment_failed code=enrollment_response_invalid`**.
@@ -1139,7 +1139,7 @@ The building blocks are done, but the **control-host composition** for a live ru
   - The operator approval succeeded.
   - The supervisor ended with `reason=credential-expired` (natural expiry of the 540 s credential); stopped 22:46:32; retired 22:46:53.
   - Printed `PASS SALAD_STEP4_LOG_ATTESTED_SYNTHETIC`, `GUARD disarmed`, `Run exit=0`.
-- **Independent verification (Claude, from the worker's own Salad log lines; the same instance `ae3e2830…` and machine `c9f6eabf…` on every line):**
+- **Independent verification (Claude, from the worker's own Salad log lines; the same instance `<PILOT_ID>` and machine `<PILOT_ID>` on every line):**
   - 22:35:33 `forwarders_ready` and the fingerprint.
   - **22:37:15 `{"rehearsal":"enrolled"}`**: the worker received the issued certificate and validated generation, expiry (within its 600 s bound) and PEMs.
   - **22:37:16 `{"rehearsal":"mtls_accepted","tls":"TLSv1.3"}`**: a completed mutual-TLS handshake through the Cloudflare tunnel to the worker listener, which requires a verified client certificate.
@@ -1263,11 +1263,11 @@ The building blocks are done, but the **control-host composition** for a live ru
 - **Pre-checks:**
   - Connector and fresh Access token: PASS.
   - Prepare: 00:13:28 (admission until 00:43:28).
-  - **Create:** the group `…step5-1131d2` was created on Salad, but the CLI exited without printing `GROUP_ID`. The error happened between the POST and the follow-up GET, most likely the 10 s request timeout on a slow create; deferred per the owner. Claude recorded the UUID (`554d9e83…`) from an exact-name Salad read.
+  - **Create:** the group `<PILOT_GROUP_NAME>` was created on Salad, but the CLI exited without printing `GROUP_ID`. The error happened between the POST and the follow-up GET, most likely the 10 s request timeout on a slow create; deferred per the owner. Claude recorded the UUID (`<PILOT_GROUP_ID>`) from an exact-name Salad read.
   - First-digest **pending lasted about 13 min** (to 00:26:55).
   - Claude ran a full read-only configuration check before Start: exact group, stopped/0, v5 image, the `--step5` command, probes (deep-equal), RTX 3090, resources, and all 7 env names with the non-secret values equal. All passed.
   - The connector was restarted at 00:30 to outlast H.
-- **Timeline** (worker Salad logs + supervisor evidence; same instance `b9a388f2…` and machine `c76ffa92…` throughout):
+- **Timeline** (worker Salad logs + supervisor evidence; same instance `<PILOT_ID>` and machine `<PILOT_ID>` throughout):
 
   | Time | Event |
   |---|---|
@@ -1321,7 +1321,7 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Prepare: 01:05:32 (admission until 01:35:32).
   - **Create printed `GROUP_ID` this time**; the group was stopped about 30 s after Create (v5 already validated).
   - Claude's full configuration check passed before Start.
-- **Timeline** (evidence + worker Salad logs; instance `34637ca4…`, machine `dee84a34…`):
+- **Timeline** (evidence + worker Salad logs; instance `<PILOT_ID>`, machine `<PILOT_ID>`):
 
   | Time | Event |
   |---|---|
@@ -1370,7 +1370,7 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Prepare: 01:42:45.
   - Create printed `GROUP_ID`; stopped at 01:43:17.
   - Claude's full configuration check passed.
-- **Timeline** (evidence + worker Salad logs; instance `a55e497f…`, machine `c64f8449…` throughout):
+- **Timeline** (evidence + worker Salad logs; instance `<PILOT_INSTANCE_ID>`, machine `<PILOT_MACHINE_ID>` throughout):
 
   | Time | Event |
   |---|---|
@@ -1444,7 +1444,7 @@ The building blocks are done, but the **control-host composition** for a live ru
 
 - **State check:** no `cloudflared`, no pilot, guard, supervisor or rehearsal processes, no `step4`/`step5` state directories, and no `NODE_OPTIONS`. Salad has only the three older stopped groups (0 instances).
 - **Inputs:**
-  - the attempt 3 **raw Salad records**, re-fetched and saved with the fingerprint redacted: `agent-inbox/claude/step5-attempt3-raw-items.json`;
+  - the private attempt 3 Salad records used to diagnose the failure: `agent-inbox/claude/step5-attempt3-raw-items.json`;
   - the archived evidence: binding instance and machine, and D;
   - the repo's unmodified `processExit`, loaded with an export shim.
 - **Timing facts** (node clock N, collector clock C):
@@ -1518,7 +1518,7 @@ The building blocks are done, but the **control-host composition** for a live ru
   - Claude's full configuration check passed 15:20:02;
   - Run 15:20:12;
   - operator approval within the 120 s window.
-- **Timeline** (supervisor evidence + worker Salad logs; instance `a7a60730…`, machine `766c8305…` throughout):
+- **Timeline** (supervisor evidence + worker Salad logs; instance `<PILOT_ID>`, machine `<PILOT_ID>` throughout):
 
   | Time | Event |
   |---|---|
@@ -1653,7 +1653,7 @@ The building blocks are done, but the **control-host composition** for a live ru
 
 ## Step 6 live attempt 1 and fixes — `47886fd8` (2026-11-28)
 
-- **Attempt 1 (owner-approved, ~$0):** Prepare 21:52:56 → desktop preview stayed hidden (Electron spawned with `windowsHide:true`; worked around via ShowWindow) → click 22:06:27 → Create POST timed out at 10 s but Salad created group `4f50c78e-3a4b-4019-b3e3-6bc3b99ba3de` (stopped, 0 instances); no GROUP_ID, so no emergency-stop. No GPU start, no DB/ledger started, no credit reserved.
+- **Attempt 1 (owner-approved, ~$0):** Prepare 21:52:56 → desktop preview stayed hidden (Electron spawned with `windowsHide:true`; worked around via ShowWindow) → click 22:06:27 → Create POST timed out at 10 s but Salad created group `<PILOT_GROUP_ID_19>` (stopped, 0 instances); no GROUP_ID, so no emergency-stop. No GPU start, no DB/ledger started, no credit reserved.
 - **Cleanup (Claude, owner-approved):** emergency-stop deleted the group (Salad GET 404; three older groups untouched; `revocation-unconfirmed` expected because no worker credential existed). Connector stopped, no listeners on 45485–45487, empty connector yml removed, retirement private key deleted, state archived to `step6-attempt1-create-timeout/`. Owner to revoke the attempt-1 Access secret.
 - **Fixes (Codex; Claude reviewed + one correction round):** single Create POST with exact-name recovery and full verification; 409 accepted only for a group created inside this lease; fixed-enum failure reasons; cleanup-only lookup polls 90 s and ALERTs if absent; Step 5/6 launchers emergency-stop any found ID; live Step 6 preview uses `windowsHide:false`.
 - **Claude verification:** `npm run test:cloud` **375/375, 0 skipped**; packaged smoke **PASS**; `tsc -b` clean.
@@ -1661,7 +1661,7 @@ The building blocks are done, but the **control-host composition** for a live ru
 
 ## Step 6 live attempt 2 and pending-state fix — `d209685b` (2026-11-28)
 
-- **Attempt 2 (owner-approved, $0):** connector 22:30:37, new Access token PASS, Prepare 22:31:16. The desktop preview appeared on its own (`windowsHide` fix confirmed live). Create POST returned 201; verification then failed with `verify_failed` for group `3afa2297-84ed-45c4-b04e-d58d75264f84`. GROUP_ID was emitted, so emergency-stop ran automatically: STOP 400 (group `pending`), then stopped, deleted, 404 twice. No instance ran and no ledger/credit existed. Three older groups untouched.
+- **Attempt 2 (owner-approved, $0):** connector 22:30:37, new Access token PASS, Prepare 22:31:16. The desktop preview appeared on its own (`windowsHide` fix confirmed live). Create POST returned 201; verification then failed with `verify_failed` for group `<PILOT_GROUP_ID_20>`. GROUP_ID was emitted, so emergency-stop ran automatically: STOP 400 (group `pending`), then stopped, deleted, 404 twice. No instance ran and no ledger/credit existed. Three older groups untouched.
 - **Cause (leading, unproven):** Salad's transient post-create `pending` state; `emptyStopped` (`salad-shared.cjs:28`) requires literal `stopped`. The old code collapsed sub-reasons, so the exact branch was not logged.
 - **Cleanup (Claude, owner-approved):** connector stopped (no listeners), pilot windows closed, retirement private key deleted, archived to `step6-attempt2-verify-pending/`.
 - **Fix (Codex; Claude reviewed):** bounded read-only settle poll while `pending` (2.5 s, ≤60 s, ending ≥20 s before admissionExpiresAt), then unchanged config + `stopped` + zero-instance checks; pending never authorizes Start; sub-reasons `verify_exact/config/not_stopped/inventory`; fixed ALERTs on cleanup failure; emergency STOP 400 on pending/stopped defers the portal fallback to retirement checks.
@@ -1683,7 +1683,7 @@ The building blocks are done, but the **control-host composition** for a live ru
   - WAV (fetched read-only via the authenticated loopback endpoint): 76,844 bytes, RIFF, SHA-256 `7764769173c417f8fb3d45c8098ee9bb3f835e2033c41792da7247fb60c17405` = settlement receipt `5c4642b6…` (1.6 s audio).
   - Ledger (read-only, before teardown): job `214d06c3…` `succeeded`; entries `reserve:214d06c3…` 1 and `settle:214d06c3…` capture 1; account balance 0, held 0.
   - Supervisor evidence: reason `verified-result`, no drift cause, 1 stop attempt; transcript has no ALERT or REVOCATION_UNCONFIRMED.
-  - Cleanup: group `d1edab1a-5577-44a8-a5ac-2da7ab5851fc` → 404, only the three older groups remain; disposable PostgreSQL stopped and removed; session file and receipt-recovery descriptor removed; connector `ready` throughout, then stopped (no listeners); no `retirement-private.pem` remains.
+  - Cleanup: group `<PILOT_GROUP_ID_21>` → 404, only the three older groups remain; disposable PostgreSQL stopped and removed; session file and receipt-recovery descriptor removed; connector `ready` throughout, then stopped (no listeners); no `retirement-private.pem` remains.
 - **Cost:** ≈ 2 min running ≈ $0.007. Step 6 live total (attempts 1–4) ≈ $0.012.
 - **Evidence:** `%LOCALAPPDATA%\SlipUpClipzDev\cloud-ai-pilot-control\step6-attempt4-SUCCESS\` (transcript, run evidence/receipt, enrollment timing, settlement receipt, verified WAV, connector logs/heartbeat/observer).
 - **Attempt-3 conclusion:** live `/complete` takes ~1.3 s, so the attempt-3 timeout was most likely tunnel loss (connector and window vanished; launcher killed before its cleanup ran — its connector yml was left behind).

@@ -1,6 +1,7 @@
-param([string]$Hostname = 'cloud-ai-pilot.slipupclipz.com', [switch]$Check)
+param([string]$Hostname, [switch]$Check)
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/pilot-config.ps1"
 $secureId = $secureSecret = $null
 $exitCode = 1
 $interactive = $Host.Name -eq 'ConsoleHost' -and -not [Console]::IsInputRedirected
@@ -36,8 +37,10 @@ try {
         & node $runner --check
         $exitCode = $LASTEXITCODE
     } else {
+        $expectedHost = Get-CloudAiPilotSetting 'workerHost'
+        if (!$Hostname) { $Hostname = $expectedHost }
         $listeners = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-        if ($Hostname -cne 'cloud-ai-pilot.slipupclipz.com' -or -not $interactive -or
+        if ($Hostname -cne $expectedHost -or -not $interactive -or
             $listeners.Port -contains 45485 -or $listeners.Port -contains 45487) {
             throw 'exact pilot hostname or local probe ports unavailable'
         }

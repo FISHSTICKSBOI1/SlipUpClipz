@@ -11,9 +11,9 @@ const workerId = '00000000-0000-4000-8000-000000000003'
 const gpuClass = 'a5db5c50-cbcb-4596-ae80-6a0c8090d80f'
 const probe = { exec: { command: ['/fixture-probe'] }, period_seconds: 15 }
 const target = {
-  organization: 'slipupclipz', project: 'default', group: 'slipupclipz-cloud-desktop-test', id: groupId,
+  organization: 'pilot-org', project: 'pilot-project', group: 'slipupclipz-cloud-desktop-test', id: groupId,
   gpuClass, priority: 'high', hourlyMicros: 200_000, command: ['/synthetic-worker'],
-  image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + 'a'.repeat(64),
+  image: 'ghcr.io/pilot-fixture/worker@sha256:' + 'a'.repeat(64),
   startup_probe: probe, readiness_probe: probe, liveness_probe: probe,
 }
 const binding = { leaseId, gpuClass, priority: 'high', hourlyMicros: 200_000, deadline: 5_400_000 }
@@ -45,7 +45,7 @@ function fixture() {
       supervisionIsCurrent: () => state.armed,
     },
     async send(url, options) {
-      const path = 'https://api.salad.com/api/public/organizations/slipupclipz/projects/default/containers/' + target.group
+      const path = 'https://api.salad.com/api/public/organizations/pilot-org/projects/pilot-project/containers/' + target.group
       const suffix = url.slice(path.length)
       assert.equal(url, path + suffix)
       assert.equal(options.redirect, 'error')

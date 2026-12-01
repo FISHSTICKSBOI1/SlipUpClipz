@@ -1,5 +1,6 @@
 'use strict'
 
+const { pilotSetting, pilotImage } = require('../pilot-config.cjs')
 const { createHash, X509Certificate } = require('node:crypto')
 const { createInterface } = require('node:readline/promises')
 const { isDeepStrictEqual } = require('node:util')
@@ -15,10 +16,10 @@ const completenessMs = 30_000
 const invalid = () => Error('log_attestation_denied')
 // Step 4 runs slim v3 (enrollment layer from repo: retry, check codes, 540 s ceiling client), derived by derive_salad_enrollment_slim_oci.py from v4
 // (sha256:87da91fe..., kept as the full AI image). Live attempt 2 hit the startup deadline while the 7.5 GB v4 pulled.
-const step4Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:60b531002fb6f860a72dd1be9aef7160d727e2de9a8c2bbedbe4120bb2c41372'
+const step4Image = () => pilotImage('sha256:60b531002fb6f860a72dd1be9aef7160d727e2de9a8c2bbedbe4120bb2c41372')
 // Step 5 image v5: all 20 v4 layers + one top layer of repo modules (derive_salad_step5_oci.py).
 const STEP5_IMAGE_DIGEST = '7f9cb21c7549135ed83423fde12dc2b8a21d89a9616ed335b4bf55c999e68fd5'
-const step5Image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + STEP5_IMAGE_DIGEST
+const step5Image = () => pilotImage('sha256:' + STEP5_IMAGE_DIGEST)
 const runningAnchorMode = 'running-anchor'
 const step5Windows = Object.freeze({
   admissionMs: 30 * 60_000, hardCeilingMs: 35 * 60_000, attestationMs: 5 * 60_000,
@@ -87,8 +88,8 @@ function matchesLogPilot(record, target, leaseId) {
     ['startup_probe', 'readiness_probe', 'liveness_probe'].every(name => target[name]?.exec?.command?.length) &&
     (target.profile === 'step5'
       ? target.windowMode === runningAnchorMode && matchesStep4Environment(env, target, leaseId)
-      : target.profile === 'step4' || target.image === step4Image
-      ? target.image === step4Image && matchesStep4Environment(env, target, leaseId) :
+      : target.profile === 'step4' || target.image === step4Image()
+      ? target.image === step4Image() && matchesStep4Environment(env, target, leaseId) :
       isDeepStrictEqual(env, { SLIPUP_PILOT_LEASE: leaseId })) &&
     matchesSaladGroup({ ...record, container: { ...record.container, environment_variables: {} } }, target)
 }
@@ -117,7 +118,7 @@ function createLogObservation({ group, leaseId, start, startupDeadline, monotoni
     const events = new Map()
     for (const item of items) {
       const labels = item?.resource?.labels
-      if (item?.resource?.type !== 'container' || labels?.project_name !== 'default' ||
+      if (item?.resource?.type !== 'container' || labels?.project_name !== pilotSetting('saladProject') ||
           labels.container_group_name !== group) continue
       const payload = item.json_log
       if ([item.text_log, payload].some(textAttestation)) throw invalid()
@@ -158,14 +159,14 @@ async function readLogItems(request, { group, from: beginning, end, signal }) {
     if (queries === 16) throw invalid()
     const [from, to] = windows.pop()
     const { items: page, organization_name } = await request('POST', 'log-entries', 200, {
-      query: `resource.type = "container" and resource.labels.project_name = "default" and resource.labels.container_group_name = "${group}"`,
+      query: `resource.type = "container" and resource.labels.project_name = "${pilotSetting('saladProject')}" and resource.labels.container_group_name = "${group}"`,
       // Salad requires YYYY-MM-DDTHH:MM:SSZ (no fraction; live-verified in step 3). Widen to whole
       // seconds; the payload filters (labels, time vs Start/deadline) still apply to every item.
       start_time: saladTime(Math.floor(from / 1000) * 1000), end_time: saladTime(Math.ceil(to / 1000) * 1000),
       page_size: pageSize, sort_order: 'desc',
     }, signal)
     if (!Array.isArray(page) || page.length > pageSize ||
-        (organization_name !== undefined && organization_name !== 'slipupclipz')) throw invalid()
+        (organization_name !== undefined && organization_name !== pilotSetting('saladOrganization'))) throw invalid()
     items.push(...page)
     if (page.length < pageSize) continue
     const middle = Math.floor((from + to) / 2)

@@ -14,6 +14,7 @@ import push_oci_layout as tool
 
 
 PUSH = tool.push
+REPOSITORY = "pilot-fixture/worker"
 
 
 class PushTests(unittest.TestCase):
@@ -32,7 +33,7 @@ class PushTests(unittest.TestCase):
         self.calls = []
         self.returned_manifest = self.manifest
         self.token_status = 200
-        self.prefix = f"/v2/{tool.REPOSITORY}"
+        self.prefix = f"/v2/{REPOSITORY}"
         fixture = self
 
         class RegistryHandler(BaseHTTPRequestHandler):
@@ -89,7 +90,7 @@ class PushTests(unittest.TestCase):
         return 500, {}, b""
 
     def push(self, layout=None, username="fixture-user", password="fixture-private-token"):
-        PUSH(layout or self.layout, username, password, origin=self.origin, allow_test_loopback=True)
+        PUSH(layout or self.layout, username, password, repository=REPOSITORY, origin=self.origin, allow_test_loopback=True)
 
     def test_push_preserves_manifest_and_uploads_only_missing_blob(self):
         self.push()
@@ -103,7 +104,7 @@ class PushTests(unittest.TestCase):
         ])
         self.assertIsNone(self.calls[0][3])
         self.assertEqual(self.calls[1][2], {
-            "service": [self.authority], "scope": [f"repository:{tool.REPOSITORY}:pull,push"],
+            "service": [self.authority], "scope": [f"repository:{REPOSITORY}:pull,push"],
         })
         self.assertEqual(self.calls[1][3], "Basic " + base64.b64encode(b"fixture-user:fixture-private-token").decode())
         self.assertTrue(all(call[3] == "Bearer fixture-bearer" for call in self.calls[2:]))
@@ -145,9 +146,9 @@ class PushTests(unittest.TestCase):
 
     def test_plain_http_requires_explicit_numeric_loopback_override(self):
         with self.assertRaisesRegex(ValueError, "registry origin"):
-            tool.Registry(self.origin)
+            tool.Registry(self.origin, repository=REPOSITORY)
         with self.assertRaisesRegex(ValueError, "registry origin"):
-            tool.Registry("http://localhost:5000", allow_test_loopback=True)
+            tool.Registry("http://localhost:5000", repository=REPOSITORY, allow_test_loopback=True)
 
 
 if __name__ == "__main__":

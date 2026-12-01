@@ -29,3 +29,8 @@ playwright-report/
 /SlipUpClipz-Code.zip
 # Stray file written by an asar extract; the app entry is dist-electron/main.js
 /main.js
+
+# Private pilot settings and operator artifacts
+pilot-config.json
+/agent-inbox/claude/*
+!/agent-inbox/claude/.gitkeep

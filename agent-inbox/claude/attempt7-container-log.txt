@@ -1,6 +1,0 @@
-10:35:33 PM inst=ae3e2830 mach=c9f6eabf {"cgroup_v2_visible":false,"independent_execution_fencing_verified":false,"instance_compute_inventory_available":true,"non_root":true,"purpose":"host_preflight_only","cgroup_root_writable_by_probe":fa
-10:35:33 PM inst=ae3e2830 mach=c9f6eabf {"salad_identity":{"error":"imds_fetch_failed_http_500"}}
-10:35:33 PM inst=ae3e2830 mach=c9f6eabf {"rehearsal":"forwarders_ready"}
-10:35:33 PM inst=ae3e2830 mach=c9f6eabf {"lease":"0c98d2b1-4242-42dd-85d8-ec6f03f2b8f4","slipup_enrollment_key":"<long>","v":1}
-10:37:15 PM inst=ae3e2830 mach=c9f6eabf {"rehearsal":"enrolled"}
-10:37:16 PM inst=ae3e2830 mach=c9f6eabf {"rehearsal":"mtls_accepted","tls":"TLSv1.3"}

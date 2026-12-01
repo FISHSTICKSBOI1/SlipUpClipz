@@ -2,6 +2,8 @@ $Host.UI.RawUI.WindowTitle = 'STEP 2 - ACCESS TOKEN CHECK'
 # Checks that a Cloudflare Access service token authenticates against both pilot hostnames.
 # Prints lengths, HTTP status, and whether Access issued a session cookie; never token values.
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/../pilot-config.ps1"
+$pilotHosts = @(( Get-CloudAiPilotSetting 'workerHost' ), ( Get-CloudAiPilotSetting 'enrollHost' ))
 $log = Join-Path $PSScriptRoot 'access-token-result.txt'
 Set-Content -LiteralPath $log -Value '' -Encoding ascii
 function Write-Result([string]$Text) { Write-Host $Text; Add-Content -LiteralPath $log -Value $Text -Encoding ascii }
@@ -21,7 +23,7 @@ $handler.UseCookies = $false
 $client = [Net.Http.HttpClient]::new($handler)
 $client.Timeout = [TimeSpan]::FromSeconds(20)
 $ok = $true
-foreach ($h in 'cloud-ai-pilot.slipupclipz.com', 'cloud-ai-pilot-enroll.slipupclipz.com') {
+foreach ($h in $pilotHosts) {
     foreach ($withToken in $true, $false) {
         $req = [Net.Http.HttpRequestMessage]::new('GET', "https://$h/")
         if ($withToken) {

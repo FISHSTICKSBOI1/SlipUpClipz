@@ -124,7 +124,7 @@ test('disposable PostgreSQL gates synthetic permits, consumes once, and fences i
       const register = binding => workers.register({ generationId: binding.generationId, workerId: randomUUID(),
         podId: binding.instanceId, bootId: randomUUID() })
       async function activate() {
-        const binding = { organization: 'slipupclipz', project: 'default', leaseId: randomUUID(), groupId: randomUUID(),
+        const binding = { organization: 'pilot-org', project: 'pilot-project', leaseId: randomUUID(), groupId: randomUUID(),
           instanceId: randomUUID(), machineId: 'machine-one', generationId: randomUUID(), deadline: Date.now() + 120_000 }
         await setup.query('UPDATE cloud_ai.shared_gpu SET state=$1', [{ spent: {}, disabled: false,
           lease: { id: binding.leaseId, phase: 'initializing', deadline: binding.deadline,

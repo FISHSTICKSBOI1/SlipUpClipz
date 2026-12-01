@@ -9,6 +9,7 @@ import getpass
 import hashlib
 import http.client
 import json
+import os
 import re
 import sys
 import warnings
@@ -30,12 +31,10 @@ ALLOWED_DIGESTS = frozenset({
     "sha256:ca770035db5a7ae1164c1d6d34c9d6d98aa35407d47388959e7a0bc4402873c9",  # v3: sanitized IMDS failure cause (status/errno)
 })
 REGISTRY = "https://ghcr.io"
-REPOSITORY = "fishsticksboi1/slipupclipz-salad-pilot"
 MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json"
 BLOCK_SIZE = 1024 * 1024
 
 
-OWNER = "fishsticksboi1"
 SAFE_REASON = re.compile(r"[a-z ]{1,40}(?: (?:GET|HEAD|POST|PUT|PATCH) [0-9]{3})?")
 
 
@@ -75,7 +74,7 @@ def read_dpapi_token(record):
 
 
 class Registry:
-    def __init__(self, origin, *, allow_test_loopback=False):
+    def __init__(self, origin, *, repository, allow_test_loopback=False):
         url = urlsplit(origin)
         if origin != REGISTRY and not (
             allow_test_loopback and url.scheme == "http" and url.hostname == "127.0.0.1"
@@ -86,7 +85,8 @@ class Registry:
         self.connection = (http.client.HTTPSConnection if url.scheme == "https"
                            else http.client.HTTPConnection)
         self.authority = url.netloc
-        self.prefix = f"/v2/{REPOSITORY}"
+        self.repository = repository
+        self.prefix = f"/v2/{repository}"
         self.token = None
 
     def request(self, method, path, expected, *, headers=None, body=None, read_limit=0):
@@ -112,7 +112,7 @@ class Registry:
             raise ValueError("registry challenge")
         if params.get("service") != self.authority:
             raise ValueError("registry service")
-        query = urlencode({"service": self.authority, "scope": f"repository:{REPOSITORY}:pull,push"})
+        query = urlencode({"service": self.authority, "scope": f"repository:{self.repository}:pull,push"})
         basic = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
         _, _, data = self.request("GET", "/token?" + query, {200},
                                   headers={"Authorization": "Basic " + basic}, read_limit=BLOCK_SIZE)
@@ -177,8 +177,8 @@ def layout_digest(layout):
     return digest
 
 
-def push(layout, username, password, *, origin=REGISTRY, allow_test_loopback=False):
-    registry = Registry(origin, allow_test_loopback=allow_test_loopback)
+def push(layout, username, password, *, repository, origin=REGISTRY, allow_test_loopback=False):
+    registry = Registry(origin, repository=repository, allow_test_loopback=allow_test_loopback)
     DIGEST = layout_digest(layout)
     with blob_path(layout, DIGEST).open("rb") as source:
         manifest = source.read(BLOCK_SIZE + 1)
@@ -223,10 +223,34 @@ def push(layout, username, password, *, origin=REGISTRY, allow_test_loopback=Fal
         raise ValueError("remote manifest digest")
 
 
+class PilotConfigError(ValueError):
+    pass
+
+
+def pilot_registry_settings():
+    path = os.environ.get("SLIPUP_PILOT_CONFIG")
+    if not path and os.environ.get("LOCALAPPDATA"):
+        path = Path(os.environ["LOCALAPPDATA"]) / "SlipUpClipzDev/cloud-ai-pilot-control/pilot-config.json"
+    if not path or not Path(path).is_absolute():
+        raise PilotConfigError("Pilot configuration requires an absolute SLIPUP_PILOT_CONFIG path")
+    try:
+        config = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+        image, username = config["imageRepository"], config["registryUsername"]
+        component = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
+        if not re.fullmatch(rf"ghcr\.io/{component}/{component}", image):
+            raise ValueError()
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}", username):
+            raise ValueError()
+    except (OSError, KeyError, TypeError, ValueError):
+        raise PilotConfigError("Create a private pilot-config.json with valid registry settings") from None
+    return image.removeprefix("ghcr.io/"), username
+
+
 def main(args):
     try:
+        repository, owner = pilot_registry_settings()
         if len(args) == 3 and args[1] == "--publisher-dpapi":
-            username, password = OWNER, read_dpapi_token(Path(args[2]))
+            username, password = owner, read_dpapi_token(Path(args[2]))
         elif len(args) == 1 and sys.stdin.isatty() and sys.stderr.isatty():
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
@@ -236,10 +260,11 @@ def main(args):
             raise ValueError("usage")
         if not username or ":" in username or not password:
             raise ValueError("missing publisher credential")
-        push(Path(args[0]), username, password)
+        push(Path(args[0]), username, password, repository=repository)
     except (Exception, KeyboardInterrupt) as error:
         # Only our own fixed ValueError messages are shown; anything else is reduced to its type.
-        detail = str(error) if isinstance(error, ValueError) and SAFE_REASON.fullmatch(str(error)) else ""
+        detail = str(error) if isinstance(error, PilotConfigError) or (
+            isinstance(error, ValueError) and SAFE_REASON.fullmatch(str(error))) else ""
         print(f"FAIL OCI_PUSH reason={type(error).__name__}{(': ' + detail) if detail else ''}")
         return 1
     print("PASS OCI_PUSH")

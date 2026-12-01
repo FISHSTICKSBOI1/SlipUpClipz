@@ -32,7 +32,7 @@ function createFixture(t, { post = timeout, absentReads = 0, pendingReads = 0, c
     enrollHost: 'fixture-enroll.slipupclipz.com', workerHost: 'fixture-worker.slipupclipz.com',
   }))
   const calls = []
-  const exactPath = '/api/public/organizations/slipupclipz/projects/default/containers/' + group
+  const exactPath = '/api/public/organizations/pilot-org/projects/pilot-project/containers/' + group
   let record
   t.mock.method(globalThis, 'fetch', async (url, { method, body, signal }) => {
     assert.ok(signal instanceof AbortSignal)
@@ -40,7 +40,7 @@ function createFixture(t, { post = timeout, absentReads = 0, pendingReads = 0, c
     calls.push([method, path])
     if (method === 'POST') {
       assert.equal(path, exactPath.slice(0, -(group.length + 1)))
-      record = { ...JSON.parse(body), id: groupId, organization_name: 'slipupclipz', project_name: 'default',
+      record = { ...JSON.parse(body), id: groupId, organization_name: 'pilot-org', project_name: 'pilot-project',
         create_time: new Date(preparedAt + 1000).toISOString(), pending_change: false,
         current_state: { status: 'stopped',
           instance_status_counts: { allocating_count: 0, creating_count: 0, running_count: 0, stopping_count: 0 } } }
@@ -260,7 +260,7 @@ for (const [initialStatus, secondAbsence] of [['pending', 404], ['stopped', 404]
     const keys = generateKeyPairSync('ed25519', {
       privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' },
     })
-    const path = '/api/public/organizations/slipupclipz/projects/default/containers/' + group
+    const path = '/api/public/organizations/pilot-org/projects/pilot-project/containers/' + group
     const calls = []
     let at = 0
     let deleted = false
@@ -278,7 +278,7 @@ for (const [initialStatus, secondAbsence] of [['pending', 404], ['stopped', 404]
       assert.equal(pathname, path)
       if (deleted) return new Response(null, { status: ++absenceReads === 1 ? 404 : secondAbsence })
       return Response.json({
-        name: group, id: groupId, organization_name: 'slipupclipz', project_name: 'default',
+        name: group, id: groupId, organization_name: 'pilot-org', project_name: 'pilot-project',
         current_state: { status: at === 0 ? initialStatus : 'stopped',
           instance_status_counts: { allocating_count: 0, creating_count: 0, running_count: 0, stopping_count: 0 } },
       })

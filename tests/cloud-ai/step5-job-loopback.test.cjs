@@ -98,7 +98,7 @@ test('Step 5 runs the Python job over real mTLS with disposable PostgreSQL and S
     const deadline = Date.now() + 120_000
     const params = { group, leaseId, caPem: tls.ca, startupDeadline: deadline,
       enrollHost: 'pilot-enroll.slipupclipz.com', workerHost: 'pilot-worker.slipupclipz.com' }
-    const image = 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + '1'.repeat(64)
+    const image = 'ghcr.io/pilot-fixture/worker@sha256:' + '1'.repeat(64)
     const target = { ...step5Target(params, hashes, groupId, image), hourlyMicros: 100_000 }
     const syntheticPolicy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', target, fixtures: [fixture] })
     const { organization, project } = target

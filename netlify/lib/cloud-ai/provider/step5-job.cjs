@@ -1,5 +1,7 @@
 'use strict'
 
+const { pilotSetting } = require('../pilot-config.cjs')
+
 const { createHash, randomUUID } = require('node:crypto')
 const { execFileSync } = require('node:child_process')
 const { appendFileSync, mkdirSync, readFileSync, openSync, writeFileSync, fsyncSync, closeSync, unlinkSync,
@@ -297,7 +299,7 @@ function processExit(items, { group, binding, from, end, media }) {
   for (const item of items) {
     const labels = item?.resource?.labels
     const status = item?.json_log
-    if (item?.resource?.type !== 'container' || labels?.project_name !== 'default' ||
+    if (item?.resource?.type !== 'container' || labels?.project_name !== pilotSetting('saladProject') ||
         labels.container_group_name !== group || (labels.stream !== undefined && labels.stream !== 'stdout') || status?.rehearsal !== 'generated') continue
     const generatedAt = Date.parse(item.time)
     const receivedAt = Date.parse(item.receive_time)

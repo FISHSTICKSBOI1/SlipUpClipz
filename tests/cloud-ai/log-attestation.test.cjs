@@ -32,7 +32,7 @@ const fingerprint = 'a'.repeat(64)
 const iso = ms => new Date(ms).toISOString()
 // Request windows use Salad's documented YYYY-MM-DDTHH:MM:SSZ (whole seconds, no fraction).
 const saladIso = ms => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z')
-const target = { ...approvedGroup('step3'), id: groupId, organization: 'slipupclipz', project: 'default',
+const target = { ...approvedGroup('step3'), id: groupId, organization: 'pilot-org', project: 'pilot-project',
   group, hourlyMicros: 100_000 }
 const binding = { organization: target.organization, project: target.project, groupId, leaseId, instanceId, generationId, deadline }
 const policy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilot', target,
@@ -40,7 +40,7 @@ const policy = createSyntheticPilotPolicy({ deployment: 'isolated-synthetic-pilo
 const keys = generateKeyPairSync('ed25519', {
   privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' },
 })
-const labels = { project_name: 'default', container_group_name: group, instance_id: instanceId, machine_id: machineId }
+const labels = { project_name: 'pilot-project', container_group_name: group, instance_id: instanceId, machine_id: machineId }
 const instance = { id: instanceId, machine_id: machineId, state: 'running' }
 const line = (changes = {}) => ({
   resource: { type: 'container', labels }, time: iso(epoch), receive_time: iso(epoch + 1000),
@@ -48,7 +48,7 @@ const line = (changes = {}) => ({
 })
 
 function record(running, targetProfile = target, environment = { SLIPUP_PILOT_LEASE: leaseId }) {
-  return { name: group, id: groupId, organization_name: 'slipupclipz', project_name: 'default', replicas: 1,
+  return { name: group, id: groupId, organization_name: 'pilot-org', project_name: 'pilot-project', replicas: 1,
     priority: 'high', pending_change: false, autostart_policy: false, restart_policy: 'never',
     create_time: iso(epoch - 90_000),
     startup_probe: targetProfile.startup_probe, readiness_probe: targetProfile.readiness_probe, liveness_probe: targetProfile.liveness_probe,

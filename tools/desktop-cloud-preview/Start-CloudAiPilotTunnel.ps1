@@ -1,8 +1,9 @@
 param([switch]$Check)
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/pilot-config.ps1"
 . "$PSScriptRoot/pilot-connector-evidence.ps1"
-$tunnelId = [guid]'88722346-9e72-4f12-8a48-775735073aff'
+$tunnelId = [guid](Get-CloudAiPilotSetting 'tunnelId')
 $hash = '555b46c85582461d189cac30d14ad05480d612613801be9f110b8ce08c5b2113'
 $stage = 'local preflight'
 $secure = $token = $start = $child = $job = $probe = $config = $null
@@ -119,7 +120,7 @@ try {
             throw 'private console or status port unavailable'
         }
         $stage = 'private token input'
-        $Host.UI.WriteLine('Paste only the connector token for slipupclipz-cloud-ai-pilot. Press Enter to submit.')
+        $Host.UI.WriteLine('Paste only the connector token for the configured pilot tunnel. Press Enter to submit.')
         $Host.UI.Write('Tunnel token (masked): ')
         $secure = $Host.UI.ReadLineAsSecureString()
         $token = [Net.NetworkCredential]::new('', $secure).Password.Trim()

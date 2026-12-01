@@ -1,2 +1,5 @@
-This public keypair is for the offline HTTPS test server bound to 127.0.0.1.
-Its certificate is trusted only by that test. Never use it for any real service.
+# PUBLIC TEST MATERIAL — never trust/import
+
+This public keypair is used by offline tests. HTTPS tests pass the certificate
+explicitly to a client connecting to loopback. Keep this material out of system
+and application trust stores and out of pilot CA and trust provisioning.

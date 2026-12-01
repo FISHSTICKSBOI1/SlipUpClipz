@@ -1,5 +1,6 @@
 'use strict'
 
+const { PilotConfigError, pilotSetting } = require('../../netlify/lib/cloud-ai/pilot-config.cjs')
 const assert = require('node:assert/strict')
 const { execFileSync, spawn } = require('node:child_process')
 const { createHash, randomBytes, randomUUID, X509Certificate } = require('node:crypto')
@@ -30,7 +31,7 @@ function http(url, options) {
 async function main() {
   const live = process.argv[2] !== '--check'
   const config = live ? JSON.parse(readFileSync(0, 'utf8')) : {}
-  if (live && (config.hostname !== 'cloud-ai-pilot.slipupclipz.com'
+  if (live && (config.hostname !== pilotSetting('workerHost')
     || !/^[a-f0-9]{32}\.access$/i.test(config.clientId)
     || !/^[a-f0-9]{64}$/i.test(config.clientSecret))) throw Error()
   const privateRoot = realpathSync(root)
@@ -122,4 +123,8 @@ async function main() {
   }
 }
 
-main().catch(() => { console.error('FAIL tunnel mTLS rehearsal. Credentials and raw connection diagnostics were omitted.'); process.exitCode=1 })
+main().catch(error => {
+  console.error(error instanceof PilotConfigError ? error.message
+    : 'FAIL tunnel mTLS rehearsal. Credentials and raw connection diagnostics were omitted.')
+  process.exitCode = 1
+})

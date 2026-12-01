@@ -144,7 +144,7 @@ test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps c
         const keySha256 = hash('approved independent key'), evidenceSha256 = hash('first verified evidence')
         const { rows: [{ state: original }] } = await setup.query('SELECT state FROM cloud_ai.shared_gpu')
         async function activate({ invalidate = false } = {}) {
-          const binding = { organization: 'slipupclipz', project: 'default', leaseId: randomUUID(),
+          const binding = { organization: 'pilot-org', project: 'pilot-project', leaseId: randomUUID(),
             groupId: randomUUID(), instanceId: randomUUID(), generationId: randomUUID(), deadline: Date.now() + 120_000 }
           await enroller.query(`INSERT INTO cloud_ai.worker_generations(generation_id,worker_id,pod_id,boot_id)
             VALUES($1,$2,$3,$4)`, [binding.generationId,randomUUID(),binding.instanceId,randomUUID()])
@@ -244,12 +244,12 @@ test('disposable PostgreSQL serializes shared startup, batches jobs, and keeps c
           const registry = createWorkerGenerations({ transaction:transaction(controllerPool), resolveSecret: async () => workerKey })
           const workerId = randomUUID(), generationId = randomUUID(), instance = randomUUID()
           const probe = { exec: { command: ['/fixture-probe'] } }
-          const target = { organization: 'slipupclipz', project: 'default', group: syntheticOnly ?
+          const target = { organization: 'pilot-org', project: 'pilot-project', group: syntheticOnly ?
             'slipupclipz-cloud-desktop-synthetic-fixture' : 'slipupclipz-cloud-desktop-fixture',
-            id: randomUUID(), image: 'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:'+'a'.repeat(64),
+            id: randomUUID(), image: 'ghcr.io/pilot-fixture/worker@sha256:'+'a'.repeat(64),
             gpuClass: 'a5db5c50-cbcb-4596-ae80-6a0c8090d80f', hourlyMicros: 200000, priority: 'high',
             command: ['/fixture-worker'], startup_probe: probe, readiness_probe: probe, liveness_probe: probe }
-          const group = { id: target.id, name: target.group, organization_name: 'slipupclipz', project_name: 'default',
+          const group = { id: target.id, name: target.group, organization_name: 'pilot-org', project_name: 'pilot-project',
             priority: 'high', autostart_policy: false, restart_policy: 'never', replicas: 1, pending_change: false,
             startup_probe: probe, readiness_probe: probe, liveness_probe: probe,
             container: { image: target.image, command: target.command, image_caching: true,

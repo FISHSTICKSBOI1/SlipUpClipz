@@ -1,5 +1,6 @@
 'use strict'
 
+const { pilotSetting } = require('../pilot-config.cjs')
 const { randomBytes } = require('node:crypto')
 const { uuid } = require('../provider/salad-shared.cjs')
 
@@ -10,7 +11,7 @@ const machine = /^[A-Za-z0-9_-]{1,80}$/
 const deny = () => Error('log_attestation_denied')
 
 function runIds(binding) {
-  if (binding?.organization !== 'slipupclipz' || binding.project !== 'default' ||
+  if (binding?.organization !== pilotSetting('saladOrganization') || binding.project !== pilotSetting('saladProject') ||
       ![binding.leaseId,binding.groupId,binding.generationId].every(id => typeof id === 'string' && uuid.test(id)) ||
       !Number.isSafeInteger(binding.deadline) || binding.deadline <= 0) throw deny()
   return [binding.leaseId,binding.groupId,binding.generationId,binding.deadline]
@@ -117,7 +118,7 @@ function createPilotLogAttestationReader(transaction) {
     const row = await query(input, options)
     if (!row || signal?.aborted) return null
     return { attestationId: row.attestation_id,
-      binding: { organization: 'slipupclipz', project: 'default', leaseId: row.lease_id, groupId: row.group_id,
+      binding: { organization: pilotSetting('saladOrganization'), project: pilotSetting('saladProject'), leaseId: row.lease_id, groupId: row.group_id,
       instanceId: row.instance_id, machineId: row.machine_id, generationId: row.generation_id, deadline: Number(row.deadline) },
     keySha256: row.key_sha256, issuedAt: row.approved_by_operator_at.getTime(), expiresAt: row.expires_at.getTime() }
   }

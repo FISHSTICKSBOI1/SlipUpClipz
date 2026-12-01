@@ -16,7 +16,7 @@ const hash = value => createHash('sha256').update(value).digest('hex')
 const denied = [403, {code:'pilot_enrollment_denied'}]
 
 function pilot(deadline = Date.now() + 120_000, caPem) {
-  const binding = {organization:'slipupclipz', project:'default', groupId:randomUUID(), leaseId:randomUUID(),
+  const binding = {organization:'pilot-org', project:'pilot-project', groupId:randomUUID(), leaseId:randomUUID(),
     instanceId:randomUUID(), generationId:randomUUID(), machineId:'machine-one', deadline}
   const group = 'slipupclipz-cloud-desktop-synthetic-test'
   const tokens = {TUNNEL_SERVICE_TOKEN_ID:'test-tunnel-token-ID', TUNNEL_SERVICE_TOKEN_SECRET:'test-tunnel-token-secret'}

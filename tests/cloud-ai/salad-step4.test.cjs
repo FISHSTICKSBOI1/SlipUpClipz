@@ -46,7 +46,7 @@ async function fixture(t, drift = () => {}) {
     }
     if (req.method !== 'GET') { res.writeHead(500).end(); return }
     if (req.url.endsWith('/instances')) { res.end(JSON.stringify({ instances: [] })); return }
-    const record = { name: group, id: groupId, organization_name: 'slipupclipz', project_name: 'default',
+    const record = { name: group, id: groupId, organization_name: 'pilot-org', project_name: 'pilot-project',
       replicas: 1, priority: 'high', pending_change: false, autostart_policy: false, restart_policy: 'never',
       startup_probe: approved.startup_probe, readiness_probe: approved.readiness_probe, liveness_probe: approved.liveness_probe,
       create_time: new Date(epoch - 60_000).toISOString(),
@@ -103,7 +103,7 @@ test('Step 4 create sources seven pinned environment values from params and mask
   assert.equal(await f.groupCli('read'), 0)
   assert.deepEqual(f.created.container.environment_variables, f.environment)
   assert.equal(f.created.container.image,
-    'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:60b531002fb6f860a72dd1be9aef7160d727e2de9a8c2bbedbe4120bb2c41372')
+    'ghcr.io/pilot-fixture/worker@sha256:60b531002fb6f860a72dd1be9aef7160d727e2de9a8c2bbedbe4120bb2c41372')
   assert.deepEqual(f.created.container.command,
     ['/bin/sh', '-c', '/opt/qwen/venv/bin/python -B /opt/qwen/salad_enrollment_rehearsal.py; exec sleep 900'])
   for (const key of ['startup_probe', 'readiness_probe', 'liveness_probe']) {

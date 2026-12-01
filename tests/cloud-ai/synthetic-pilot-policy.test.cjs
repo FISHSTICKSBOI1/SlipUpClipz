@@ -13,8 +13,8 @@ function fixture() {
   const owner = 'pilot_' + 'a'.repeat(64)
   const prompt = { text:'Approved line', refText:'Approved reference' }
   const second = { ...prompt, text:'Second approved line' }
-  const target = { organization:'slipupclipz', project:'default', group:'slipupclipz-cloud-desktop-synthetic-test',
-    id:randomUUID(), image:'ghcr.io/fishsticksboi1/slipupclipz-salad-pilot@sha256:' + 'a'.repeat(64) }
+  const target = { organization:'pilot-org', project:'pilot-project', group:'slipupclipz-cloud-desktop-synthetic-test',
+    id:randomUUID(), image:'ghcr.io/pilot-fixture/worker@sha256:' + 'a'.repeat(64) }
   const fixtures = [prompt,second].map((input,i)=>({owner,referenceSha256:String(i+1).repeat(64),
     promptDigest:requestDigest(input)}))
   const config = {deployment:'isolated-synthetic-pilot', target, fixtures}

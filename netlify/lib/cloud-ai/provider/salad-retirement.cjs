@@ -1,20 +1,20 @@
 'use strict'
 
+const { pilotSetting, isPilotImage } = require('../pilot-config.cjs')
 const { createPrivateKey, createPublicKey, sign, verify } = require('node:crypto')
 const id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
-const image = /^ghcr\.io\/fishsticksboi1\/slipupclipz-salad-pilot@sha256:[a-f0-9]{64}$/
 const group = /^slipupclipz-cloud-desktop-[a-z0-9-]{1,34}$/
 const counts = ['allocating_count', 'creating_count', 'running_count', 'stopping_count']
 const armWindowMs = 15_000
 
 function frame(target, evidence) {
   if (!id.test(target?.leaseId ?? '') || !id.test(target.groupId ?? '') || !group.test(target.group ?? '') ||
-      !image.test(target.image ?? '') || !Number.isSafeInteger(target.deadline) ||
+      !isPilotImage(target.image ?? '') || !Number.isSafeInteger(target.deadline) ||
       !Number.isSafeInteger(evidence?.observedAt) ||
       (evidence?.workerGeneration !== null && !id.test(evidence?.workerGeneration ?? ''))) {
     throw Error('invalid_watchdog_binding')
   }
-  return Buffer.from(JSON.stringify(['slipup-salad-watchdog-retired-v1', 'slipupclipz', 'default',
+  return Buffer.from(JSON.stringify(['slipup-salad-watchdog-retired-v1', pilotSetting('saladOrganization'), pilotSetting('saladProject'),
     target.group, target.groupId, target.leaseId, target.image, target.deadline,
     evidence.workerGeneration, evidence.observedAt]))
 }
@@ -59,7 +59,7 @@ function createSaladRetirementCheck({ target, key, send = fetch }) {
   return async (binding, signal) => {
     if (binding?.group !== name || binding.groupId !== groupId ||
         process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0' || signal?.aborted) return false
-    const prefix = 'https://api.salad.com/api/public/organizations/slipupclipz/projects/default/containers'
+    const prefix = `https://api.salad.com/api/public/organizations/${pilotSetting('saladOrganization')}/projects/${pilotSetting('saladProject')}/containers`
     const path = prefix + '/' + binding.group
     async function request(url, method = 'GET') {
       const timeout = AbortSignal.timeout(4000)
@@ -71,8 +71,8 @@ function createSaladRetirementCheck({ target, key, send = fetch }) {
       if (definition.status !== 200) return false
       const record = await definition.json()
       const state = record?.current_state
-      if (record.id !== binding.groupId || record.name !== binding.group || record.organization_name !== 'slipupclipz' ||
-          record.project_name !== 'default' || state?.status !== 'stopped' ||
+      if (record.id !== binding.groupId || record.name !== binding.group || record.organization_name !== pilotSetting('saladOrganization') ||
+          record.project_name !== pilotSetting('saladProject') || state?.status !== 'stopped' ||
           !counts.every(name => state.instance_status_counts?.[name] === 0)) return false
       const inventory = await request(path + '/instances')
       if (inventory.status !== 200) return false

@@ -14,12 +14,15 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Prepare','Create','Run','Emergency','Guard')][string]$Phase,
     [string]$TlsDirectory,
-    [string]$EnrollHost = 'cloud-ai-pilot-enroll.slipupclipz.com',
-    [string]$WorkerHost = 'cloud-ai-pilot.slipupclipz.com',
+    [string]$EnrollHost,
+    [string]$WorkerHost,
     [string]$OpenSsl = 'openssl.exe',
     [switch]$Step6
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/pilot-config.ps1"
+if (!$EnrollHost) { $EnrollHost = Get-CloudAiPilotSetting 'enrollHost' }
+if (!$WorkerHost) { $WorkerHost = Get-CloudAiPilotSetting 'workerHost' }
 $dev = [IO.Path]::Combine([Environment]::GetFolderPath('LocalApplicationData'), 'SlipUpClipzDev')
 $pilot = [IO.Path]::Combine($dev, 'cloud-ai-pilot-control')
 $runProfile = if ($Step6) { 'step6' } else { 'step5' }

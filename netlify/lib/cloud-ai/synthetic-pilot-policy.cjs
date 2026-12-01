@@ -1,5 +1,6 @@
 'use strict'
 
+const { pilotSetting, isPilotImage } = require('./pilot-config.cjs')
 const { fail } = require('./domain.cjs')
 const { requestDigest } = require('./references.cjs')
 
@@ -8,7 +9,6 @@ const digest = /^[a-f0-9]{64}$/
 const account = /^pilot_[a-f0-9]{64}$/
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const group = /^slipupclipz-cloud-desktop-synthetic-[a-z0-9-]{1,24}$/
-const image = /^ghcr\.io\/fishsticksboi1\/slipupclipz-salad-pilot@sha256:[a-f0-9]{64}$/
 const configuration = () => Error('invalid_synthetic_pilot_configuration')
 const deny = () => fail('synthetic_fixture_denied', 403)
 
@@ -20,9 +20,9 @@ function assertPilotEnvironment() {
 // Supplied only by the isolated control host, never derived from a job or request.
 function createSyntheticPilotPolicy({ deployment, target, fixtures } = {}) {
   assertPilotEnvironment()
-  if (deployment !== 'isolated-synthetic-pilot' || target?.organization !== 'slipupclipz' ||
-      target.project !== 'default' || !group.test(target.group ?? '') || !uuid.test(target.id ?? '') ||
-      !image.test(target.image ?? '') || !Array.isArray(fixtures) || fixtures.length < 1 || fixtures.length > 12) {
+  if (deployment !== 'isolated-synthetic-pilot' || target?.organization !== pilotSetting('saladOrganization') ||
+      target.project !== pilotSetting('saladProject') || !group.test(target.group ?? '') || !uuid.test(target.id ?? '') ||
+      !isPilotImage(target.image ?? '') || !Array.isArray(fixtures) || fixtures.length < 1 || fixtures.length > 12) {
     throw configuration()
   }
   const { group: groupName, id, image: imageDigest } = target
@@ -44,7 +44,7 @@ function createSyntheticPilotPolicy({ deployment, target, fixtures } = {}) {
     accounts: Object.freeze([...approved.keys()]),
     assertTarget(candidate) {
       assertPilotEnvironment()
-      if (candidate?.organization !== 'slipupclipz' || candidate.project !== 'default' ||
+      if (candidate?.organization !== pilotSetting('saladOrganization') || candidate.project !== pilotSetting('saladProject') ||
           candidate.group !== groupName || candidate.id !== id || candidate.image !== imageDigest) throw configuration()
     },
     assertFixture(owner, referenceSha256, promptDigest) {

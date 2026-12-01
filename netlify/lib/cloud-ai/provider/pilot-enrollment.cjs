@@ -1,5 +1,6 @@
 'use strict'
 
+const { pilotSetting } = require('../pilot-config.cjs')
 const { createHash, createPublicKey, generateKeyPairSync, sign, verify } = require('node:crypto')
 const { error } = require('./protocol.cjs')
 const { mode, assertSyntheticMode, singleRunning, matchesLogPilot, step4Image, runningAnchorMode } = require('./log-attestation.cjs')
@@ -53,7 +54,7 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
   } else if (enrollmentMode !== 'imds' || logAttestation !== undefined) {
     throw error('pilot_enrollment_configuration')
   }
-  if (binding?.organization !== 'slipupclipz' || binding.project !== 'default' ||
+  if (binding?.organization !== pilotSetting('saladOrganization') || binding.project !== pilotSetting('saladProject') ||
       ![binding.groupId, binding.instanceId, binding.leaseId, binding.generationId].every(id =>
         typeof id === 'string' && uuid.test(id)) || !Number.isSafeInteger(binding.deadline) ||
       ![verifyIdentity, verifyInventory, consume, issue].every(port => typeof port === 'function')) {
@@ -65,7 +66,7 @@ function createPilotEnrollment({ binding, verifyIdentity, verifyInventory, consu
   const { attestationCutoff = 0, runDeadline = 0 } = step5 ? logAttestation : {}
   const enrollmentDeadline = step5 ? Math.min(binding.deadline, attestationCutoff, runDeadline) : binding.deadline
   const credentialLifetime = enrollmentMode === mode &&
-    (step5 || logAttestation.target.profile === 'step4' || logAttestation.target.image === step4Image)
+    (step5 || logAttestation.target.profile === 'step4' || logAttestation.target.image === step4Image())
     ? maxCredentialLifetime - 60_000 : maxCredentialLifetime
   const target = Object.freeze({ organization: binding.organization, project: binding.project,
     groupId: binding.groupId, instanceId: binding.instanceId, leaseId: binding.leaseId,

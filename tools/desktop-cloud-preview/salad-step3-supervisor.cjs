@@ -1,5 +1,6 @@
 'use strict'
 
+const { pilotSetting } = require('../../netlify/lib/cloud-ai/pilot-config.cjs')
 // run|emergency-stop GROUP GROUP_ID LEASE_ID MAX_MINUTES PRIVATE_PEM PUBLIC_PEM OUT_DIR --watchdog-dpapi RECORD
 // The isolated control host can supply a branded composition and opt in with --log-attested-synthetic.
 // Use --profile step4 with that composition for worker enrollment.
@@ -182,7 +183,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
     const duration = deadline - beganAt
     if (logMode && run && (duration > maxMinutes * 60_000 || log.startupDeadline <= beganAt)) throw Error('deadline')
     const target = { group, groupId, leaseId, image: log?.profile.image ?? approvedGroup(profile).image, deadline }
-    const logBinding = logMode ? Object.freeze({ organization: 'slipupclipz', project: 'default',
+    const logBinding = logMode ? Object.freeze({ organization: pilotSetting('saladOrganization'), project: pilotSetting('saladProject'),
       groupId, leaseId, generationId: log.generationId, deadline }) : null
     const armBinding = logMode ? Object.freeze({ ...target, hourlyMicros: log.profile.hourlyMicros }) : null
     let runningWindow
@@ -599,7 +600,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       const approvalLimit = (profile === 'step4' || step5) ? 120_000 : 30_000
       assertSyntheticMode({ enrollmentMode, syntheticOnly, syntheticPolicy, target })
       if (step5 && ((step5ImageOverride !== undefined && !connection.allowTestLoopback) ||
-          target.profile !== 'step5' || (target.image === step5Image && /:0{64}$/.test(step5Image)) ||
+          target.profile !== 'step5' || (target.image === step5Image() && /:0{64}$/.test(target.image)) ||
           target.windowMode !== runningAnchorMode || startupDeadline !== deadline ||
           !Number.isSafeInteger(setupDeadline) || setupDeadline !== deadline - step5Windows.hardCeilingMs + step5Windows.setupMs ||
           !Number.isSafeInteger(workerCeiling) || target.environment?.SLIPUP_PILOT_STARTUP_DEADLINE_MS !== String(workerCeiling) ||
@@ -660,7 +661,7 @@ async function supervise({ action, group, groupId, leaseId, maxMinutes, privateK
       let logs
       try {
         logs = await request('POST', 'log-entries', 200, {
-          query: `resource.type = "container" and resource.labels.project_name = "default" and resource.labels.container_group_name = "${group}"`,
+          query: `resource.type = "container" and resource.labels.project_name = "${pilotSetting('saladProject')}" and resource.labels.container_group_name = "${group}"`,
           start_time: timestamp(beganAt - 60_000), end_time: timestamp(now()), page_size: 100, sort_order: 'desc',
         }, signal)
       } catch (error) {

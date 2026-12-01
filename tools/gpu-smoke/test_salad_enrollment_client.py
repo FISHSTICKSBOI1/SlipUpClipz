@@ -6,6 +6,7 @@ import os
 import ssl
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 from urllib.parse import urlsplit
 
@@ -21,8 +22,10 @@ PENDING = (403, b'{"code":"pilot_enrollment_denied"}')
 
 class EnrollmentClientTests(unittest.TestCase):
     def setUp(self):
+        config = Path(__file__).resolve().parents[2] / 'tests/cloud-ai/pilot-config.fixture.json'
+        self.enterContext(patch.dict(os.environ, {'SLIPUP_PILOT_CONFIG': str(config)}))
         self.challenge = (200, json.dumps({'attestationId': LEASE, 'nonce': '0' * 64, 'binding': {
-            'organization': 'slipupclipz', 'project': 'default', 'leaseId': LEASE,
+            'organization': 'pilot-org', 'project': 'pilot-project', 'leaseId': LEASE,
             'instanceId': LEASE, 'groupId': LEASE, 'generationId': LEASE, 'deadline': 160_000}}))
         self.issued = (200, json.dumps({'workerGeneration': LEASE, 'expiresAt': 150_000,
                                        'certificate': PEM, 'caChain': PEM}))
@@ -243,7 +246,7 @@ class EnrollmentClientTests(unittest.TestCase):
     def test_completion_denial_is_terminal_and_only_fixed_code_is_logged(self):
         now = int(time.time() * 1000)
         challenge = {'attestationId': LEASE, 'nonce': '0' * 64, 'binding': {
-            'organization': 'slipupclipz', 'project': 'default', 'leaseId': LEASE,
+            'organization': 'pilot-org', 'project': 'pilot-project', 'leaseId': LEASE,
             'instanceId': LEASE, 'groupId': LEASE, 'generationId': LEASE, 'deadline': now + 60_000}}
         output, errors = io.StringIO(), io.StringIO()
         config = {'SLIPUP_PILOT_LEASE': LEASE, 'SLIPUP_PILOT_ENROLLMENT_ORIGIN': ORIGIN,

@@ -8,7 +8,7 @@ from unittest.mock import patch
 import salad_enrollment_rehearsal as rehearsal
 
 ENV = {
-    'SLIPUP_PILOT_LEASE': '96562f33-a0df-44cd-a249-0886c9a509c7',
+    'SLIPUP_PILOT_LEASE': '33333333-3333-4333-8333-333333333333',
     'SLIPUP_PILOT_CA_PEM': '-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n',
     'SLIPUP_PILOT_STARTUP_DEADLINE_MS': '1900000000000',
     'SLIPUP_PILOT_ENROLL_HOST': 'cloud-ai-pilot-enroll.example.test',
