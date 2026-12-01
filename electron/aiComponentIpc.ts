@@ -1,5 +1,5 @@
 import { app, dialog, ipcMain, type BrowserWindow } from 'electron'
-import { createWriteStream, mkdirSync, renameSync, rmSync, statSync } from 'node:fs'
+import { rmSync } from 'node:fs'
 import path from 'node:path'
 import {
   bundledRuntimeDirectory,
@@ -11,13 +11,14 @@ import {
   localAppDataDirectory,
   pinIsPublishable,
   readAiComponentPin,
-  rejectedDownload,
   voiceCloningStorageDecision,
   voiceEngineInstallPolicy,
   type AiComponentStatus,
   type RuntimeInstallState,
 } from './aiComponent.js'
-import { freeBytesAt, installVerifiedArchive } from './aiComponentInstall.js'
+import { downloadArchive, partialArchiveBytes } from './aiComponentDownload.js'
+import { replaceAiWorkerRuntime } from './aiWorker.js'
+import { freeBytesAt, InstallFlight, installVerifiedArchive } from './aiComponentInstall.js'
 import { PREPARING_DOWNLOAD_STAGE, voiceDownloadDecision } from '../shared/voiceInstallClick.js'
 import { currentLicenseSnapshot, revalidateStoredLicenseBeforeDownload } from './license.js'
 import { STORE_LOCAL_AI_MESSAGE } from '../shared/storeEdition.js'
@@ -63,7 +64,11 @@ let view: ComponentView = {
   requiredFreeBytes: 0,
 }
 
-let activeInstall: AbortController | null = null
+const installs = new InstallFlight()
+
+function runInstall(operation: (signal: AbortSignal) => Promise<{ ok: boolean; error?: string }>) {
+  return installs.run(operation) ?? { ok: false, error: 'Voice Cloning setup is already running.' }
+}
 
 function pinFile(): string {
   if (app.isPackaged) return path.join(process.resourcesPath, 'ai-component-pin.json')
@@ -173,6 +178,7 @@ async function installFromFile(
       pin,
       windowsStore: storePackage(),
       signal,
+      activate: replaceAiWorkerRuntime,
       onProgress: (progress) => {
         const scaled = afterDownload ? 70 + Math.round(progress.percent * 0.3) : progress.percent
         publish(getWindow, {
@@ -214,7 +220,7 @@ export function registerAiComponentIpc(getWindow: () => BrowserWindow | null): v
   ipcMain.handle('ai-component:getState', () => refresh(getWindow))
 
   ipcMain.handle('ai-component:cancel', () => {
-    activeInstall?.abort()
+    installs.cancel()
     if (view.status === 'installing') return stopCanceled(getWindow)
     return { ok: true }
   })
@@ -227,28 +233,24 @@ export function registerAiComponentIpc(getWindow: () => BrowserWindow | null): v
     if (currentLicenseSnapshot().access === 'free') {
       return { ok: false, error: PRO_MESSAGE }
     }
-    const window = getWindow()
-    const picked = window
-      ? await dialog.showOpenDialog(window, {
-          title: 'Choose a local Voice Cloning package',
-          filters: [{ name: 'Package', extensions: ['tar'] }],
-          properties: ['openFile'],
-        })
-      : await dialog.showOpenDialog({
-          title: 'Choose a local Voice Cloning package',
-          filters: [{ name: 'Package', extensions: ['tar'] }],
-          properties: ['openFile'],
-        })
-    if (picked.canceled || !picked.filePaths[0]) return { ok: false, error: 'Installation canceled.' }
-    const entitlement = await requirePaidPro()
-    if (!entitlement.ok && currentLicenseSnapshot().access !== 'development') return entitlement
-    activeInstall?.abort()
-    activeInstall = new AbortController()
-    try {
-      return await installFromFile(picked.filePaths[0], getWindow, activeInstall.signal, false)
-    } finally {
-      activeInstall = null
-    }
+    return runInstall(async (signal) => {
+      const window = getWindow()
+      const picked = window
+        ? await dialog.showOpenDialog(window, {
+            title: 'Choose a local Voice Cloning package',
+            filters: [{ name: 'Package', extensions: ['tar'] }],
+            properties: ['openFile'],
+          })
+        : await dialog.showOpenDialog({
+            title: 'Choose a local Voice Cloning package',
+            filters: [{ name: 'Package', extensions: ['tar'] }],
+            properties: ['openFile'],
+          })
+      if (picked.canceled || !picked.filePaths[0]) return { ok: false, error: 'Installation canceled.' }
+      const entitlement = await requirePaidPro()
+      if (!entitlement.ok && currentLicenseSnapshot().access !== 'development') return entitlement
+      return installFromFile(picked.filePaths[0], getWindow, signal, false)
+    })
   })
 
   ipcMain.handle('ai-component:download', async () => {
@@ -256,195 +258,87 @@ export function registerAiComponentIpc(getWindow: () => BrowserWindow | null): v
       refresh(getWindow)
       return { ok: false, error: STORE_LOCAL_AI_MESSAGE }
     }
-    if (view.status === 'installing') return { ok: true }
-    const fail = (error: string) => {
-      const failed = { status: 'failed' as const, error, stage: null, progressPercent: null }
-      publish(getWindow, failed)
-      try {
-        refresh(getWindow)
-      } catch (refreshError) {
-        console.error('[ai-component]', refreshError)
-      }
-      if (view.status !== 'failed' || view.error !== error) publish(getWindow, failed)
-      return { ok: false as const, error }
-    }
-    let pin: ReturnType<typeof readAiComponentPin>
-    let componentDir: string
-    try {
-      pin = readAiComponentPin(pinFile())
-      componentDir = componentDirectory(localAppDataDirectory(app.getPath('appData')))
-      const decision = voiceDownloadDecision({
-        alreadyInstalling: false,
-        runtime: inspectInstalledRuntime(componentDir, pin).state,
-      })
-      if (decision === 'already-installed') {
-        refresh(getWindow)
-        return { ok: true }
-      }
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error)
-      console.error('[ai-component]', detail)
-      return fail(customerInstallError(detail))
-    }
-    publish(getWindow, {
-      status: 'installing',
-      progressPercent: 0,
-      stage: PREPARING_DOWNLOAD_STAGE,
-      error: null,
-    })
-    try {
-      const entitlement = await requirePaidPro()
-      if (!entitlement.ok) return fail(entitlement.error)
-      if (!downloadUrlAllowed(pin.url, pin.archiveName) || !pin.url) {
-        return fail(UNAVAILABLE_MESSAGE)
-      }
-      const destination = path.join(app.getPath('temp'), pin.archiveName)
-      const storage = voiceCloningStorageDecision({
-        tempDir: path.dirname(destination),
-        componentDir,
-        archiveBytes: pin.bytes,
-        minFreeBytes: pin.minFreeBytes,
-        freeBytes: freeBytesAt,
-      })
-      if (!storage.startDownload) return fail(storage.error ?? 'Could not check free storage for Voice Cloning. Confirm the drive where it installs is available, then try again.')
-      activeInstall?.abort()
-      activeInstall = new AbortController()
-      const signal = activeInstall.signal
-      publish(getWindow, { status: 'installing', progressPercent: 0, stage: 'Downloading Voice Cloning', error: null })
-      try {
+    return runInstall(async (signal) => {
+      const fail = (error: string) => {
+        const failed = { status: 'failed' as const, error, stage: null, progressPercent: null }
+        publish(getWindow, failed)
         try {
-          await downloadArchive(pin.url, destination, pin.bytes, signal, (percent) => {
-            publish(getWindow, {
-              status: 'installing',
-              progressPercent: Math.round(percent * 0.7),
-              stage: 'Downloading Voice Cloning',
-            })
-          })
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error)
-          if (/cancel/i.test(detail) || signal.aborted) return stopCanceled(getWindow)
-          console.error('[ai-component]', detail)
-          const message = customerInstallError(detail)
-          publish(getWindow, { status: 'failed', error: message, stage: null, progressPercent: null })
-          return { ok: false, error: message }
+          refresh(getWindow)
+        } catch (refreshError) {
+          console.error('[ai-component]', refreshError)
         }
-        if (signal.aborted) return stopCanceled(getWindow)
-        return await installFromFile(destination, getWindow, signal, true)
-      } finally {
-        rmSync(destination, { force: true })
-        rmSync(`${destination}.partial`, { force: true })
-        if (activeInstall?.signal === signal) activeInstall = null
+        if (view.status !== 'failed' || view.error !== error) publish(getWindow, failed)
+        return { ok: false as const, error }
       }
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error)
-      console.error('[ai-component]', detail)
-      return fail(customerInstallError(detail))
-    }
-  })
-}
-
-async function downloadArchive(
-  url: string,
-  destination: string,
-  expectedBytes: number,
-  signal: AbortSignal,
-  onPercent: (percent: number) => void,
-): Promise<void> {
-  mkdirSync(path.dirname(destination), { recursive: true })
-  const partial = `${destination}.partial`
-  rmSync(partial, { force: true })
-  let lastError: unknown
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    if (signal.aborted) throw new Error('Installation canceled.')
-    try {
-      const response = await fetch(url, { signal, redirect: 'follow' })
-      if (!response.ok || !response.body) throw new Error('The download could not be completed.')
-      const announced = Number(response.headers.get('content-length') || 0)
-      const early = rejectedDownload({
-        finalUrl: response.url || url,
-        announcedBytes: announced,
-        expectedBytes,
-      })
-      if (early) throw new Error(early)
-      let received = 0
-      const reader = response.body.getReader()
-      const stream = createWriteStream(partial)
+      let pin: ReturnType<typeof readAiComponentPin>
+      let componentDir: string
       try {
-        while (true) {
-          const { done, value } = await readDownloadChunk(reader, signal)
-          if (done) break
-          if (!value) continue
-          received += value.byteLength
-          if (expectedBytes > 0) onPercent(Math.min(100, Math.round((received / expectedBytes) * 100)))
-          if (!stream.write(Buffer.from(value))) {
-            await new Promise<void>((resolve) => {
-              stream.once('drain', () => resolve())
-            })
-          }
-        }
-        await new Promise<void>((resolve, reject) => {
-          stream.once('error', reject)
-          stream.once('finish', () => resolve())
-          stream.end()
+        pin = readAiComponentPin(pinFile())
+        componentDir = componentDirectory(localAppDataDirectory(app.getPath('appData')))
+        const decision = voiceDownloadDecision({
+          alreadyInstalling: false,
+          runtime: inspectInstalledRuntime(componentDir, pin).state,
         })
+        if (decision === 'already-installed') {
+          refresh(getWindow)
+          return { ok: true }
+        }
       } catch (error) {
-        stream.destroy()
-        throw error
+        const detail = error instanceof Error ? error.message : String(error)
+        console.error('[ai-component]', detail)
+        return fail(customerInstallError(detail))
       }
-      const receivedBytes = statSync(partial).size
-      const finished = rejectedDownload({
-        finalUrl: response.url || url,
-        announcedBytes: announced,
-        expectedBytes,
-        receivedBytes,
+      publish(getWindow, {
+        status: 'installing',
+        progressPercent: 0,
+        stage: PREPARING_DOWNLOAD_STAGE,
+        error: null,
       })
-      if (finished) throw new Error(finished)
-      rmSync(destination, { force: true })
-      renameSync(partial, destination)
-      return
-    } catch (error) {
-      lastError = error
-      rmSync(partial, { force: true })
-      if (signal.aborted || (error instanceof Error && /cancel/i.test(error.message))) {
-        throw new Error('Installation canceled.')
+      try {
+        const entitlement = await requirePaidPro()
+        if (!entitlement.ok) return fail(entitlement.error)
+        if (!downloadUrlAllowed(pin.url, pin.archiveName) || !pin.url) {
+          return fail(UNAVAILABLE_MESSAGE)
+        }
+        const destination = path.join(app.getPath('temp'), pin.archiveName)
+        const storage = voiceCloningStorageDecision({
+          tempDir: path.dirname(destination),
+          componentDir,
+          archiveBytes: pin.bytes,
+          downloadedBytes: partialArchiveBytes(destination, pin.bytes),
+          minFreeBytes: pin.minFreeBytes,
+          freeBytes: freeBytesAt,
+        })
+        if (!storage.startDownload) return fail(storage.error ?? 'Could not check free storage for Voice Cloning. Confirm the drive where it installs is available, then try again.')
+        if (signal.aborted) return stopCanceled(getWindow)
+        publish(getWindow, { status: 'installing', progressPercent: 0, stage: 'Downloading Voice Cloning', error: null })
+        try {
+          try {
+            await downloadArchive(pin.url, destination, pin.bytes, signal, (percent) => {
+              publish(getWindow, {
+                status: 'installing',
+                progressPercent: Math.round(percent * 0.7),
+                stage: 'Downloading Voice Cloning',
+              })
+            })
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error)
+            if (/cancel/i.test(detail) || signal.aborted) return stopCanceled(getWindow)
+            console.error('[ai-component]', detail)
+            const message = customerInstallError(detail)
+            publish(getWindow, { status: 'failed', error: message, stage: null, progressPercent: null })
+            return { ok: false, error: message }
+          }
+          if (signal.aborted) return stopCanceled(getWindow)
+          return await installFromFile(destination, getWindow, signal, true)
+        } finally {
+          rmSync(destination, { force: true })
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        console.error('[ai-component]', detail)
+        return fail(customerInstallError(detail))
       }
-    }
-  }
-  throw lastError instanceof Error ? lastError : new Error('The download could not be completed.')
-}
-
-const DOWNLOAD_STALL_MS = 120_000
-
-function readDownloadChunk(
-  reader: { read: () => Promise<{ done: boolean; value?: Uint8Array }>; cancel: () => Promise<void> },
-  signal: AbortSignal,
-): Promise<{ done: boolean; value?: Uint8Array }> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new Error('Installation canceled.'))
-      return
-    }
-    const timer = setTimeout(() => {
-      reader.cancel().catch(() => undefined)
-      reject(new Error('The download stopped before it finished.'))
-    }, DOWNLOAD_STALL_MS)
-    const onAbort = () => {
-      clearTimeout(timer)
-      reader.cancel().catch(() => undefined)
-      reject(new Error('Installation canceled.'))
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-    reader.read().then(
-      (result) => {
-        clearTimeout(timer)
-        signal.removeEventListener('abort', onAbort)
-        resolve(result)
-      },
-      (error) => {
-        clearTimeout(timer)
-        signal.removeEventListener('abort', onAbort)
-        reject(error)
-      },
-    )
+    })
   })
 }

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync, readFileSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, readFileSync, renameSync, statSync } from 'node:fs'
 import path from 'node:path'
 import {
   STORAGE_CHECK_FAILED_MESSAGE,
@@ -130,6 +130,7 @@ export function voiceCloningStorageDecision(input: {
   tempDir: string
   componentDir: string
   archiveBytes: number
+  downloadedBytes?: number
   minFreeBytes: number
   freeBytes: (dir: string) => number
 }): VoiceCloningStorageDecision {
@@ -138,20 +139,21 @@ export function voiceCloningStorageDecision(input: {
     const componentRoot = path.win32.parse(input.componentDir).root.toLowerCase()
     if (!tempRoot || !componentRoot) return { startDownload: false, error: STORAGE_CHECK_FAILED_MESSAGE }
     const extraction = extractionAllowanceBytes(input.archiveBytes, input.minFreeBytes)
+    const remaining = input.archiveBytes - Math.min(input.archiveBytes, Math.max(0, input.downloadedBytes ?? 0))
     const readFree = (dir: string) => {
       const free = input.freeBytes(dir)
       if (!Number.isFinite(free) || free < 0) throw new Error('Free space could not be read.')
       return free
     }
     if (tempRoot === componentRoot) {
-      const required = input.archiveBytes + extraction
+      const required = remaining + extraction
       const free = readFree(input.componentDir)
       if (free >= required) return { startDownload: true, error: null }
       return { startDownload: false, error: insufficientVoiceCloningStorage(free, required) }
     }
     const tempFree = readFree(input.tempDir)
-    if (tempFree < input.archiveBytes) {
-      return { startDownload: false, error: insufficientVoiceCloningStorage(tempFree, input.archiveBytes) }
+    if (tempFree < remaining) {
+      return { startDownload: false, error: insufficientVoiceCloningStorage(tempFree, remaining) }
     }
     const componentFree = readFree(input.componentDir)
     if (componentFree < extraction) {
@@ -238,10 +240,21 @@ export type RuntimeInstallState = 'missing' | 'ready' | 'update' | 'repair'
  * Read the runtime directory itself. Ready means the verified file set and install
  * record match this build. A different checksum is an update. A partial directory is repair.
  */
+export function recoverPreviousRuntime(componentDir: string): void {
+  const previous = `${componentDir}.previous`
+  if (!existsSync(componentDir) && existsSync(previous)) renameSync(previous, componentDir)
+}
+
 export function inspectInstalledRuntime(
   componentDir: string,
   pin: AiComponentPin,
 ): { state: RuntimeInstallState; error: string | null } {
+  try {
+    recoverPreviousRuntime(componentDir)
+  } catch (error) {
+    console.error('[ai-component] runtime recovery failed', error)
+    return { state: 'repair', error: RUNTIME_REPAIR_MESSAGE }
+  }
   const python = existsSync(path.join(componentDir, 'python', 'python.exe'))
   const whisper = existsSync(path.join(componentDir, 'models', 'whisper-tiny.en'))
   const hub = existsSync(path.join(componentDir, 'models', 'huggingface', 'hub'))
