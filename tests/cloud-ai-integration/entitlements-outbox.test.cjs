@@ -19,7 +19,7 @@ test('dev credit grant reaches entitlements exactly once across outbox and grant
   { skip, timeout: 90_000 }, async t => {
     const { openPostgres, devCreditIntake, devGrantSource } =
       require('../../tools/desktop-cloud-preview/cloud-ai-dev-server/postgres.cjs')
-    const { Pool } = require('../../netlify/lib/cloud-ai/node_modules/pg')
+    const { Pool } = require('../cloud-ai/pg-driver.cjs')
     const { loadProductionDatabaseConfig, runtimeConnectionConfig } =
       require('../../netlify/lib/cloud-ai/database-config.cjs')
     const { createPostgresRepository } = require('../../netlify/lib/cloud-ai/pg/repository.cjs')
@@ -94,7 +94,7 @@ test('dev credit grant reaches entitlements exactly once across outbox and grant
     })
     const deps = { readOutbox: repository.readOutbox, withOutboxReceipt: repository.withOutboxReceipt, applyGrant }
     assert.deepEqual(await consumeEntitlementOutbox(deps), {
-      nextCursor: null, processed: 1, duplicates: 0, skipped: 0, acknowledged: 1,
+      processed: 1, duplicates: 0, skipped: 0, failed: 0, stuck: 0, deferred: 0, acknowledged: 1,
     })
     assert.equal(applyGrant.mock.callCount(), 1)
     const [firstDelivery, ...extraDeliveries] = await readDelivery()
@@ -109,7 +109,7 @@ test('dev credit grant reaches entitlements exactly once across outbox and grant
       WHERE consumer=$1 AND event_id=$2`, [consumer, eventId])
     assert.deepEqual(await readPending(), page)
     assert.deepEqual(await consumeEntitlementOutbox(deps), {
-      nextCursor: null, processed: 0, duplicates: 1, skipped: 0, acknowledged: 1,
+      processed: 0, duplicates: 1, skipped: 0, failed: 0, stuck: 0, deferred: 0, acknowledged: 1,
     })
     assert.equal(applyGrant.mock.callCount(), 1)
     const [replayedDelivery] = await readDelivery()
