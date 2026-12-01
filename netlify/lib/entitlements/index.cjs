@@ -120,8 +120,8 @@ async function consumeEntitlementOutbox(deps, {
           counts.failureRecordErrors++
           continue
         }
-        if (failure?.stuck === true) {
-          counts.stuck++
+        if (failure?.stuck === true) counts.stuck++
+        if (failure?.becameStuck === true) {
           try {
             await deps.alert({ code: 'entitlements_outbox_stuck', ...key })
           } catch {

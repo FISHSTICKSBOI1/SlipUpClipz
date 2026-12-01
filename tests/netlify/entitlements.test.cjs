@@ -57,7 +57,7 @@ function outboxFixture(events, { config = devConfig, pages } = {}) {
     },
     async recordConsumerFailure(input) {
       failures.push(input)
-      return { stuck: false }
+      return { stuck: false, becameStuck: false }
     },
     async readOutbox(query) {
       calls.push(['read', query])
@@ -143,6 +143,17 @@ test('records a failed grant once per poll and leaves it unacknowledged', async 
   assert.deepEqual(alerts, [])
 })
 
+test('counts an already-stuck failure without alerting', async () => {
+  const { deps, alerts } = outboxFixture([grant])
+  deps.applyGrant = async () => { throw Error('grant failed') }
+  deps.recordConsumerFailure = async () => ({ stuck: true, becameStuck: false })
+
+  const counts = await consumeEntitlementOutbox(deps)
+  assert.equal(counts.failed, 1)
+  assert.equal(counts.stuck, 1)
+  assert.deepEqual(alerts, [])
+})
+
 test('alerts once with IDs on the stuck transition and continues after alert failure', async () => {
   const unrelated = { ...grant, eventId: 'event-unrelated' }
   const { deps, alerts, acknowledged } = outboxFixture([grant, unrelated])
@@ -155,7 +166,7 @@ test('alerts once with IDs on the stuck transition and continues after alert fai
   deps.recordConsumerFailure = async () => {
     assert.equal(stuck, false)
     stuck = true
-    return { stuck }
+    return { stuck, becameStuck: true }
   }
   const readOutbox = deps.readOutbox
   deps.readOutbox = async (query) => {
@@ -176,16 +187,45 @@ test('alerts once with IDs on the stuck transition and continues after alert fai
   ])
 })
 
-test('does not record or alert on outbox_retry_deferred', async () => {
-  const { deps, failures, alerts, acknowledged } = outboxFixture([grant])
-  deps.withOutboxReceipt = async () => {
-    throw Object.assign(Error('retry window still open'), { code: 'outbox_retry_deferred' })
+test('alerts once across two overlapping failure reports for the same event', { timeout: 5000 }, async () => {
+  const { deps, alerts } = outboxFixture([grant])
+  deps.applyGrant = async () => { throw Error('grant failed') }
+  const bothReporting = Promise.withResolvers()
+  let reports = 0
+  deps.recordConsumerFailure = async () => {
+    const report = ++reports
+    if (report === 2) bothReporting.resolve()
+    await bothReporting.promise
+    return { stuck: true, becameStuck: report === 1 }
+  }
+
+  const results = await Promise.all([
+    consumeEntitlementOutbox(deps),
+    consumeEntitlementOutbox(deps),
+  ])
+  assert.equal(reports, 2)
+  assert.deepEqual(results.map(({ failed, stuck }) => ({ failed, stuck })), [
+    { failed: 1, stuck: 1 },
+    { failed: 1, stuck: 1 },
+  ])
+  assert.deepEqual(alerts, [
+    { code: 'entitlements_outbox_stuck', consumer: 'entitlements', eventId: grant.eventId },
+  ])
+})
+
+test('defers a dispute-win re-grant held behind an earlier event without recording a failure', async () => {
+  const regrant = { ...grant, eventId: 'event-dispute-win', payload: { ...grant.payload, grantId: 'dispute-win-grant' } }
+  const { deps, failures, alerts, acknowledged, effects } = outboxFixture([regrant])
+  deps.withOutboxReceipt = async ({ eventId }) => {
+    assert.equal(eventId, regrant.eventId)
+    throw Object.assign(Error('earlier event for the same purchase is pending'), { code: 'outbox_retry_deferred' })
   }
 
   const counts = await consumeEntitlementOutbox(deps)
   assert.equal(counts.deferred, 1)
   assert.equal(counts.failed, 0)
   assert.equal(acknowledged.size, 0)
+  assert.deepEqual(effects, [])
   assert.deepEqual(failures, [])
   assert.deepEqual(alerts, [])
 })
