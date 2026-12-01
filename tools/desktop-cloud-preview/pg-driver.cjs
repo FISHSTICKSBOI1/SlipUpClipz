@@ -3,4 +3,4 @@
 const path = require('node:path')
 const repoRoot = path.resolve(__dirname, '../..')
 
-module.exports = require(require.resolve('pg', { paths: [repoRoot, path.join(repoRoot, 'netlify/lib/cloud-ai')] }))
+module.exports = require(require.resolve('pg', { paths: [path.join(repoRoot, 'netlify/lib/cloud-ai')] }))
