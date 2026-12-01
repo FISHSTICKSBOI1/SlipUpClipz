@@ -1,6 +1,6 @@
 'use strict'
 
-const { setTimeout: sleep } = require('node:timers/promises')
+const { performance } = require('node:perf_hooks')
 const CONSUMER = 'entitlements'
 
 // The balance port supplies spendable credits. Pro is read independently.
@@ -24,6 +24,8 @@ async function applyOutboxEvent(deps, tx, event) {
     if (policy !== 'debt' && policy !== 'clamp') {
       throw Error('entitlements_reversal_policy_required')
     }
+    // The handler must throw entitlements_grant_not_applied if the purchase's grant
+    // has not been applied in order to roll back the receipt and retry the reversal.
     await deps.applyReversal(tx, event, policy)
   } else {
     return false
@@ -31,23 +33,43 @@ async function applyOutboxEvent(deps, tx, event) {
   return true
 }
 
-// One poll makes at most maxPages readOutbox calls and
-// maxPages * limit * maxAttemptsPerRun withOutboxReceipt calls.
-async function consumeEntitlementOutbox(deps, { limit = 100, maxPages = 100 } = {}) {
-  const maxAttempts = deps.config?.maxAttemptsPerRun ?? 3
-  const wait = deps.sleep ?? sleep
-  const backoff = deps.backoff ?? ((retry) => 100 * 2 ** retry)
-  if (!Number.isSafeInteger(limit) || limit < 1 ||
-      !Number.isSafeInteger(maxPages) || maxPages < 1 ||
-      !Number.isSafeInteger(maxAttempts) || maxAttempts < 1) {
+function getStuckEventState({ eventId }, { consumerEventState }) {
+  return consumerEventState({ consumer: CONSUMER, eventId })
+}
+
+async function resetStuckEvent({ eventId, operator }, deps) {
+  if (typeof operator !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63}$/.test(operator)) {
+    throw Error('invalid_outbox_operator')
+  }
+  return deps.resetStuckEvent({ consumer: CONSUMER, eventId, operator })
+}
+
+// Each poll makes at most maxPages reads and maxPages * limit receipt attempts.
+// Work already started may exceed the wall-time budget.
+async function consumeEntitlementOutbox(deps, {
+  limit = 100,
+  maxPages = 100,
+  wallTimeBudgetMs = 20_000,
+} = {}) {
+  const budgets = [limit, maxPages, wallTimeBudgetMs]
+  if (typeof deps.alert !== 'function' ||
+      budgets.some((value) => !Number.isSafeInteger(value) || value < 1)) {
     throw Error('entitlements_outbox_invalid_config')
   }
 
-  const counts = { processed: 0, duplicates: 0, skipped: 0, failed: 0, stuck: 0, deferred: 0, acknowledged: 0 }
-  const stuckPurchases = new Set()
-  const stuckEvents = new Set()
+  const monotonicNow = deps.monotonicNow ?? (() => performance.now())
+  const now = deps.now ?? Date.now
+  const startedAt = monotonicNow()
+  const exceedsBudget = () => monotonicNow() - startedAt > wallTimeBudgetMs
+  const counts = {
+    processed: 0, duplicates: 0, skipped: 0, failed: 0, failureRecordErrors: 0,
+    stuck: 0, deferred: 0, acknowledged: 0,
+  }
+  const failedPurchases = new Set()
+  const attemptedEvents = new Set()
   let cursor = null
   for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+    if (exceedsBudget()) return { ...counts, budgetExhausted: true }
     let page
     try {
       page = await deps.readOutbox({ consumer: CONSUMER, cursor, limit })
@@ -64,46 +86,56 @@ async function consumeEntitlementOutbox(deps, { limit = 100, maxPages = 100 } = 
       if (typeof eventId !== 'string' || !eventId || typeof type !== 'string') {
         throw Error('entitlements_outbox_invalid_event')
       }
-      if (stuckEvents.has(eventId)) continue
+      if (attemptedEvents.has(eventId)) continue
+      if (exceedsBudget()) return { ...counts, budgetExhausted: true }
+      attemptedEvents.add(eventId)
       const purchaseEventId = event.payload?.purchaseEventId
-      if (type === 'credits.reversed' && stuckPurchases.has(purchaseEventId)) {
+      if (type === 'credits.reversed' && failedPurchases.has(purchaseEventId)) {
         counts.deferred++
         continue
       }
 
-      for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        let receipt
+      let receipt
+      const key = { consumer: CONSUMER, eventId }
+      try {
+        receipt = await deps.withOutboxReceipt(key, (tx) => applyOutboxEvent(deps, tx, event))
+      } catch (error) {
+        const code = error?.code ?? error?.message
+        if (code === 'outbox_retry_deferred') {
+          counts.deferred++
+          continue
+        }
+
+        counts.failed++
+        if (type === 'credits.granted' && typeof purchaseEventId === 'string' && purchaseEventId) {
+          failedPurchases.add(purchaseEventId)
+        }
+        const failedAt = now()
+        const errorCode = code === 'database_unavailable' || code === 'dependency_unavailable'
+          ? code : 'outbox_processing_failed'
+        let failure
         try {
-          receipt = await deps.withOutboxReceipt({ consumer: CONSUMER, eventId }, (tx) => (
-            applyOutboxEvent(deps, tx, event)
-          ))
+          failure = await deps.recordConsumerFailure({ ...key, errorCode, now: failedAt })
         } catch {
-          // Failed counts all failed attempts. Stuck counts events that exhaust their retries.
-          counts.failed++
-          if (attempt + 1 < maxAttempts) {
-            await wait(backoff(attempt))
-            continue
-          }
-          if (type === 'credits.granted' && typeof purchaseEventId === 'string' && purchaseEventId) {
-            stuckPurchases.add(purchaseEventId)
-          }
-          counts.stuck++
-          stuckEvents.add(eventId)
+          counts.failureRecordErrors++
+          continue
+        }
+        if (failure?.stuck === true) counts.stuck++
+        if (failure?.becameStuck === true) {
           try {
-            await deps.alert?.({ code: 'entitlements_outbox_stuck', consumer: CONSUMER, eventId })
+            await deps.alert({ code: 'entitlements_outbox_stuck', ...key })
           } catch {
             // Alert delivery must not interrupt the scan.
           }
-          break
         }
-
-        if (receipt?.skipped === true) counts.duplicates++
-        else if (receipt?.skipped === false && receipt.result === true) counts.processed++
-        else if (receipt?.skipped === false && receipt.result === false) counts.skipped++
-        else throw Error('entitlements_outbox_processing_failed')
-        counts.acknowledged++
-        break
+        continue
       }
+
+      if (receipt?.skipped === true) counts.duplicates++
+      else if (receipt?.skipped === false && receipt.result === true) counts.processed++
+      else if (receipt?.skipped === false && receipt.result === false) counts.skipped++
+      else throw Error('entitlements_outbox_processing_failed')
+      counts.acknowledged++
     }
 
     cursor = page.nextCursor
@@ -113,4 +145,4 @@ async function consumeEntitlementOutbox(deps, { limit = 100, maxPages = 100 } = 
   return counts
 }
 
-module.exports = { getEntitlement, consumeEntitlementOutbox }
+module.exports = { getEntitlement, consumeEntitlementOutbox, getStuckEventState, resetStuckEvent }

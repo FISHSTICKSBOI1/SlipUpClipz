@@ -92,9 +92,12 @@ test('dev credit grant reaches entitlements exactly once across outbox and grant
       [delivery.payload.accountId, delivery.payload.grantId])
       assert.deepEqual(rows, [{ credits }])
     })
-    const deps = { readOutbox: repository.readOutbox, withOutboxReceipt: repository.withOutboxReceipt, applyGrant }
+    const alert = t.mock.fn(async () => {})
+    const deps = {
+      readOutbox: repository.readOutbox, withOutboxReceipt: repository.withOutboxReceipt, applyGrant, alert,
+    }
     assert.deepEqual(await consumeEntitlementOutbox(deps), {
-      processed: 1, duplicates: 0, skipped: 0, failed: 0, stuck: 0, deferred: 0, acknowledged: 1,
+      processed: 1, duplicates: 0, skipped: 0, failed: 0, failureRecordErrors: 0, stuck: 0, deferred: 0, acknowledged: 1,
     })
     assert.equal(applyGrant.mock.callCount(), 1)
     const [firstDelivery, ...extraDeliveries] = await readDelivery()
@@ -109,7 +112,7 @@ test('dev credit grant reaches entitlements exactly once across outbox and grant
       WHERE consumer=$1 AND event_id=$2`, [consumer, eventId])
     assert.deepEqual(await readPending(), page)
     assert.deepEqual(await consumeEntitlementOutbox(deps), {
-      processed: 0, duplicates: 1, skipped: 0, failed: 0, stuck: 0, deferred: 0, acknowledged: 1,
+      processed: 0, duplicates: 1, skipped: 0, failed: 0, failureRecordErrors: 0, stuck: 0, deferred: 0, acknowledged: 1,
     })
     assert.equal(applyGrant.mock.callCount(), 1)
     const [replayedDelivery] = await readDelivery()
@@ -125,4 +128,5 @@ test('dev credit grant reaches entitlements exactly once across outbox and grant
     assert.deepEqual(await readPending(), emptyPage)
     assert.deepEqual(await readDelivery(), [replayedDelivery])
     assert.deepEqual(await readEntitlement(), expectedEntitlement)
+    assert.equal(alert.mock.callCount(), 0)
   })
