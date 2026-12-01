@@ -1,6 +1,6 @@
 import unittest
 
-from ai.server_temp_outputs import (
+from server_temp_outputs import (
     CUDA_FAILURE_MESSAGE,
     GPU_OUT_OF_MEMORY_MESSAGE,
     NO_CUDA_DEVICE_MESSAGE,
