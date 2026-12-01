@@ -1,5 +1,7 @@
 'use strict'
 
+const { requirePython } = require('../../tools/python-preflight.cjs')
+
 const assert = require('node:assert/strict')
 const {test} = require('node:test')
 const {once} = require('node:events')
@@ -179,6 +181,7 @@ finally:
 const testEnrollment = (profile, lifetime, acceptedCount) => test(
   profile + ' retries a dropped challenge and exercises a binding credential ceiling with clock skew',
   {skip:bin === undefined || openssl === undefined, timeout:60_000}, async t => {
+    const interpreter = requirePython()
     const root = mkdtempSync(join(realpathSync(tmpdir()), 'slipup-enrollment-e2e-'))
     // Register deletion last in the cleanup sequence even if setup fails.
     const cleanup = []
@@ -264,7 +267,7 @@ const testEnrollment = (profile, lifetime, acceptedCount) => test(
         })
       }
     })
-    const child = spawn(process.env.SLIPUP_TEST_PYTHON || 'python', ['-B','-c',python], {
+    const child = spawn(interpreter, ['-B','-c',python], {
       cwd:resolve(__dirname, '../../tools/gpu-smoke'), windowsHide:true, timeout:25_000,
       env:{...process.env, SLIPUP_PILOT_LEASE:binding.leaseId, SLIPUP_PILOT_CA_PEM:tls.ca,
         SLIPUP_PILOT_STARTUP_DEADLINE_MS:String(Date.now() + 20_000), TEST_WORKER_PORT:String(workerPort),

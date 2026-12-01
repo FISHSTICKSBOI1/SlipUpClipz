@@ -1,5 +1,7 @@
 'use strict'
 
+const { requirePython } = require('../../tools/python-preflight.cjs')
+
 const assert = require('node:assert/strict')
 const { execFileSync, spawn } = require('node:child_process')
 const { randomUUID, generateKeyPairSync, createHash } = require('node:crypto')
@@ -78,6 +80,7 @@ else:
 
 test('Step 5 runs the Python job over real mTLS with disposable PostgreSQL and Salad logs without stream labels',
   { skip: !pgBin || !openssl, timeout: 75_000 }, async t => {
+    const interpreter = requirePython()
     const root = mkdtempSync(join(tmpdir(), 'slipup-step5-'))
     let controlHost
     t.after(async () => {
@@ -137,7 +140,7 @@ test('Step 5 runs the Python job over real mTLS with disposable PostgreSQL and S
     await prepareGeneration(binding)
     assert.equal(verifiedResult(binding), false)
 
-    const child = spawn(process.env.SLIPUP_TEST_PYTHON || 'python', ['-B', '-c', python], {
+    const child = spawn(interpreter, ['-B', '-c', python], {
       cwd: resolve(__dirname, '../../tools/gpu-smoke'), windowsHide: true, timeout: 25_000,
       env: { ...process.env, SLIPUP_STEP5_REHEARSAL_STUB: '1', SLIPUP_PILOT_LEASE: leaseId, SLIPUP_PILOT_CA_PEM: tls.ca,
         SLIPUP_PILOT_STARTUP_DEADLINE_MS: String(deadline), TEST_WORKER_PORT: String(workerPort),

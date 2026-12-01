@@ -1,5 +1,7 @@
 'use strict'
 
+const { requirePython } = require('../../tools/python-preflight.cjs')
+
 const assert = require('node:assert/strict')
 const { spawnSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
@@ -20,7 +22,8 @@ key = SaladEnrollmentKey()
 print(json.dumps({'publicKey': key.public_key, 'signature': key.prove(binding, nonce, evidence)}))
 `
 
-test('Python worker SPKI and P1363 proof pass the Node enrollment verifier', async t => {
+test('Python worker SPKI and P1363 proof pass the Node enrollment verifier', async () => {
+  const executable = requirePython()
   const at = 1_800_000_000_000
   const uuid = digit => `12345678-1234-4abc-8def-123456789ab${digit}`
   const binding = {
@@ -29,13 +32,8 @@ test('Python worker SPKI and P1363 proof pass the Node enrollment verifier', asy
   }
   const nonce = 'a1'.repeat(32)
   const evidence = uuid(5)
-  const executable = process.env.SLIPUP_TEST_PYTHON || 'python'
   const python = spawnSync(executable, ['-I', '-B', '-c', harness, pythonDirectory,
     JSON.stringify([binding, nonce, evidence])], { encoding: 'utf8', timeout: 10_000 })
-  if (python.error?.code === 'ENOENT') {
-    t.skip(`Python executable is unavailable: ${executable} (ENOENT)`)
-    return
-  }
   assert.ifError(python.error)
   assert.equal(python.status, 0, python.stderr)
   const { publicKey, signature } = JSON.parse(python.stdout)
