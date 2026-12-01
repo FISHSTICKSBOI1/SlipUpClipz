@@ -7,6 +7,7 @@ const { createMaintenanceEntry } = require('../../netlify/lib/cloud-ai-maintenan
 
 const env = { CONTEXT: 'production', CLOUD_AI_ENABLED: 'true', PRIVATE_VALUE: 'private env value' }
 const event = { headers: { 'x-nf-event': 'schedule' }, body: 'private request body' }
+const validateCloudAiConfig = () => ({ ok: true })
 
 test('the v1 function declares the schedule and skips a disabled run without requiring the runtime', async t => {
   const functionPath = require.resolve('../../netlify/functions/cloud-ai-maintenance.cjs')
@@ -51,15 +52,23 @@ test('non-scheduled invocations return 404 regardless of the flag', async t => {
   assert.equal(loadRuntime.mock.callCount(), 0)
 })
 
-test('both scheduler headers invoke maintenance with the clock and signal, and logs contain only numeric counts', async t => {
+test('both scheduler headers invoke maintenance with the clock and signal and report sanitized counts', async t => {
   const info = t.mock.method(console, 'info', () => {})
   const now = () => 1_700_000_000_000
-  const counts = { jobsSettled: 0, outputsErased: 2 }
+  const counts = {
+    jobsSettled: 0, outputsErased: 2, deletionsOverdue: 5, deletionAlertsRaised: 1,
+    outboxAlertsRaised: 2, outboxStuckByConsumer: { entitlements: 2, 'internal_queue-2': 0 },
+  }
   const runCloudAiMaintenance = t.mock.fn(async (_, { telemetry }) => {
     telemetry({ privateValue: env.PRIVATE_VALUE })
-    return { ...counts, aborted: false, accountId: 42, referencesErased: event.body }
+    return {
+      ...counts, aborted: false, accountId: 42, referencesErased: event.body,
+      outboxStuckByConsumer: {
+        ...counts.outboxStuckByConsumer, 'private@example.com': 1, invalid_count: '2', infinite: Infinity,
+      },
+    }
   })
-  const entry = createMaintenanceEntry({ env, now, loadRuntime: () => ({ runCloudAiMaintenance }) })
+  const entry = createMaintenanceEntry({ env, now, loadRuntime: () => ({ validateCloudAiConfig, runCloudAiMaintenance }) })
 
   for (const headers of [event.headers, { 'X-NF-Event': 'Schedule' }, { 'User-Agent': 'Netlify Clockwork' }]) {
     const response = await entry({ ...event, headers })
@@ -77,9 +86,55 @@ test('both scheduler headers invoke maintenance with the clock and signal, and l
     Array(3).fill(['cloud_ai_maintenance_completed', counts]))
 })
 
+test('maintenance rejects invalid runtime config before running', async t => {
+  const error = t.mock.method(console, 'error', () => {})
+  const runCloudAiMaintenance = t.mock.fn()
+  const validateCloudAiConfig = t.mock.fn(() => ({
+    ok: false, errors: ['maintenance_limits_invalid', env.PRIVATE_VALUE],
+  }))
+  const entry = createMaintenanceEntry({
+    env, loadRuntime: () => ({ validateCloudAiConfig, runCloudAiMaintenance }),
+  })
+  const response = await entry(event)
+  assert.equal(response.statusCode, 503)
+  assert.deepEqual(JSON.parse(response.body), { error: 'cloud_unavailable' })
+  assert.deepEqual(validateCloudAiConfig.mock.calls.map(call => call.arguments), [[env]])
+  assert.equal(runCloudAiMaintenance.mock.callCount(), 0)
+  assert.deepEqual(error.mock.calls.map(call => call.arguments), [
+    ['cloud_ai_config_invalid', { errors: ['maintenance_limits_invalid'] }],
+  ])
+})
+
+test('maintenance logs only allowlisted alert codes and sanitized fields', async t => {
+  const info = t.mock.method(console, 'info', () => {})
+  const eventId = 'c9809f6f-447e-4a7c-a8a0-a74d994cf877'
+  const email = 'private@example.com'
+  const accountId = '59d726af-e98c-4757-ab0e-434722026509'
+  const token = 'eyJhbGciOiJSUzI1NiJ9.payload.signature'
+  const entry = createMaintenanceEntry({ env, loadRuntime: () => ({
+    validateCloudAiConfig,
+    async runCloudAiMaintenance(_, { telemetry }) {
+      telemetry({ code: 'deletion_overdue', count: 3 })
+      telemetry({ code: 'outbox_consumer_stuck', consumer: 'entitlements', eventId, email, accountId, token })
+      telemetry({ code: 'outbox_consumer_stuck', consumer: email, eventId: token, count: '42' })
+      telemetry({ code: 'unknown_alert', count: 7, consumer: 'entitlements', eventId })
+      telemetry({ route: 'maintenance', status: 200, durationMs: 10 })
+      return {}
+    },
+  }) })
+
+  assert.equal((await entry(event)).statusCode, 200)
+  assert.deepEqual(info.mock.calls.map(call => call.arguments), [
+    ['cloud_ai_alert', { code: 'deletion_overdue', count: 3 }],
+    ['cloud_ai_alert', { code: 'outbox_consumer_stuck', consumer: 'entitlements', eventId }],
+    ['cloud_ai_alert', { code: 'outbox_consumer_stuck' }],
+    ['cloud_ai_maintenance_completed', {}],
+  ])
+})
+
 test('maintenance requires both exact flags outside production', async t => {
   t.mock.method(console, 'info', () => {})
-  const loadRuntime = t.mock.fn(() => ({ runCloudAiMaintenance: async () => ({}) }))
+  const loadRuntime = t.mock.fn(() => ({ validateCloudAiConfig, runCloudAiMaintenance: async () => ({}) }))
   for (const CONTEXT of ['deploy-preview', 'branch-deploy', 'dev', undefined, 'unknown']) {
     for (const flags of [
       { CLOUD_AI_ENABLED: 'true' },
@@ -107,6 +162,7 @@ test('the signal aborts at the injected timeout', async t => {
   t.mock.method(console, 'info', () => {})
   let signal
   const entry = createMaintenanceEntry({ env, timeoutMs: 10, loadRuntime: () => ({
+    validateCloudAiConfig,
     runCloudAiMaintenance(_, options) {
       signal = options.signal
       return new Promise(resolve => signal.addEventListener('abort', () => resolve({ aborted: true }), { once: true }))
@@ -129,6 +185,7 @@ test('configuration and unexpected errors return sanitized responses and log fix
     ['private database code', 500, { error: 'internal_error' }],
   ]) {
     const entry = createMaintenanceEntry({ env, loadRuntime: () => ({
+      validateCloudAiConfig,
       async runCloudAiMaintenance() {
         throw Object.assign(new Error(`${env.PRIVATE_VALUE} ${event.body}`), { code })
       },

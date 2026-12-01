@@ -1,6 +1,6 @@
 'use strict'
 
-const { contextAllowsCloudAi, maintenanceFields, numericFields, safeLog } = require('./auth/cloud-ai-policy.cjs')
+const { contextAllowsCloudAi, maintenanceCounts, runtimeConfigIsValid, safeLog } = require('./auth/cloud-ai-policy.cjs')
 
 function jsonResponse(statusCode, body) {
   return {
@@ -25,6 +25,7 @@ function createMaintenanceEntry({ env, loadRuntime, now = Date.now, timeoutMs = 
     try {
       runtime = loadRuntime()
       if (typeof runtime?.runCloudAiMaintenance !== 'function') throw new TypeError()
+      if (!runtimeConfigIsValid(runtime, env)) return jsonResponse(503, { error: 'cloud_unavailable' })
     } catch {
       safeLog('cloud_ai_runtime_unavailable')
       return jsonResponse(503, { error: 'cloud_unavailable' })
@@ -36,9 +37,9 @@ function createMaintenanceEntry({ env, loadRuntime, now = Date.now, timeoutMs = 
       const summary = await runtime.runCloudAiMaintenance(env, {
         now,
         signal: controller.signal,
-        telemetry: () => {},
+        telemetry: alert => safeLog('cloud_ai_alert', alert),
       })
-      const counts = numericFields(summary, maintenanceFields)
+      const counts = maintenanceCounts(summary)
       safeLog('cloud_ai_maintenance_completed', counts)
       return jsonResponse(200, counts)
     } catch (error) {

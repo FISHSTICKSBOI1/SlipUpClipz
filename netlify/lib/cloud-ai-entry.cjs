@@ -1,7 +1,7 @@
 'use strict'
 
 const { AuthError, createVerifyBearer } = require('./auth/verify-bearer.cjs')
-const { contextAllowsCloudAi, safeLog } = require('./auth/cloud-ai-policy.cjs')
+const { contextAllowsCloudAi, runtimeConfigIsValid, safeLog } = require('./auth/cloud-ai-policy.cjs')
 
 const INITIALIZATION_RETRY_INTERVAL_MS = 30_000
 const RUNTIME_CONFIG_ERROR = 'cloud_ai_config_invalid'
@@ -79,7 +79,7 @@ function normalizeEventPath(event) {
   return event
 }
 
-function createCloudAiEntry({ env, createRuntime, fetchJwks, now = Date.now }) {
+function createCloudAiEntry({ env, loadRuntime, createRuntime, fetchJwks, now = Date.now }) {
   let initialization
   let retryAt = -Infinity
 
@@ -110,7 +110,9 @@ function createCloudAiEntry({ env, createRuntime, fetchJwks, now = Date.now }) {
     }
 
     try {
-      const runtime = await createRuntime(env)
+      const runtimeModule = loadRuntime()
+      if (!runtimeConfigIsValid(runtimeModule, env)) return null
+      const runtime = await createRuntime(env, runtimeModule)
       if (typeof runtime?.handleCloudAi !== 'function' || typeof runtime.resolveAccount !== 'function') {
         throw new Error('cloud_ai_runtime_unavailable')
       }

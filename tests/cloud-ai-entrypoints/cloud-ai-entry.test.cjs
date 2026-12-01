@@ -4,7 +4,13 @@ const assert = require('node:assert/strict')
 const { generateKeyPairSync, sign } = require('node:crypto')
 const Module = require('node:module')
 const { test } = require('node:test')
-const { createCloudAiEntry } = require('../../netlify/lib/cloud-ai-entry.cjs')
+const { createCloudAiEntry: createEntry } = require('../../netlify/lib/cloud-ai-entry.cjs')
+
+const validConfig = { validateCloudAiConfig: () => ({ ok: true }) }
+
+function createCloudAiEntry(options) {
+  return createEntry({ loadRuntime: () => validConfig, ...options })
+}
 
 const issuer = 'https://issuer.example/'
 const audience = 'urn:cloud-ai:test'
@@ -60,7 +66,9 @@ function loadFunction(t, loadRuntime) {
   }
   const requireModule = Module.prototype.require
   t.mock.method(Module.prototype, 'require', function (id) {
-    if (this.filename === functionPath && id === '../lib/cloud-ai/runtime.cjs') return loadRuntime()
+    if (this.filename === functionPath && id === '../lib/cloud-ai/runtime.cjs') {
+      return { ...validConfig, ...loadRuntime() }
+    }
     return requireModule.call(this, id)
   })
   t.after(() => { delete require.cache[functionPath] })
@@ -350,6 +358,49 @@ test('the v1 function loads without its runtime and returns 503 when the runtime
   assert.equal(loadRuntime.mock.callCount(), 1)
   assert.equal(fetch.mock.callCount(), 0)
   assert.deepEqual(log.mock.calls.map(call => call.arguments), [['cloud_ai_runtime_unavailable']])
+})
+
+test('invalid runtime config blocks requests and health while logging only fixed codes', async t => {
+  const log = t.mock.method(console, 'error', () => {})
+  const createRuntime = t.mock.fn()
+  const event = makeEvent()
+  const health = { httpMethod: 'GET', path: '/cloud-ai/health' }
+  for (const config of [env, { ...env, CONTEXT: 'dev', CLOUD_AI_ALLOW_NONPROD: 'true' }]) {
+    const validateCloudAiConfig = t.mock.fn(() => ({
+      ok: false,
+      errors: ['media_key_invalid', 'outbox_retry_invalid', config.CLOUD_AI_MEDIA_KEY, 'a'.repeat(65), 123],
+      value: config.CLOUD_AI_DATABASE_URL,
+    }))
+    const loadRuntime = t.mock.fn(() => ({ validateCloudAiConfig }))
+    const entry = createCloudAiEntry({ env: config, loadRuntime, createRuntime })
+    assert.equal(loadRuntime.mock.callCount(), 0)
+    assertError(await entry(event), 503, 'cloud_unavailable')
+    const response = await entry(health)
+    assert.equal(response.statusCode, 503)
+    assert.deepEqual(JSON.parse(response.body), { status: 'unavailable' })
+    assert.equal(loadRuntime.mock.callCount(), 1)
+    assert.deepEqual(validateCloudAiConfig.mock.calls.map(call => call.arguments), [[config]])
+  }
+  assert.equal(createRuntime.mock.callCount(), 0)
+  assert.deepEqual(log.mock.calls.map(call => call.arguments), Array(2).fill([
+    'cloud_ai_config_invalid', { errors: ['media_key_invalid', 'outbox_retry_invalid'] },
+  ]))
+})
+
+test('valid runtime config is checked before creating the runtime', async t => {
+  const validateCloudAiConfig = t.mock.fn(() => ({ ok: true }))
+  const runtimeModule = { validateCloudAiConfig }
+  const createRuntime = t.mock.fn((givenEnv, givenModule) => {
+    assert.equal(givenEnv, env)
+    assert.equal(givenModule, runtimeModule)
+    assert.deepEqual(validateCloudAiConfig.mock.calls.map(call => call.arguments), [[env]])
+    return { resolveAccount() {}, handleCloudAi() {} }
+  })
+  const entry = createCloudAiEntry({ env, loadRuntime: () => runtimeModule, createRuntime })
+  const response = await entry({ httpMethod: 'GET', path: '/cloud-ai/health' })
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(JSON.parse(response.body), { status: 'ok' })
+  assert.equal(createRuntime.mock.callCount(), 1)
 })
 
 test('the kill switch and context gate require exact opt-ins', async t => {
