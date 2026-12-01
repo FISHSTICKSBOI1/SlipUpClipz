@@ -79,6 +79,18 @@ function createPostgresAudioBroker({ tx, one, key }) {
     async fence(target, { signal } = {}) {
       const b = binding(target, signal)
       return tx(async c => {
+        // Only a matching upload or job write can reserve a previously unused key.
+        const source = b.referenceId !== undefined
+          ? await one(c, `SELECT 1 FROM cloud_ai.reference_uploads WHERE reference_id=$1 AND account_id=$2
+            AND write_id=$3 FOR SHARE`, [b.referenceId, b.owner, b.writeId])
+          : await one(c, `SELECT 1 FROM cloud_ai.job_writes w JOIN cloud_ai.jobs j USING(job_id)
+            WHERE j.job_id=$4 AND j.account_id=$2 AND w.write_id=$3 AND w.object_key=$1 FOR SHARE OF j,w`,
+          args(b).concat(b.jobId))
+        if (!source) {
+          const row = await find(c, b)
+          if (row?.fence_id) return { ...b, fenceId: row.fence_id, permanent: true, durable: true }
+          forbidden()
+        }
         const row = await one(c, `INSERT INTO cloud_ai.private_media_objects AS media
           (object_key,account_id,write_id,fence_id) VALUES($1,$2,$3,$4)
           ON CONFLICT(object_key) DO UPDATE SET fence_id=COALESCE(media.fence_id,EXCLUDED.fence_id)

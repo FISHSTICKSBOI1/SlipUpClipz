@@ -17,7 +17,7 @@ async function fence(c, key, owner, writeId) {
   if (changed.rowCount !== 1) fail('storage_unavailable', 503)
 }
 
-function maintenanceOperations({ tx, one, date, settle, permitted, lockJob, consentSQL }) {
+function maintenanceOperations({ tx, one, date, settle, permitted, lockJob, releaseUndispatched, consentSQL }) {
   return {
     async maintain({ at, signal, limit, metadataRetentionMs }) {
       if (!Number.isSafeInteger(at) || !Number.isFinite(+new Date(at)) ||
@@ -25,23 +25,29 @@ function maintenanceOperations({ tx, one, date, settle, permitted, lockJob, cons
           !Number.isSafeInteger(metadataRetentionMs) || metadataRetentionMs < 1 ||
           !Number.isFinite(+new Date(at - metadataRetentionMs))) fail('invalid_request')
       const now = date(at)
-      const summary = { jobsSettled: 0, referencesErased: 0, outputsErased: 0,
+      const summary = { jobsSettled: 0, undispatchedExecutionsReleased: 0, referencesErased: 0, outputsErased: 0,
         textsErased: 0, jobsScrubbed: 0, deletionsCompleted: 0, submissionsPruned: 0 }
       if (!signal?.aborted) {
         const candidates = await tx(async c => (await c.query(`SELECT j.job_id,j.account_id FROM cloud_ai.jobs j
-          WHERE j.finished_at IS NULL AND (LEAST(j.expires_at,j.run_until)<=$2 OR NOT ${consentSQL})
+          WHERE (j.finished_at IS NULL AND (LEAST(j.expires_at,j.run_until)<=$2 OR NOT ${consentSQL}))
+            OR (j.finished_at IS NOT NULL AND j.provider_state='occupied' AND EXISTS(
+              SELECT FROM cloud_ai.job_executions e WHERE e.job_id=j.job_id AND e.dispatch_started_at IS NULL))
           ORDER BY j.expires_at,j.job_id LIMIT $1`, [limit, now, true])).rows)
         for (const candidate of candidates) {
           if (signal?.aborted) break
-          summary.jobsSettled += await tx(async c => {
+          const result = await tx(async c => {
             if (!await one(c, 'SELECT account_id FROM cloud_ai.accounts WHERE account_id=$1 FOR NO KEY UPDATE SKIP LOCKED',
-              [candidate.account_id])) return 0
+              [candidate.account_id])) return
             const j = await lockJob(c, candidate.job_id)
-            if (j.finished_at || (Math.min(+j.expires_at, j.run_until ? +j.run_until : Infinity) > at &&
-              await permitted(c, j, at))) return 0
+            if (j.finished_at) {
+              if (await releaseUndispatched(c, j.job_id, at)) return 'undispatchedExecutionsReleased'
+              return
+            }
+            if (Math.min(+j.expires_at, j.run_until ? +j.run_until : Infinity) > at && await permitted(c, j, at)) return
             await settle(c, j, { status: 'failed', at, error: 'expired_or_permission_revoked' })
-            return 1
+            return 'jobsSettled'
           })
+          if (result) summary[result]++
         }
       }
       if (!signal?.aborted) summary.referencesErased += await tx(async c => {
@@ -66,7 +72,7 @@ function maintenanceOperations({ tx, one, date, settle, permitted, lockJob, cons
       if (!signal?.aborted) {
         const counts = await tx(async c => {
           const result = { referencesErased: 0, outputsErased: 0, textsErased: 0 }
-          const { rows } = await c.query(`SELECT j.*, ${deleting('j.account_id')} AS deleting
+          const { rows } = await c.query(`SELECT j.*
             FROM cloud_ai.jobs j WHERE ${terminal} AND (
               (j.reference_pending AND j.provider_state<>'occupied')
               OR (j.status<>'succeeded' AND (j.output_pending OR j.write_state='pending'))
@@ -75,8 +81,7 @@ function maintenanceOperations({ tx, one, date, settle, permitted, lockJob, cons
                 OR (j.output_expires_at<=$2 AND (j.output_pending OR EXISTS(
                   SELECT FROM cloud_ai.job_writes w JOIN cloud_ai.private_media_objects m USING(write_id)
                   WHERE w.job_id=j.job_id AND m.ciphertext IS NOT NULL)))))
-              OR ((COALESCE(j.output_expires_at,j.finished_at)<=$2 OR ${deleting('j.account_id')})
-                AND EXISTS(SELECT FROM cloud_ai.job_secrets s WHERE s.job_id=j.job_id)))
+              OR EXISTS(SELECT FROM cloud_ai.job_secrets s WHERE s.job_id=j.job_id))
             ORDER BY j.finished_at,j.job_id LIMIT $1 FOR UPDATE OF j SKIP LOCKED`, [limit, now, true])
           for (const j of rows) {
             if (j.reference_pending && j.provider_state !== 'occupied') {
@@ -105,9 +110,7 @@ function maintenanceOperations({ tx, one, date, settle, permitted, lockJob, cons
                 write_state=CASE WHEN write_state='pending' THEN 'closed' ELSE write_state END WHERE job_id=$1`,
               [j.job_id, now])
             }
-            if (j.deleting || +(j.output_expires_at ?? j.finished_at) <= at) {
-              result.textsErased += (await c.query('DELETE FROM cloud_ai.job_secrets WHERE job_id=$1', [j.job_id])).rowCount
-            }
+            result.textsErased += (await c.query('DELETE FROM cloud_ai.job_secrets WHERE job_id=$1', [j.job_id])).rowCount
           }
           return result
         })
@@ -198,21 +201,25 @@ function maintenanceOperations({ tx, one, date, settle, permitted, lockJob, cons
         for (const d of rows) await emitEvent(c, 'data.deleted', d.account_id, d.request_id, at)
         return rows.length
       })
-      let overdue = { total: 0, alerted: 0 }
-      if (!signal?.aborted) overdue = await tx(c => one(c, `WITH due AS (
-        SELECT request_id FROM cloud_ai.account_deletion_requests
-        WHERE completed_at IS NULL AND requested_at<=$1 AND overdue_alerted_at IS NULL
-        ORDER BY requested_at,request_id LIMIT $2 FOR UPDATE SKIP LOCKED
-      ), marked AS (
-        UPDATE cloud_ai.account_deletion_requests d SET overdue_alerted_at=$3
-        FROM due WHERE d.request_id=due.request_id RETURNING 1
-      ) SELECT (SELECT count(*)::int FROM marked) AS alerted,
-        (SELECT count(*)::int FROM cloud_ai.account_deletion_requests
-         WHERE completed_at IS NULL AND requested_at<=$1) AS total`, [date(at - DELETION_ALERT_MS), limit, now]))
-      const outbox = signal?.aborted ? { outboxStuckByConsumer: {}, outboxAlerts: [] }
-        : await tx(c => maintainOutbox(c, now, limit))
-      return { ...summary, ...outbox, deletionsOverdue: overdue.total, deletionAlertsRaised: overdue.alerted,
-        aborted: signal?.aborted === true }
+      if (signal?.aborted) return { ...summary, outboxStuckByConsumer: {}, outboxAlerts: [],
+        deletionsOverdue: 0, deletionAlertsRaised: 0, aborted: true }
+      // Commit both sets of alert markers together so a failed alert query
+      // cannot consume a marker without returning the corresponding alert.
+      const alerts = await tx(async c => {
+        const overdue = await one(c, `WITH due AS (
+          SELECT request_id FROM cloud_ai.account_deletion_requests
+          WHERE completed_at IS NULL AND requested_at<=$1 AND overdue_alerted_at IS NULL
+          ORDER BY requested_at,request_id LIMIT $2 FOR UPDATE SKIP LOCKED
+        ), marked AS (
+          UPDATE cloud_ai.account_deletion_requests d SET overdue_alerted_at=$3
+          FROM due WHERE d.request_id=due.request_id RETURNING 1
+        ) SELECT (SELECT count(*)::int FROM marked) AS alerted,
+          (SELECT count(*)::int FROM cloud_ai.account_deletion_requests
+           WHERE completed_at IS NULL AND requested_at<=$1) AS total`, [date(at - DELETION_ALERT_MS), limit, now])
+        return { ...await maintainOutbox(c, now, limit),
+          deletionsOverdue: overdue.total, deletionAlertsRaised: overdue.alerted }
+      })
+      return { ...summary, ...alerts, aborted: signal?.aborted === true }
     },
   }
 }

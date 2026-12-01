@@ -103,35 +103,56 @@ function connectionConfig(config, purpose, legacyLoopback = false) {
   })
 }
 
-function loadProductionDatabaseConfig(purpose, { env = process.env, readFile = readFileSync } = {}) {
+function productionDatabaseConfig(purpose, env, readFile) {
   if (!['migration', 'runtime'].includes(purpose)) throw error()
   const raw = env[purpose === 'migration' ? 'CLOUD_AI_MIGRATION_DATABASE_URL' : 'CLOUD_AI_DATABASE_URL']
+  let category = 'database_url_invalid'
   try {
     // Parse the URL here. Passing it to pg would let URL options override TLS and session settings.
     if (typeof raw !== 'string' || !/^postgres(?:ql)?:\/\//.test(raw) || /[\s?#]/.test(raw)) throw error()
     const url = new URL(raw)
     const host = url.hostname.replace(/^\[|\]$/g, '')
+    const identity = { host, port: url.port ? Number(url.port) : 5432,
+      database: url.pathname.slice(1), user: decodeURIComponent(url.username), password: decodeURIComponent(url.password) }
+    category = 'database_tls_invalid'
     const caFile = env.CLOUD_AI_DB_CA_FILE
     const tls = env.CLOUD_AI_DB_TLS ?? 'verify-full'
     if (!['verify-full', 'loopback-only'].includes(tls) || (caFile !== undefined &&
-        (tls !== 'verify-full' || !path.isAbsolute(caFile)))) throw error()
+        (tls !== 'verify-full' || typeof caFile !== 'string' || !path.isAbsolute(caFile) || caFile.includes('\0')))) throw error()
+    const ssl = tls === 'loopback-only' ? false : { rejectUnauthorized: true,
+      ...(caFile !== undefined && readFile && { ca: readFile(caFile, 'utf8') }) }
+    category = 'database_limits_invalid'
     const limits = purpose === 'migration'
       ? { statement_timeout: 60000, lock_timeout: 15000, idle_in_transaction_session_timeout: 30000 }
       : {}
     if (purpose === 'runtime') for (const [key, name] of Object.entries(limitEnv)) {
       const value = env[`CLOUD_AI_DB_${name}`]
       if (value === undefined) continue
-      if (!/^[1-9][0-9]*$/.test(value)) throw error()
-      limits[key] = Number(value)
+      const [, min, max] = runtimeLimits[key]
+      if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) throw error()
+      const number = Number(value)
+      if (number < min || number > max) throw error()
+      limits[key] = number
     }
-    return connectionConfig({ host, port: url.port ? Number(url.port) : 5432,
-      database: url.pathname.slice(1), user: decodeURIComponent(url.username), password: decodeURIComponent(url.password),
-      ssl: tls === 'loopback-only' ? false : { rejectUnauthorized: true, ...(caFile && { ca: readFile(caFile, 'utf8') }) },
-      ...limits,
-    }, purpose)
+    transactionSettings(limits)
+    category = 'database_url_invalid'
+    return connectionConfig({ ...identity, ssl, ...limits }, purpose)
   } catch (failure) {
     if (failure.message === 'database_tls_required') throw new Error('database_tls_required')
-    throw new DatabaseConfigError(purpose, 'production_config', 'invalid_or_unavailable')
+    throw new DatabaseConfigError(purpose, 'production_config', category)
+  }
+}
+
+function loadProductionDatabaseConfig(purpose, { env = process.env, readFile = readFileSync } = {}) {
+  return productionDatabaseConfig(purpose, env, readFile)
+}
+
+function runtimeDatabaseConfigError(env) {
+  if (env.CLOUD_AI_DATABASE_URL === undefined || env.CLOUD_AI_DATABASE_URL === '') return 'database_url_required'
+  try {
+    productionDatabaseConfig('runtime', env)
+  } catch (failure) {
+    return failure.message === 'database_tls_required' ? 'database_tls_invalid' : failure.category
   }
 }
 function inspectPrivateConfigFiles({ localAppData = process.env.LOCALAPPDATA, statFile = statSync } = {}) {
@@ -205,6 +226,7 @@ module.exports = {
   loadMigrationDatabaseConfig: options => load('migration', options),
   loadRuntimeDatabaseConfig: options => load('runtime', options),
   loadProductionDatabaseConfig,
+  runtimeDatabaseConfigError,
   runtimeConnectionConfig: config => connectionConfig(config, 'runtime', true),
   transactionSettings,
 }

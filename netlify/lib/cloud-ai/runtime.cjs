@@ -2,7 +2,7 @@
 
 const { createHmac } = require('node:crypto')
 const { performance } = require('node:perf_hooks')
-const { loadProductionDatabaseConfig } = require('./database-config.cjs')
+const { loadProductionDatabaseConfig, runtimeDatabaseConfigError } = require('./database-config.cjs')
 const { createPostgresRepository } = require('./pg/repository.cjs')
 const { createCloudService, CloudError } = require('./service.cjs')
 const { createVerifiedCloudHandler } = require('./http.cjs')
@@ -28,6 +28,53 @@ function integer(env, name, fallback, max) {
   return Number(value)
 }
 
+function mediaKey(encoded) {
+  if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encoded)) throw new CloudAiConfigError()
+  const key = Buffer.from(encoded, 'base64')
+  if (key.length === 32 && key.toString('base64') === encoded) return key
+  key.fill(0)
+  throw new CloudAiConfigError()
+}
+
+function capacityLimits(env) {
+  return {
+    maxJobsPerMinute: integer(env, 'CLOUD_AI_JOBS_PER_MINUTE', DEFAULT_LIMITS.maxJobsPerMinute, 10000),
+    maxActivePerAccount: integer(env, 'CLOUD_AI_ACTIVE_JOBS_PER_ACCOUNT', DEFAULT_LIMITS.maxActivePerAccount, 1000),
+    maxReferencesPerMinute: integer(env, 'CLOUD_AI_REFERENCE_GRANTS_PER_MINUTE', DEFAULT_LIMITS.maxReferencesPerMinute, 10000),
+  }
+}
+
+function outboxRetrySettings(env) {
+  const base = integer(env, 'CLOUD_AI_OUTBOX_RETRY_BASE_MS', DEFAULT_RETRY.base, 2147483647)
+  const max = integer(env, 'CLOUD_AI_OUTBOX_RETRY_MAX_MS', DEFAULT_RETRY.max, 2147483647)
+  const stuckAfterAttempts = integer(env, 'CLOUD_AI_OUTBOX_STUCK_AFTER_ATTEMPTS', DEFAULT_RETRY.stuckAfterAttempts, 2147483647)
+  if (base > max) throw new CloudAiConfigError()
+  return { base, max, stuckAfterAttempts }
+}
+
+function maintenanceSettings(env) {
+  return {
+    limit: integer(env, 'CLOUD_AI_MAINTENANCE_BATCH_SIZE', 20, 100),
+    metadataRetentionMs: integer(env, 'CLOUD_AI_JOB_METADATA_RETENTION_DAYS', 90, 3650) * 86_400_000,
+  }
+}
+
+function validateCloudAiConfig(env = process.env) {
+  const errors = []
+  const database = runtimeDatabaseConfigError(env)
+  if (database) errors.push(database)
+  const encoded = env.CLOUD_AI_MEDIA_KEY
+  if (encoded === undefined || encoded === '') errors.push('media_key_required')
+  else {
+    try { mediaKey(encoded).fill(0) } catch { errors.push('media_key_invalid') }
+  }
+  for (const [parse, code] of [[capacityLimits, 'capacity_limits_invalid'],
+    [outboxRetrySettings, 'outbox_retry_invalid'], [maintenanceSettings, 'maintenance_limits_invalid']]) {
+    try { parse(env) } catch { errors.push(code) }
+  }
+  return errors.length ? { ok: false, errors } : { ok: true }
+}
+
 function createCloudAiRuntimeFromEnv(env = process.env, { telemetry = defaultSink, provider, creditIntake } = {}) {
   let runtime, closed = false, closing, telemetryKey
   function initialize() {
@@ -36,23 +83,10 @@ function createCloudAiRuntimeFromEnv(env = process.env, { telemetry = defaultSin
     let config, key, limits, outboxRetry
     try {
       config = loadProductionDatabaseConfig('runtime', { env })
-      limits = {
-        maxJobsPerMinute: integer(env, 'CLOUD_AI_JOBS_PER_MINUTE', DEFAULT_LIMITS.maxJobsPerMinute, 10000),
-        maxActivePerAccount: integer(env, 'CLOUD_AI_ACTIVE_JOBS_PER_ACCOUNT', DEFAULT_LIMITS.maxActivePerAccount, 1000),
-        maxReferencesPerMinute: integer(env, 'CLOUD_AI_REFERENCE_GRANTS_PER_MINUTE', DEFAULT_LIMITS.maxReferencesPerMinute, 10000),
-      }
-      outboxRetry = {
-        base: integer(env, 'CLOUD_AI_OUTBOX_RETRY_BASE_MS', DEFAULT_RETRY.base, 2147483647),
-        max: integer(env, 'CLOUD_AI_OUTBOX_RETRY_MAX_MS', DEFAULT_RETRY.max, 2147483647),
-        stuckAfterAttempts: integer(env, 'CLOUD_AI_OUTBOX_STUCK_AFTER_ATTEMPTS', DEFAULT_RETRY.stuckAfterAttempts, 2147483647),
-      }
-      if (outboxRetry.base > outboxRetry.max) throw new CloudAiConfigError()
-      const encoded = env.CLOUD_AI_MEDIA_KEY
-      if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encoded)) throw new CloudAiConfigError()
-      key = Buffer.from(encoded, 'base64')
-      if (key.length !== 32 || key.toString('base64') !== encoded) throw new CloudAiConfigError()
+      limits = capacityLimits(env)
+      outboxRetry = outboxRetrySettings(env)
+      key = mediaKey(env.CLOUD_AI_MEDIA_KEY)
     } catch {
-      key?.fill(0)
       throw new CloudAiConfigError()
     }
     let repository
@@ -146,8 +180,7 @@ async function runCloudAiMaintenance(env = process.env, { now = Date.now, signal
     const { outboxAlerts, ...summary } = await runtime.maintain({
       at: typeof now === 'function' ? now() : now,
       signal,
-      limit: integer(env, 'CLOUD_AI_MAINTENANCE_BATCH_SIZE', 20, 100),
-      metadataRetentionMs: integer(env, 'CLOUD_AI_JOB_METADATA_RETENTION_DAYS', 90, 3650) * 86_400_000,
+      ...maintenanceSettings(env),
     })
     reportDeletionOverdue(telemetry, summary.deletionAlertsRaised)
     for (const { consumer, eventId } of outboxAlerts) reportOutboxStuck(telemetry, consumer, eventId)
@@ -159,4 +192,4 @@ async function runCloudAiMaintenance(env = process.env, { now = Date.now, signal
   }
 }
 
-module.exports = { createCloudAiRuntimeFromEnv, runCloudAiMaintenance, CloudAiConfigError }
+module.exports = { createCloudAiRuntimeFromEnv, validateCloudAiConfig, runCloudAiMaintenance, CloudAiConfigError }

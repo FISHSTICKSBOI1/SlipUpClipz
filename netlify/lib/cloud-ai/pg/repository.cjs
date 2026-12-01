@@ -105,6 +105,18 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     await c.query(`INSERT INTO cloud_ai.outbox(outbox_id,job_id,kind,available_at) VALUES($1,$2,$3,$4)
       ON CONFLICT(job_id,kind) DO UPDATE SET completed=false,available_at=LEAST(cloud_ai.outbox.available_at,EXCLUDED.available_at)`,[randomUUID(),id,kind,date(at)])
   }
+  // The caller holds the job lock also required by markDispatch. A missing
+  // dispatch marker is durable proof that no provider request was started.
+  async function releaseUndispatched(c,id,at){
+    const changed=await c.query(`UPDATE cloud_ai.job_executions SET state='released',completed_at=$2,
+      last_discover_disposition='absent_fenced',completion_evidence=jsonb_build_object(
+        'executionId',execution_id,'terminal',true,'fenced',true,'durable',true,
+        'disposition','absent_fenced','source','not_dispatched')
+      WHERE job_id=$1 AND state='occupied' AND dispatch_started_at IS NULL`,[id,date(at)])
+    if(!changed.rowCount)return false
+    await c.query("UPDATE cloud_ai.jobs SET provider_state='released' WHERE job_id=$1",[id])
+    return true
+  }
   async function settle(c,j,{status,at,error,writeId,outputExpiresAt,canCapture}){
     if(!ACTIVE.has(j.status))return view(job(j))
     if(status==='succeeded'){
@@ -115,6 +127,8 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     if(!['succeeded','failed','cancelled'].includes(status))fail('invalid_request')
     if(status==='failed'&&productionContract&&await consentRevoked(c,j.account_id,j.consent_id))error='consent_revoked'
     const success=status==='succeeded'
+    if(productionContract&&j.provider_state==='occupied'&&await releaseUndispatched(c,j.job_id,at))
+      j.provider_state='released'
     const changed=await c.query(`UPDATE cloud_ai.accounts SET held=held-$2,balance=balance-$3 WHERE account_id=$1 AND held>=$2`,[j.account_id,j.cost,success?j.cost:0])
     if(changed.rowCount!==1)fail('ledger_invariant',503)
     await c.query(`INSERT INTO cloud_ai.ledger_entries(entry_id,account_id,job_id,kind,credits,created_at) VALUES($1,$2,$3,$4,$5,$6)`,[`settle:${j.job_id}`,j.account_id,j.job_id,success?'capture':'release',j.cost,date(at)])
@@ -175,7 +189,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     ...(privateAudio && {privateAudio}),
     ...(productionContract && {
       ...deliveryOperations(tx,one,fn=>tx(fn,pool,1),outboxRetry),
-      ...(privateAudio && maintenanceOperations({tx,one,date,settle,permitted,lockJob,consentSQL})),
+      ...(privateAudio && maintenanceOperations({tx,one,date,settle,permitted,lockJob,releaseUndispatched,consentSQL})),
       recordConsent: ({owner,version})=>tx(async c=>{
         await account(c,owner)
         await ensureAccountOpen(c,owner)
@@ -348,7 +362,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
     settle:args=>tx(async c=>settle(c,await lockJob(c,args.id,args.owner),args)),
     authorizeOutput:({id,owner,at})=>tx(async c=>{
       if(!uuid(id))fail('job_not_found',404)
-      const j=await one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 AND account_id=$2',[id,owner]);if(!j)fail('job_not_found',404)
+      const j=await one(c,'SELECT * FROM cloud_ai.jobs WHERE job_id=$1 AND account_id=$2',[id,owner]);if(!j||j.scrubbed_at)fail('job_not_found',404)
       if(j.status!=='succeeded'||ms(j.output_expires_at)<=at)fail('output_unavailable',410)
       if(!await permitted(c,j,at)){
         if(productionContract&&await consentRevoked(c,owner,j.consent_id))fail('consent_revoked',403)
@@ -390,9 +404,17 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
         const due=await tx(async c=>(await c.query(`SELECT j.job_id FROM cloud_ai.jobs j WHERE status IN ('queued','running')
           AND (expires_at<=$2 OR (status='running' AND run_until<=$2) OR NOT ${consentSQL}) ORDER BY expires_at,job_id LIMIT $1`,[100,date(at),privateReferences])).rows)
         for(const r of due)await tx(async c=>{const j=await lockJob(c,r.job_id);if(ACTIVE.has(j.status)&&(ms(j.expires_at)<=at||(j.status==='running'&&ms(j.run_until)<=at)||!await permitted(c,j,at)))await settle(c,j,{status:'failed',at,error:'expired_or_permission_revoked'})})
-        const expired=await tx(async c=>(await c.query(`SELECT j.job_id FROM cloud_ai.jobs j WHERE status='succeeded' AND NOT output_pending AND
+        const expired=await tx(async c=>(await c.query(`SELECT j.job_id FROM cloud_ai.jobs j WHERE status='succeeded' AND NOT output_pending
+          ${privateAudio ? `AND EXISTS(SELECT FROM cloud_ai.job_writes w JOIN cloud_ai.private_media_objects m USING(write_id)
+            WHERE w.job_id=j.job_id AND m.ciphertext IS NOT NULL)` : ''}
+          AND
           (output_expires_at<=$2 OR NOT ${consentSQL}) ORDER BY output_expires_at,job_id LIMIT $1`,[100,date(at),privateReferences])).rows)
-        for(const r of expired)await tx(async c=>{const j=await lockJob(c,r.job_id);if(j.status==='succeeded'&&(ms(j.output_expires_at)<=at||!await permitted(c,j,at))){await c.query('UPDATE cloud_ai.jobs SET output_pending=true,output_expires_at=LEAST(output_expires_at,$2) WHERE job_id=$1',[r.job_id,date(at)]);await enqueue(c,r.job_id,'cleanup_output',at)}})
+        for(const r of expired)await tx(async c=>{
+          const j=await lockJob(c,r.job_id)
+          if(j.scrubbed_at||j.output_pending||j.status!=='succeeded'||(ms(j.output_expires_at)>at&&await permitted(c,j,at)))return
+          await c.query('UPDATE cloud_ai.jobs SET output_pending=true,output_expires_at=LEAST(output_expires_at,$2) WHERE job_id=$1',[r.job_id,date(at)])
+          await enqueue(c,r.job_id,'cleanup_output',at)
+        })
         return await tx(async c=>{
           const ids=(await c.query(`SELECT j.job_id FROM cloud_ai.jobs j WHERE status NOT IN ('queued','running') AND
             (reference_pending OR output_pending OR provider_state='occupied' OR write_state='pending')

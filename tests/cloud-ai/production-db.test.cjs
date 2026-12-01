@@ -212,14 +212,14 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
     const sha256 = 'a'.repeat(64)
     const policy = { ...DEFAULT_POLICY, maxActivePerAccount: 4 }
     await migrator.query('UPDATE cloud_ai.cloud_capacity SET max_active_per_account=4')
-    const admission = async (owner, key) => {
-      const ref = { sha256, bytes: 48044, durationMs: 1000, version: 'synthetic-v1', expiresAt: at + 60000 }
+    const admission = async (owner, key, createdAt = at) => {
+      const ref = { sha256, bytes: 48044, durationMs: 1000, version: 'synthetic-v1', expiresAt: createdAt + 60000 }
       const expires = new Date(ref.expiresAt)
       await migrator.query(`INSERT INTO cloud_ai.consents VALUES ($1,$2,$3,'voice-cloning','verified','synthetic',$4)`,
         [`consent-${key}`, owner, sha256, expires])
       await migrator.query('INSERT INTO cloud_ai.media_references VALUES ($1,$2,$3,$4,$5,$6,$7,NULL)',
         [key, owner, sha256, ref.bytes, ref.durationMs, ref.version, expires])
-      return { owner, ref, at, policy, fingerprint: sha256, request: {
+      return { owner, ref, at: createdAt, policy, fingerprint: sha256, request: {
         key, referenceId: key, consentId: `consent-${key}`, text: 'Synthetic', refText: 'Synthetic',
       } }
     }
@@ -336,6 +336,9 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       const uploadPath=`/cloud-ai/references/${referenceId}`
       const u=(await admin.query('SELECT write_id,expires_at FROM cloud_ai.reference_uploads WHERE reference_id=$1',[referenceId])).rows[0]
       const target={referenceId,owner:accountId,writeId:u.write_id,objectKey:`tmp/references/${referenceId}`}
+      const otherId=await runtime.resolveAccount('auth0|other-encrypted-media')
+      await assert.rejects(reader.privateAudio.fence({...target,owner:otherId}),{code:'storage_forbidden'})
+      await assert.rejects(reader.privateAudio.fence({...target,writeId:randomUUID()}),{code:'storage_forbidden'})
       const stage=await runtime.handleCloudAi({httpMethod:'POST',path:uploadPath,
         body:audio.toString('base64'),isBase64Encoded:true},identity)
       assert.equal(stage.statusCode,200,stage.body)
@@ -376,6 +379,7 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       }}),true)
       const write=await repo.beginWrite({id:outputJob.id,policy,at})
       const target={owner:'synthetic-output',writeId:write.id,objectKey:write.objectKey}
+      await assert.rejects(media.deleteOutput(outputJob.id,{...target,owner:'refundable'}),{code:'storage_forbidden'})
       const expiresAt=Date.now()+1000
       const audio=wav()
       assert.equal((await media.putOutput(outputJob.id,audio,expiresAt,target)).durable,true)
@@ -583,18 +587,28 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       await repo.settle({ id: admitted.id, status: 'succeeded', writeId: write.id, outputExpiresAt, at: jobAt })
       await admin.query('INSERT INTO cloud_ai.job_secrets VALUES($1,$2,$3)', [admitted.id, 'legacy prompt', 'legacy reference text'])
       const run = now => runCloudAiMaintenance(hardenedEnv, { now, telemetry })
+      const early = await Promise.all([run(jobAt + 1), run(jobAt + 1)])
+      assert.equal(early.reduce((n, result) => n + result.textsErased, 0), 1)
+      assert.deepEqual(await media.readOutput(admitted.id, { owner, writeId: write.id, objectKey: write.objectKey }), audio)
       const now = Date.now() + 6 * 60_000
       const batches = await Promise.all([run(now), run(now)])
-      assert.equal(batches.reduce((n, result) => n + result.textsErased, 0), 1)
+      assert.equal(batches.reduce((n, result) => n + result.textsErased, 0), 0)
       assert.equal((await admin.query('SELECT state FROM cloud_ai.reference_uploads WHERE reference_id=$1',
         [referenceId])).rows[0].state, 'deleted')
       assert.deepEqual((await admin.query('SELECT ciphertext,sha256,expires_at FROM cloud_ai.private_media_objects WHERE write_id=$1',
         [write.id])).rows[0], { ciphertext: null, sha256: null, expires_at: null })
       assert.equal((await repo.getOwned({ id: admitted.id, owner })).status, 'succeeded')
+      await broker.sweep({ at: now, workerId: randomUUID() })
+      assert.equal((await admin.query('SELECT output_pending FROM cloud_ai.jobs WHERE job_id=$1',
+        [admitted.id])).rows[0].output_pending, false)
       assert.equal((await run(now)).textsErased, 0)
       const old = jobAt + 90 * 86_400_000
       await Promise.all([run(old), run(old)])
       await assert.rejects(repo.getOwned({ id: admitted.id, owner }), { code: 'job_not_found' })
+      const read = await runtime.handleCloudAi({ httpMethod: 'GET', path: `/cloud-ai/jobs/${admitted.id}/audio` },
+        { accountId: owner, scopes: ['cloud-ai:generate'] })
+      assert.equal(read.statusCode, 404)
+      assert.deepEqual(JSON.parse(read.body), { error: 'job_not_found' })
       assert.equal((await run(old)).jobsScrubbed, 0)
     })
 
@@ -934,6 +948,17 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       } })
       assert.equal((await run(due - 1)).deletionsOverdue, 0)
       assert.deepEqual(alerts, [])
+      await admin.query('BEGIN')
+      try {
+        await admin.query('LOCK TABLE cloud_ai.outbox_consumer_failures IN ACCESS EXCLUSIVE MODE')
+        await assert.rejects(runCloudAiMaintenance({ ...hardenedEnv, CLOUD_AI_DB_LOCK_MS: '100' },
+          { now: due, telemetry: event => { if (event.code === 'deletion_overdue') alerts.push(event) } }),
+        { code: 'database_unavailable' })
+        const { rows: [request] } = await admin.query(
+          'SELECT overdue_alerted_at FROM cloud_ai.account_deletion_requests WHERE request_id=$1', [requestId])
+        assert.equal(request.overdue_alerted_at, null)
+        assert.deepEqual(alerts, [])
+      } finally { await admin.query('ROLLBACK') }
       const results = await Promise.all([run(due), run(due)])
       assert.deepEqual(results.map(result => result.deletionsOverdue), [1, 1])
       assert.equal(results.reduce((total, result) => total + result.deletionAlertsRaised, 0), 1)
@@ -945,6 +970,45 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       assert.equal((await run(due + 3)).deletionsOverdue, 0)
       assert.equal((await repo.requestAccountDeletion({ owner, at: due + 4 })).requestId, requestId)
       assert.deepEqual(alerts, [{ code: 'deletion_overdue', count: 1 }])
+    })
+    await t.test('undispatched claims release capacity on cancel or restart and old terminal claims are repaired', async () => {
+      const startedAt = Date.now()
+      const claim = async owner => {
+        await grant(owner, owner)
+        const input = await admission(owner, owner, startedAt)
+        input.ref.expiresAt = startedAt + 5_000
+        const job = await repo.admit(input)
+        const workerId = randomUUID()
+        const running = await repo.claim({ id: job.id, workerId, policy, at: startedAt })
+        assert.ok(running?.executionId)
+        return { id: job.id, executionId: running.executionId, workerId }
+      }
+      const cancelled = await claim('undispatched-cancel')
+      const options = { id: cancelled.id, owner: 'undispatched-cancel', status: 'cancelled', at: startedAt + 1 }
+      const results = await Promise.all([repo.settle(options), repo.settle(options)])
+      assert.ok(results.every(job => job.status === 'cancelled' && job.chargedCredits === 0))
+      assert.equal((await repo.get({ id: cancelled.id })).providerState, 'released')
+      assert.equal(await repo.markDispatch({ ...cancelled, at: startedAt + 1 }), false)
+      assert.deepEqual(await repo.balance({ owner: 'undispatched-cancel' }), { available: 1, reserved: 0 })
+
+      // Recreate a terminal occupied row left by the previous settlement code.
+      await admin.query('UPDATE cloud_ai.jobs SET provider_state=\'occupied\' WHERE job_id=$1', [cancelled.id])
+      await admin.query(`UPDATE cloud_ai.job_executions SET state='occupied',completed_at=NULL,
+        completion_evidence=NULL,last_discover_disposition=NULL WHERE job_id=$1`, [cancelled.id])
+      const deletion = await repo.requestAccountDeletion({ owner: 'undispatched-cancel', at: startedAt + 2 })
+      const expired = await claim('undispatched-expiry')
+      const run = () => runCloudAiMaintenance(hardenedEnv, { now: startedAt + 6_000, telemetry })
+      const passes = [...await Promise.all([run(), run()]), await run()]
+      assert.equal(passes.reduce((total, pass) => total + pass.undispatchedExecutionsReleased, 0), 1)
+      assert.equal((await repo.get({ id: expired.id })).providerState, 'released')
+      assert.equal((await repo.getOwned({ id: expired.id, owner: 'undispatched-expiry' })).status, 'failed')
+      assert.deepEqual(await repo.balance({ owner: 'undispatched-expiry' }), { available: 1, reserved: 0 })
+      assert.deepEqual(await repo.requestAccountDeletion({ owner: 'undispatched-cancel', at: startedAt + 6_000 }),
+        { ...deletion, state: 'completed' })
+      const { rows } = await admin.query(`SELECT job_id,array_agg(kind ORDER BY kind) AS entries
+        FROM cloud_ai.ledger_entries WHERE job_id=ANY($1::uuid[]) GROUP BY job_id`, [[cancelled.id, expired.id]])
+      assert.equal(rows.length, 2)
+      assert.ok(rows.every(row => row.entries.join() === 'release,reserve'))
     })
     const { purchaseReversalCases } = require('./purchase-reversal-cases.cjs')
     await purchaseReversalCases(t, { admin, migrator, config, repos, env: hardenedEnv, admission, at })

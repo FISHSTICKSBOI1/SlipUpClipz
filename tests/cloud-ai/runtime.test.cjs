@@ -5,7 +5,7 @@ const { test } = require('node:test')
 const { execFileSync } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
 const { Pool } = require('./pg-driver.cjs')
-const { createCloudAiRuntimeFromEnv, runCloudAiMaintenance, CloudAiConfigError } = require('../../netlify/lib/cloud-ai/runtime.cjs')
+const { createCloudAiRuntimeFromEnv, validateCloudAiConfig, runCloudAiMaintenance, CloudAiConfigError } = require('../../netlify/lib/cloud-ai/runtime.cjs')
 const { deliveryOperations } = require('../../netlify/lib/cloud-ai/pg/events.cjs')
 const { reportDeletionOverdue } = require('../../netlify/lib/cloud-ai/telemetry.cjs')
 
@@ -18,6 +18,39 @@ const identity = { accountId: randomUUID(), scopes: ['cloud-ai:generate'] }
 const job = { httpMethod: 'POST', path: '/cloud-ai/jobs', body: JSON.stringify({
   idempotencyKey: randomUUID(), referenceId: randomUUID(), consentId: randomUUID(), text: 'test', refText: 'test',
 }) }
+
+test('config preflight parses only and returns fixed codes without logging or connecting', t => {
+  const connect = t.mock.method(Pool.prototype, 'connect', () => assert.fail('opened a database connection'))
+  const log = t.mock.method(console, 'info', () => assert.fail('logged configuration'))
+  const remote = { ...config, CLOUD_AI_DATABASE_URL: config.CLOUD_AI_DATABASE_URL.replace('127.0.0.1', 'db.example.test'),
+    CLOUD_AI_DB_TLS: 'verify-full', CLOUD_AI_DB_CA_FILE: require('node:path').resolve(__dirname, 'no-test-ca.pem') }
+  assert.deepEqual(validateCloudAiConfig(config), { ok: true })
+  assert.deepEqual(validateCloudAiConfig(remote), { ok: true })
+  assert.deepEqual(validateCloudAiConfig({}), { ok: false, errors: ['database_url_required', 'media_key_required'] })
+  const invalid = (overrides, ...errors) =>
+    assert.deepEqual(validateCloudAiConfig({ ...config, ...overrides }), { ok: false, errors })
+  for (const url of ['https://db.example.test', 'postgresql://db.example.test',
+    config.CLOUD_AI_DATABASE_URL + '?sslmode=disable', config.CLOUD_AI_DATABASE_URL.replace('cloud_ai_app', 'cloud_ai_migrator'),
+    config.CLOUD_AI_DATABASE_URL.replace(':5432', ':65536'), config.CLOUD_AI_DATABASE_URL.replace('127.0.0.1', 'bad..host')]) {
+    invalid({ CLOUD_AI_DATABASE_URL: url }, 'database_url_invalid')
+  }
+  invalid({ CLOUD_AI_DATABASE_URL: remote.CLOUD_AI_DATABASE_URL }, 'database_tls_invalid')
+  invalid({ CLOUD_AI_DB_TLS: 'require' }, 'database_tls_invalid')
+  invalid({ CLOUD_AI_DB_TLS: 'verify-full', CLOUD_AI_DB_CA_FILE: 'relative-ca.pem' }, 'database_tls_invalid')
+  const noncanonical = Buffer.alloc(32).toString('base64').slice(0, -2) + 'B='
+  for (const key of [noncanonical, Buffer.alloc(31).toString('base64'), config.CLOUD_AI_MEDIA_KEY.trimEnd() + '\n']) {
+    invalid({ CLOUD_AI_MEDIA_KEY: key }, 'media_key_invalid')
+  }
+  for (const [key, value] of Object.entries({ POOL_MAX: '33', POOL_IDLE_MS: '999', POOL_LIFETIME_SECONDS: '0',
+    CONNECT_MS: '1e3', STATEMENT_MS: '1000', LOCK_MS: '10001', IDLE_TRANSACTION_MS: 1000 })) {
+    invalid({ [`CLOUD_AI_DB_${key}`]: value }, 'database_limits_invalid')
+  }
+  invalid({ CLOUD_AI_MEDIA_KEY: 'private-key-placeholder', CLOUD_AI_JOBS_PER_MINUTE: '01',
+    CLOUD_AI_OUTBOX_RETRY_BASE_MS: '300001', CLOUD_AI_MAINTENANCE_BATCH_SIZE: '101' },
+  'media_key_invalid', 'capacity_limits_invalid', 'outbox_retry_invalid', 'maintenance_limits_invalid')
+  assert.equal(connect.mock.callCount(), 0)
+  assert.equal(log.mock.callCount(), 0)
+})
 
 test('runtime is lazy and checks replay and revocation before rejecting an unavailable job', async t => {
   const queries = []
