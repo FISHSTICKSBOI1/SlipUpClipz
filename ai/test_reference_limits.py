@@ -10,12 +10,20 @@ import unittest
 import numpy as np
 import soundfile as sf
 
-from reference_audio import (
-    MAX_REFERENCE_TEXT_CHARS,
-    MAX_WAV_BYTES,
-    fit_reference_transcript,
-    reference_wav_problem,
-)
+try:
+    from .reference_audio import (
+        MAX_REFERENCE_TEXT_CHARS,
+        MAX_WAV_BYTES,
+        fit_reference_transcript,
+        reference_wav_problem,
+    )
+except ImportError:
+    from reference_audio import (
+        MAX_REFERENCE_TEXT_CHARS,
+        MAX_WAV_BYTES,
+        fit_reference_transcript,
+        reference_wav_problem,
+    )
 
 REFERENCE_FILE_SECONDS = {
     "ref-1s.wav": 0.94,
