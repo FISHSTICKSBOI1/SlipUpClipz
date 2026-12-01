@@ -49,6 +49,7 @@ const productionManifest = [
   ['production-migrations/017_outbox_pull.sql', 'a545ab28937b0614b21c196e4456bce6f2cd95dd6a796f34a989f4a6dba0ce7d'],
   ['production-migrations/018_outbox_receipts.sql', '2ff3631b2c2e29a36f6d22c07cf8d96f52624d81ccd520d0c16bd82ed6d116e5'],
   ['production-migrations/019_outbox_consumer_failures.sql', 'd4a1df520cca8428aa3504f715e2107932576a7767990a2fc4be4394c6c79e6b'],
+  ['production-migrations/020_purchase_reversal_cap.sql', '20614537086d5e447aea86c962cf9a0e906309d8e91a52cde6084b81ee8b6893'],
 ]
 function productionMigrationFiles() {
   let previous = 0

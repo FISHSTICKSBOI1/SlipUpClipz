@@ -28,6 +28,7 @@ test('production manifest pins the ordered shared database migrations', () => {
     '017_outbox_pull.sql',
     '018_outbox_receipts.sql',
     '019_outbox_consumer_failures.sql',
+    '020_purchase_reversal_cap.sql',
   ])
   assert.equal(production[0].checksum, migrationFiles()[0].checksum)
 })
@@ -70,7 +71,7 @@ test('production settings require verify-full off numeric loopback and constrain
 })
 
 const bin = process.env.SLIPUP_CLOUD_TEST_PG_BIN
-test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bin, timeout: 90000 }, async t => {
+test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bin, timeout: 180000 }, async t => {
   const { Client, Pool } = require('./pg-driver.cjs')
   const { migrateProduction, productionMigrationFiles } = require('../../netlify/lib/cloud-ai/pg/migrate.cjs')
   const { createPostgresRepository } = require('../../netlify/lib/cloud-ai/pg/repository.cjs')
@@ -171,9 +172,11 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       resolveSku: ({ source, sku, purchaseEventId }) => source === 'stripe' && sku === 'one' ? {
         ...mapping, ...(disputes.has(purchaseEventId) && {originalPurchaseEventId:disputes.get(purchaseEventId)}),
       } : null,
-      resolveReversal: ({ purchaseEventId }) => ({
-        ...mapping, owner: owners.get(purchaseEventId) ?? 'refundable', credits: 1, occurredAt: at,
-      }),
+      resolveReversal: ({ purchaseEventId, reason }) => {
+        const win = reason === 'chargeback' && [...disputes].find(([, original]) => original === purchaseEventId)?.[0]
+        return { ...mapping, owner: owners.get(purchaseEventId) ?? 'refundable', credits: 1, occurredAt: at,
+          ...(win && { disputeId: win.slice('stripe:'.length, -':won'.length) }) }
+      },
     }
     const repo = createPostgresRepository({ config, creditIntake })
     repos.push(repo)
@@ -205,25 +208,6 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       assert.equal(new Set(ids).size,1)
       assert.match(ids[0],/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/)
       assert.notEqual(await repo.resolveAccount('auth0|different-login'),ids[0])
-    })
-    await t.test('all purchase, dispute and win arrival orders converge with stable duplicate IDs', async () => {
-      const disputesOnly=['grw','gwr','rgw','rwg','wgr','wrg']
-      const withRefund=disputesOnly.flatMap(order=>Array.from({length:4},(_,i)=>order.slice(0,i)+'f'+order.slice(i)))
-      for (const [n,order] of [...disputesOnly,...withRefund].entries()) {
-        const owner=`ordering-${n}`, original=`invoice-${n}`, win=`dispute-${n}:won`
-        owners.set(`stripe:${original}`,owner)
-        disputes.set(`stripe:${win}`,`stripe:${original}`)
-        const steps={g:()=>grant(original,owner),r:()=>reverse(original,'chargeback'),w:()=>grant(win,owner),f:()=>reverse(original)}
-        const seen=new Set()
-        for(const step of order){
-          const a=await steps[step](), b=await steps[step]()
-          assert.equal(a.duplicate,false)
-          assert.deepEqual(b,{...a,duplicate:true})
-          seen.add(step)
-          const expected=seen.has('g') && !seen.has('f') && (!seen.has('r') || seen.has('w')) ? 1 : 0
-          assert.deepEqual(await repo.balance({owner}),{available:expected,reserved:0})
-        }
-      }
     })
     const sha256 = 'a'.repeat(64)
     const policy = { ...DEFAULT_POLICY, maxActivePerAccount: 4 }
@@ -962,6 +946,8 @@ test('production migrations and ledger on disposable PostgreSQL 17', { skip: !bi
       assert.equal((await repo.requestAccountDeletion({ owner, at: due + 4 })).requestId, requestId)
       assert.deepEqual(alerts, [{ code: 'deletion_overdue', count: 1 }])
     })
+    const { purchaseReversalCases } = require('./purchase-reversal-cases.cjs')
+    await purchaseReversalCases(t, { admin, migrator, config, repos, env: hardenedEnv, admission, at })
   } catch (error) {
     primary = error
     throw error

@@ -123,6 +123,11 @@ function createCloudAiRuntimeFromEnv(env = process.env, { telemetry = defaultSin
       if (!repository.reverseGrant) throw new CloudError('cloud_unavailable', 503)
       return repository.reverseGrant(options)
     },
+    async applyCumulativeRefund(options) {
+      const { repository } = initialize()
+      if (!repository.applyCumulativeRefund) throw new CloudError('cloud_unavailable', 503)
+      return repository.applyCumulativeRefund(options)
+    },
     close() {
       closed = true
       return closing ??= (async () => {

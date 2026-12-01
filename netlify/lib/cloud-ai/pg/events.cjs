@@ -95,7 +95,8 @@ function deliveryOperations(tx, one, receiptTx, overrides) {
         }
         const { rows } = await c.query(`${orderingBlockers}
           SELECT e.event_id,e.kind,e.occurred_at,e.account_id,e.subject_id,e.credits,
-            ${purchaseKey} AS purchase_key,r.intake_reason AS reason
+            ${purchaseKey} AS purchase_key,
+            COALESCE(r.intake_reason,CASE WHEN r.refund_cumulative_credits IS NOT NULL THEN 'refund' END) AS reason
           FROM cloud_ai.event_subscriptions s JOIN cloud_ai.account_events e USING(event_id)
           LEFT JOIN ${failureTable} f USING(consumer,event_id)
           ${purchaseJoins}

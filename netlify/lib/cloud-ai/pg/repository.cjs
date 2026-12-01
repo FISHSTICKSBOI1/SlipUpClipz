@@ -45,7 +45,7 @@ function createPostgresRepository({ config=defaultConfig(), pool:injectedPool, p
   const one=async(c,sql,args=[])=> (await c.query(sql,args)).rows[0]
   const consentSQL=productionContract ? `(${verifiedConsentSQL} AND NOT EXISTS
     (SELECT 1 FROM cloud_ai.account_deletion_requests d WHERE d.account_id=j.account_id))` : verifiedConsentSQL
-  const purchases=require('./purchases.cjs').purchaseOperations({tx,one,account,number,date,creditIntake,additionalGrantSource,
+  const purchases=require('./purchases.cjs').purchaseOperations({tx,one,account,number,date,creditIntake,additionalGrantSource,productionContract,
     emitEvent:productionContract ? emitEvent : undefined})
   const settings=transactionSettings(config)
   const localSettings=['SET LOCAL search_path TO pg_catalog',
