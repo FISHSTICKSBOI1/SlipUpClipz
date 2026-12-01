@@ -184,7 +184,7 @@ const localEnv = {
   CLOUD_AI_ENABLED: 'false',
   DATABASE_URL: 'postgresql://user:pass@localhost:5432/credits',
 }
-const sku = 'dev-credit-pack'
+const sku = 'dev-seed'
 
 for (const [name, overrides] of [
   ['production NODE_ENV', { NODE_ENV: 'production' }],
@@ -225,17 +225,26 @@ for (const host of ['localhost', '127.0.0.1', '[::1]']) {
     assert.deepEqual(result, grantResult)
     assert.equal(grantCredits.mock.callCount(), 1)
     const [{ purchaseEventId, occurredAt, ...request }] = grantCredits.mock.calls[0].arguments
-    assert.match(purchaseEventId, /^dev:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
-    assert.equal(new Date(occurredAt).toISOString(), occurredAt)
-    assert.deepEqual(request, { accountId, sku, source: 'dev', credits: devConfig.skuCredits[sku] })
+    assert.match(purchaseEventId, /^dev:seed_[0-9a-f]{48}$/)
+    assert.ok(Number.isSafeInteger(occurredAt))
+    assert.deepEqual(request, { accountId, sku: 'dev-seed', source: 'dev', credits: devConfig.skuCredits[sku] })
   })
 }
 
 test('dev grant refuses an SKU absent from the injected map', async (t) => {
   const grantCredits = t.mock.fn()
 
-  await assert.rejects(grantDevCredits({ accountId, sku: 'unconfigured-pack' }, {
-    grantCredits, config: devConfig, env: localEnv,
+  await assert.rejects(grantDevCredits({ accountId, sku }, {
+    grantCredits, config: { skuCredits: {} }, env: localEnv,
+  }), { message: 'entitlements_dev_grant_invalid_sku' })
+  assert.equal(grantCredits.mock.callCount(), 0)
+})
+
+test('dev grant refuses a different SKU even when the injected map contains it', async (t) => {
+  const grantCredits = t.mock.fn()
+
+  await assert.rejects(grantDevCredits({ accountId, sku: 'other-pack' }, {
+    grantCredits, config: { skuCredits: { 'other-pack': 10 } }, env: localEnv,
   }), { message: 'entitlements_dev_grant_invalid_sku' })
   assert.equal(grantCredits.mock.callCount(), 0)
 })

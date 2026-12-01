@@ -1,6 +1,6 @@
 'use strict'
 
-const { randomUUID } = require('node:crypto')
+const { randomBytes } = require('node:crypto')
 
 function isLoopbackDatabaseUrl(value) {
   if (typeof value !== 'string' || !/^postgres(?:ql)?:\/\//i.test(value) || /[\s\x00-\x1f\x7f]/.test(value)) {
@@ -28,18 +28,18 @@ async function grantDevCredits({ accountId, sku }, { grantCredits, config, env =
   }
 
   const skuCredits = config?.skuCredits
-  const credits = typeof sku === 'string' && sku && skuCredits && Object.hasOwn(skuCredits, sku)
+  const credits = sku === 'dev-seed' && skuCredits && Object.hasOwn(skuCredits, sku)
     ? skuCredits[sku] : undefined
   if (!Number.isSafeInteger(credits) || credits <= 0) throw Error('entitlements_dev_grant_invalid_sku')
   if (typeof accountId !== 'string' || !accountId.trim()) throw Error('entitlements_dev_grant_invalid_account')
 
   return grantCredits({
-    purchaseEventId: `dev:${randomUUID()}`,
+    purchaseEventId: `dev:seed_${randomBytes(24).toString('hex')}`,
     source: 'dev',
     accountId,
     sku,
     credits,
-    occurredAt: new Date().toISOString(),
+    occurredAt: Date.now(),
   })
 }
 
