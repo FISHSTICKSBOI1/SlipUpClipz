@@ -106,6 +106,13 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     }
   }, [])
 
+  const cancelScheduledRestart = useCallback(() => {
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current)
+      restartTimerRef.current = null
+    }
+  }, [])
+
   const teardownRecording = useCallback(() => {
     stopLevelTimer()
     stopGraph()
@@ -194,6 +201,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
   const startListening = useCallback(async (): Promise<boolean> => {
     if (isTestingRef.current) return false
 
+    cancelScheduledRestart()
     const token = ++startTokenRef.current
     const config = captureConfigRef.current
     const isMicrophoneSource = config.source === 'microphone'
@@ -258,6 +266,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       if (isMicrophoneSource) actualDeviceIdRef.current = actualId
 
       track.addEventListener('ended', () => {
+        if (streamRef.current !== stream) return
         logClipPipeline('buffer:trackEnded', {})
         scheduleAutoRestartRef.current('track-ended')
       })
@@ -284,6 +293,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       if (usingSystemLoopbackRef.current) {
         usingSystemLoopbackRef.current = false
         await releaseSystemAudioCapture()
+        if (!stillCurrent()) return false
       }
       logClipPipelineError('buffer:captureFailed', caught, { replayAudioSource: config.source })
       setError(getMicrophoneErrorMessage(caught))
@@ -295,7 +305,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
         isStartingRef.current = false
       }
     }
-  }, [attachPcmCapture, publishLevels, stopLevelTimer])
+  }, [attachPcmCapture, cancelScheduledRestart, publishLevels, stopLevelTimer])
 
   startListeningRef.current = startListening
 
@@ -416,21 +426,23 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     }
   }, [])
 
+  const stopListening = useCallback(() => {
+    startTokenRef.current += 1
+    isStartingRef.current = false
+    cancelScheduledRestart()
+    setIsRequestingMic(false)
+    teardownRef.current()
+  }, [cancelScheduledRestart])
+
   useEffect(() => {
     mountedRef.current = true
     void startListeningRef.current()
     return () => {
       mountedRef.current = false
       isTestingRef.current = false
-      startTokenRef.current += 1
-      isStartingRef.current = false
-      if (restartTimerRef.current !== null) {
-        window.clearTimeout(restartTimerRef.current)
-        restartTimerRef.current = null
-      }
-      teardownRef.current()
+      stopListening()
     }
-  }, [captureConfig.source, captureConfig.virtualAudioInputDeviceId, captureConfig.audioInputDeviceId])
+  }, [captureConfig.source, captureConfig.virtualAudioInputDeviceId, captureConfig.audioInputDeviceId, stopListening])
 
   useEffect(() => {
     if (!isListening) return
@@ -472,7 +484,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     clipBuffer,
     resetError,
     startListening,
-    stopListening: teardownRecording,
+    stopListening,
     replayAudioSource: captureConfig.source,
   }
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { beforeEach, describe, it } from 'node:test'
-import { loadCategories, saveCategories } from './categoryStorage.js'
+import { categoriesLoadError, loadCategories, saveCategories } from './categoryStorage.js'
 import { clipLibraryLoadError, loadClips, saveClips } from './clipStorage.js'
 import { loadSoundboardState, saveSoundboardState, soundboardLoadError } from './soundboardStorage.js'
 
@@ -63,6 +63,15 @@ describe('saved library survives a bad read', { concurrency: 1 }, () => {
     assert.equal(JSON.parse(memory.get('slipupclipz-clip-library') ?? '[]')[0].name, 'Hello there')
   })
 
+  it('preserves malformed clip records that would crash library search', () => {
+    const raw = JSON.stringify([{ id: 'broken', name: null }])
+    memory.set('slipupclipz-clip-library', raw)
+    assert.deepEqual(loadClips(), [])
+    assert.ok(clipLibraryLoadError())
+    saveClips([])
+    assert.equal(memory.get('slipupclipz-clip-library'), raw)
+  })
+
   it('does not replace a corrupt soundboard', () => {
     memory.set('slipupclipz-soundboard', 'not-json')
     const loaded = loadSoundboardState()
@@ -93,10 +102,32 @@ describe('saved library survives a bad read', { concurrency: 1 }, () => {
     assert.equal(saved.pads[0].volume, 80)
   })
 
+  it('preserves a soundboard with an invalid pad list and allows saves after it is cleared', () => {
+    const key = 'slipupclipz-soundboard'
+    const raw = '{"version":3,"pads":{}}'
+    memory.set(key, raw)
+    saveSoundboardState(loadSoundboardState())
+    assert.ok(soundboardLoadError())
+    assert.equal(memory.get(key), raw)
+    memory.delete(key)
+    saveSoundboardState(loadSoundboardState())
+    assert.equal(soundboardLoadError(), null)
+    assert.ok(memory.has(key))
+  })
+
   it('does not replace corrupt categories', () => {
     memory.set('slipupclipz-categories', '{')
     assert.equal(loadCategories().length, 0)
     saveCategories([])
     assert.equal(memory.get('slipupclipz-categories'), '{')
+  })
+
+  it('preserves category records with an invalid shape', () => {
+    const key = 'slipupclipz-categories'
+    const raw = '[{"id":"cat-1","name":42}]'
+    memory.set(key, raw)
+    saveCategories(loadCategories())
+    assert.ok(categoriesLoadError())
+    assert.equal(memory.get(key), raw)
   })
 })
