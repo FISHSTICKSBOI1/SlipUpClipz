@@ -31,7 +31,7 @@ The Store verifier uses the locally cached `makeappx.exe`. The ASAR check runs i
 
 ## Needs owner authorization
 
-- [ ] Run the unsigned NSIS test build on Windows after compiling the app and provisioning the local builder inputs. Clear `CSC_LINK`, `WIN_CSC_LINK` and `CSC_KEY_PASSWORD`, then run `node scripts/package-unsigned-nsis.mjs`. An optional positional path selects a new output directory with an existing parent outside the repo. The default is `%TEMP%/slipupclipz-unsigned-<timestamp>`.
+- [ ] Run the unsigned NSIS test build on Windows with dependencies installed. Clear `CSC_LINK`, `WIN_CSC_LINK`, `CSC_KEY_PASSWORD` and `WIN_CSC_KEY_PASSWORD`, then run `node scripts/package-unsigned-nsis.mjs` (it runs `npm run build` first unless `--skip-app-build` is passed). It is never published, and its `UNSIGNED-TEST` artifacts must never be distributed or confused with signed release artifacts. An optional positional path selects a new output directory with an existing parent outside the repo. The default is `%TEMP%/slipupclipz-unsigned-<timestamp>`.
 - [ ] Run signed Windows builds or build the Microsoft Store package.
 - [ ] Contact GitHub for release preflight, publish release assets, or submit the Store package in Partner Center.
 - [ ] Approve version bumps and update-channel changes. The current plan is public/NSIS `0.1.6` and Store package `1.0.7.0`.
