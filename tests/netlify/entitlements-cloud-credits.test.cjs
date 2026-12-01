@@ -28,6 +28,8 @@ const charge = {
   amount: 100, amount_refunded: 100, refunds: { data: [{ amount: 100 }] },
 }
 const verifySession = async () => ({ accountId })
+const purchaseEventId = `stripe:${session.id}`
+const dispute = { id: 'dp_placeholder', charge: charge.id }
 
 const dir = mkdtempSync(join(tmpdir(), 'entitlements-credits-'))
 const previous = Object.fromEntries(
@@ -63,8 +65,20 @@ function webhookFixture(overrides = {}) {
   const attempts = []
   const reversals = []
   const refundDeltas = []
-  const refundTotals = new Map()
+  const refundResults = []
+  const ledgerReversals = []
+  const restorations = new Map()
   const lookups = []
+  // Adjustment fixtures refer to the paid checkout's persisted ten-credit grant.
+  const grantedCredits = config.skuCredits[sku]
+  function applyReversal({ reason, disputeId, requestedCredits }) {
+    const reversed = ledgerReversals.reduce((sum, row) => sum + row.appliedCredits, 0)
+    const appliedCredits = Math.min(grantedCredits - reversed, requestedCredits)
+    const reversalId = `reversal-${ledgerReversals.length + 1}`
+    const row = { reversalId, reason, disputeId, requestedCredits, appliedCredits }
+    ledgerReversals.push(row)
+    return row
+  }
   const credits = {
     stripeKey,
     config: { ...config, reversalPolicy: 'debt' },
@@ -72,16 +86,48 @@ function webhookFixture(overrides = {}) {
     grantCredits: async (purchase) => {
       const id = purchase.purchaseEventId
       attempts.push(id)
+      if (id.endsWith(':won')) {
+        assert.equal(purchase.originalPurchaseEventId, purchaseEventId)
+        const duplicate = restorations.has(id)
+        const chargeback = ledgerReversals.find((row) =>
+          row.reason === 'chargeback' && id === `stripe:${row.disputeId}:won`)
+        if (!duplicate && chargeback && !ledgerReversals.some((row) => row.reason === 'refund')) {
+          restorations.set(id, chargeback.appliedCredits)
+        }
+        return { grantId: id, duplicate }
+      }
       const duplicate = grants.has(id)
       if (!duplicate) grants.set(id, purchase)
       return { grantId: id, duplicate }
     },
-    reverseGrant: async (reversal) => { reversals.push(reversal) },
-    applyCumulativeRefund: async ({ purchaseEventId, cumulativeCredits }) => {
-      const previous = refundTotals.get(purchaseEventId) ?? 0
-      const total = Math.max(previous, cumulativeCredits)
-      refundTotals.set(purchaseEventId, total)
-      refundDeltas.push(total - previous)
+    reverseGrant: async (reversal) => {
+      assert.equal(reversal.purchaseEventId, purchaseEventId)
+      reversals.push(reversal)
+      const prior = ledgerReversals.find((row) => row.reason === reversal.reason)
+      if (prior) return { reversalId: prior.reversalId, duplicate: true }
+      const { reversalId } = applyReversal({ ...reversal, requestedCredits: grantedCredits })
+      return { reversalId, duplicate: false }
+    },
+    applyCumulativeRefund: async (input) => {
+      const { cumulativeCredits } = input
+      assert.deepEqual(input, { purchaseEventId, cumulativeCredits })
+      const refunds = ledgerReversals.filter((row) => ['refund', 'cumulative_refund'].includes(row.reason))
+      const prior = refunds.reduce((sum, row) => sum + row.requestedCredits, 0)
+      if (!Number.isSafeInteger(cumulativeCredits) || cumulativeCredits < prior) {
+        throw Object.assign(new Error('invalid_cumulative_refund'), { code: 'invalid_cumulative_refund' })
+      }
+      let result
+      if (cumulativeCredits === prior) {
+        result = { reversalId: refunds.at(-1)?.reversalId ?? null, appliedCredits: 0, duplicate: true }
+      } else {
+        const { reversalId, appliedCredits } = applyReversal({
+          reason: 'cumulative_refund', requestedCredits: cumulativeCredits - prior,
+        })
+        result = { reversalId, appliedCredits, duplicate: false }
+        refundDeltas.push(appliedCredits)
+      }
+      refundResults.push(result)
+      return result
     },
     ...overrides,
   }
@@ -100,7 +146,7 @@ function webhookFixture(overrides = {}) {
   const deliver = (event, signature = 'fake-signature') => handleStripeWebhook({
     httpMethod: 'POST', headers: { 'stripe-signature': signature }, body: JSON.stringify(event),
   }, { webhookSecret: 'fake-secret', stripe, credits })
-  return { deliver, grants, attempts, reversals, lookups, credits, refundDeltas }
+  return { deliver, grants, attempts, reversals, lookups, credits, refundDeltas, refundResults, ledgerReversals, restorations }
 }
 
 async function eventRecord(event) {
@@ -162,16 +208,17 @@ test('3. Unpaid checkout waits for async success and rejects an unrecognized acc
   assert.equal(grants.size, 1)
 })
 
-test('4. Full refund and chargeback reverse the purchase and a won dispute re-grants', async () => {
-  const { deliver, grants, reversals, lookups } = webhookFixture()
-  const dispute = { id: 'dp_placeholder', charge: charge.id }
+test('4. A full refund exhausts the grant before a chargeback and its won dispute', async () => {
+  const { deliver, reversals, lookups, ledgerReversals, restorations } = webhookFixture()
   assert.equal((await deliver(notification('charge.refunded', charge))).statusCode, 200)
   assert.equal((await deliver(notification('charge.dispute.created', dispute))).statusCode, 200)
   assert.equal((await deliver(notification('charge.dispute.closed', { ...dispute, status: 'won' }))).statusCode, 200)
-  assert.deepEqual(reversals, ['refund', 'chargeback'].map((reason) => ({
-    purchaseEventId: 'stripe:cs_test_placeholder', reason,
-  })))
-  assert.deepEqual([...grants.keys()], ['stripe:dp_placeholder:won'])
+  assert.deepEqual(reversals, [
+    { purchaseEventId, reason: 'refund' },
+    { purchaseEventId, reason: 'chargeback', disputeId: dispute.id },
+  ])
+  assert.deepEqual(ledgerReversals.map((row) => row.appliedCredits), [10, 0])
+  assert.equal(restorations.size, 0)
   assert.deepEqual(lookups, Array(3).fill({ payment_intent: 'pi_placeholder', limit: 2 }))
 })
 
@@ -291,13 +338,86 @@ test('Refund sequences stay within the grant for repeated, decreasing, and inval
       credits.config.partialRefundPolicy = policy
       for (const [amountRefunded, previous] of sequence) {
         const event = refundEvent(amountRefunded, previous)
-        const invalid = policy === policies.at(-1) && amountRefunded === 100
+        const invalid = (policy === policies.at(-1) && amountRefunded === 100) ||
+          (policy === policies[3] && amountRefunded !== 25 && refundDeltas.includes(8))
         assert.equal((await deliver(event)).statusCode, !policy || invalid ? 500 : 200)
         assert.equal(reversals.length, 0)
         assert.ok(refundDeltas.reduce((sum, delta) => sum + delta, 0) <= 10)
       }
     }
   }
+})
+
+test('Partial refund then chargeback never reverses more than the grant', async () => {
+  const { deliver, credits, ledgerReversals } = webhookFixture()
+  credits.config.partialRefundPolicy = async () => 3
+  assert.equal((await deliver(refundEvent(30, 0))).statusCode, 200)
+  assert.equal((await deliver(notification('charge.dispute.created', dispute))).statusCode, 200)
+  assert.deepEqual(ledgerReversals.map((row) => row.appliedCredits), [3, 7])
+})
+
+test('Chargeback then partial refund never reverses more than the grant', async () => {
+  const { deliver, credits, ledgerReversals } = webhookFixture()
+  credits.config.partialRefundPolicy = async () => 3
+  assert.equal((await deliver(notification('charge.dispute.created', dispute))).statusCode, 200)
+  assert.equal((await deliver(refundEvent(30, 0))).statusCode, 200)
+  assert.deepEqual(ledgerReversals.map((row) => row.appliedCredits), [10, 0])
+})
+
+test('A won dispute restores only what its matching chargeback removed', async () => {
+  const { deliver, credits, ledgerReversals, restorations } = webhookFixture()
+  credits.config.partialRefundPolicy = async () => 3
+  assert.equal((await deliver(refundEvent(30, 0))).statusCode, 200)
+  assert.equal((await deliver(notification('charge.dispute.created', dispute))).statusCode, 200)
+  for (const id of ['dp_other', dispute.id, dispute.id]) {
+    assert.equal((await deliver(notification('charge.dispute.closed', { ...dispute, id, status: 'won' }))).statusCode, 200)
+  }
+  assert.equal(ledgerReversals[1].appliedCredits, 7)
+  assert.deepEqual([...restorations], [[`stripe:${dispute.id}:won`, 7]])
+})
+
+test('Malformed dispute IDs fail before a reversal or a won-dispute grant', async () => {
+  const { deliver, reversals, attempts } = webhookFixture()
+  for (const type of ['charge.dispute.created', 'charge.dispute.closed']) {
+    const event = notification(type, { ...dispute, id: 'ch_invalid', status: 'won' })
+    assert.equal((await deliver(event)).statusCode, 500)
+    assert.equal((await eventRecord(event)).error, 'entitlements_invalid_stripe_event')
+  }
+  assert.deepEqual(reversals, [])
+  assert.deepEqual(attempts, [])
+})
+
+test('Equal cumulative refund targets return a duplicate without another reversal', async () => {
+  const { deliver, credits, ledgerReversals, refundResults } = webhookFixture()
+  credits.config.partialRefundPolicy = async () => 3
+  for (const event of [refundEvent(30, 0), refundEvent(35, 30)]) {
+    assert.equal((await deliver(event)).statusCode, 200)
+    assert.equal((await eventRecord(event)).status, 'completed')
+  }
+  assert.equal(ledgerReversals.length, 1)
+  assert.deepEqual(refundResults, [
+    { reversalId: ledgerReversals[0].reversalId, appliedCredits: 3, duplicate: false },
+    { reversalId: ledgerReversals[0].reversalId, appliedCredits: 0, duplicate: true },
+  ])
+})
+
+test('A decreasing cumulative refund target fails with invalid_cumulative_refund and can retry', async () => {
+  const { deliver, credits, ledgerReversals } = webhookFixture()
+  credits.config.partialRefundPolicy = async () => 3
+  assert.equal((await deliver(refundEvent(30, 0))).statusCode, 200)
+  const event = refundEvent(50, 30)
+  for (const target of [2, 0]) {
+    credits.config.partialRefundPolicy = async () => target
+    assert.equal((await deliver(event)).statusCode, 500)
+    const record = await eventRecord(event)
+    assert.equal(record.status, 'failed')
+    assert.equal(record.error, 'invalid_cumulative_refund')
+    assert.equal(ledgerReversals.length, 1)
+  }
+  credits.config.partialRefundPolicy = async () => 5
+  assert.equal((await deliver(event)).statusCode, 200)
+  assert.equal((await eventRecord(event)).status, 'completed')
+  assert.deepEqual(ledgerReversals.map((row) => row.appliedCredits), [3, 2])
 })
 
 test('5. Reversal requires an explicit debt or clamp policy', async () => {

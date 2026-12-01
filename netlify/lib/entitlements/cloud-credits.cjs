@@ -142,11 +142,14 @@ async function handleRefund(event, charge, purchase, deps) {
   if (!Number.isSafeInteger(cumulativeCredits) || cumulativeCredits < 0 || cumulativeCredits > grantedCredits) {
     throw new CreditError('entitlements_refund_over_reversal')
   }
-  if (cumulativeCredits > 0) {
-    if (typeof deps.applyCumulativeRefund !== 'function') throw new CreditError(policyRequired)
-    // The ledger atomically applies only the increase over prior refund reversals
-    // for this purchase and enforces the persisted grant limit.
+  if (typeof deps.applyCumulativeRefund !== 'function') throw new CreditError(policyRequired)
+  try {
     await deps.applyCumulativeRefund({ purchaseEventId: purchase.purchaseEventId, cumulativeCredits })
+  } catch (error) {
+    if (error?.code === 'invalid_cumulative_refund' || error?.message === 'invalid_cumulative_refund') {
+      throw new CreditError('invalid_cumulative_refund')
+    }
+    throw error
   }
   return { handled: 'credits_partial_refund' }
 }
@@ -168,12 +171,19 @@ async function handleCreditAdjustment(event, charge, deps) {
   }
   const purchase = await purchaseFromSession(session, event, deps)
 
-  if (event.type === 'charge.dispute.closed') {
-    const disputeId = event.data.object.id
-    if (typeof disputeId !== 'string' || !/^dp_[A-Za-z0-9_]+$/.test(disputeId)) {
+  const disputeId = event.type === 'charge.refunded' ? undefined : event.data.object.id
+  if (event.type !== 'charge.refunded') {
+    if (typeof disputeId !== 'string' || disputeId.length > 189 || !/^dp_[A-Za-z0-9_]+$/.test(disputeId)) {
       throw new CreditError('entitlements_invalid_stripe_event')
     }
-    await deps.grantCredits({ ...purchase, purchaseEventId: `stripe:${disputeId}:won` })
+  }
+  if (event.type === 'charge.dispute.closed') {
+    // The intake adapter supplies the original purchase to the ledger's SKU resolver.
+    await deps.grantCredits({
+      ...purchase,
+      purchaseEventId: `stripe:${disputeId}:won`,
+      originalPurchaseEventId: purchase.purchaseEventId,
+    })
     return { handled: 'credits_dispute_won' }
   }
 
@@ -187,7 +197,10 @@ async function handleCreditAdjustment(event, charge, deps) {
   if (!['debt', 'clamp'].includes(deps.config?.reversalPolicy)) {
     throw new CreditError('entitlements_reversal_policy_required')
   }
-  await deps.reverseGrant({ purchaseEventId: purchase.purchaseEventId, reason })
+  const reversal = { purchaseEventId: purchase.purchaseEventId, reason }
+  // The intake adapter supplies the verified ID to the ledger's reversal resolver.
+  if (disputeId !== undefined) reversal.disputeId = disputeId
+  await deps.reverseGrant(reversal)
   return { handled: 'credits_reversal' }
 }
 
