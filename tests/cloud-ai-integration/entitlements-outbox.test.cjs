@@ -1,11 +1,12 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { randomBytes } = require('node:crypto')
 const { existsSync, mkdtempSync, rmSync } = require('node:fs')
 const { join } = require('node:path')
 const { test } = require('node:test')
 const { consumeEntitlementOutbox, getEntitlement } = require('../../netlify/lib/entitlements/index.cjs')
+const { grantDevCredits } = require('../../netlify/lib/entitlements/dev-grant.cjs')
+const devFixture = require('../../netlify/lib/entitlements/dev-fixture.cjs')
 
 const bin = process.env.SLIPUP_CLOUD_TEST_PG_BIN
 const suffix = process.platform === 'win32' ? '.exe' : ''
@@ -47,8 +48,6 @@ test('dev credit grant reaches entitlements exactly once across outbox and grant
 
     const consumer = 'entitlements'
     const accountId = 'entitlements-outbox-test'
-    const grant = { source: 'dev', purchaseEventId: `dev:seed_${randomBytes(24).toString('hex')}`,
-      accountId, sku: 'dev-seed', credits, occurredAt: Date.now() }
     const readEntitlement = () => getEntitlement(accountId, {
       readBalance: ({ accountId }) => repository.balance({ owner: accountId }),
       readPro: async () => false,
@@ -56,7 +55,15 @@ test('dev credit grant reaches entitlements exactly once across outbox and grant
     const expectedEntitlement = { accountId, cloudAi: { allowed: true, creditBalance: credits }, pro: false }
     assert.equal((await readEntitlement()).cloudAi.creditBalance, 0)
 
-    const { grantId, duplicate } = await repository.grantCredits(grant)
+    let grant
+    const { grantId, duplicate } = await grantDevCredits({ accountId, sku: 'dev-seed' }, {
+      config: devFixture,
+      env: { NODE_ENV: 'test', CONTEXT: 'dev', CLOUD_AI_ENABLED: 'false', DATABASE_URL: pg.env.CLOUD_AI_DATABASE_URL },
+      grantCredits: input => {
+        grant = input
+        return repository.grantCredits(input)
+      },
+    })
     assert.equal(duplicate, false)
     assert.equal(await pg.readGrantSource(grantId), 'dev')
 
@@ -113,6 +120,7 @@ test('dev credit grant reaches entitlements exactly once across outbox and grant
     assert.deepEqual(await readPending(), emptyPage)
     assert.deepEqual(await readEntitlement(), expectedEntitlement)
 
+    // Replay the same purchase. The helper generates a fresh purchase ID on each call.
     assert.deepEqual(await repository.grantCredits(grant), { grantId, duplicate: true })
     assert.deepEqual(await readPending(), emptyPage)
     assert.deepEqual(await readDelivery(), [replayedDelivery])
