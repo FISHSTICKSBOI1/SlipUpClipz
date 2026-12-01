@@ -43,16 +43,25 @@ for (const { name, available, pro, allowed } of [
   })
 }
 
-function outboxFixture(events, { config = devConfig } = {}) {
+function outboxFixture(events, { config = devConfig, pages } = {}) {
   const receipts = new Set()
   const acknowledged = new Set()
   const effects = []
   const calls = []
+  const alerts = []
+  const delays = []
   const deps = {
     config,
+    async alert(alert) {
+      alerts.push(alert)
+    },
+    async sleep(delay) {
+      delays.push(delay)
+    },
     async readOutbox(query) {
       calls.push(['read', query])
-      return { events: events.filter(({ eventId }) => !acknowledged.has(eventId)), nextCursor: 'next-page' }
+      const page = pages?.get(query.cursor) ?? { events, nextCursor: null }
+      return { ...page, events: page.events.filter(({ eventId }) => !acknowledged.has(eventId)) }
     },
     async withOutboxReceipt(query, work) {
       calls.push(['withOutboxReceipt', query])
@@ -81,18 +90,18 @@ function outboxFixture(events, { config = devConfig } = {}) {
       await tx.query('reversal', [event, policy])
     },
   }
-  return { deps, receipts, acknowledged, effects, calls }
+  return { deps, receipts, acknowledged, effects, calls, alerts, delays }
 }
 
 test('polls as entitlements, handles both event types and deduplicates a repeated delivery', async () => {
   const { deps, effects, calls } = outboxFixture([grant, grant, reversal])
 
   assert.deepEqual(await consumeEntitlementOutbox(deps, { cursor: 'start', limit: 12 }), {
-    nextCursor: 'next-page', processed: 2, duplicates: 1, skipped: 0, acknowledged: 3,
+    processed: 2, duplicates: 1, skipped: 0, failed: 0, stuck: 0, deferred: 0, acknowledged: 3,
   })
   assert.deepEqual(effects, [['grant', grant], ['reversal', reversal, 'clamp']])
   assert.deepEqual(calls, [
-    ['read', { consumer: 'entitlements', cursor: 'start', limit: 12 }],
+    ['read', { consumer: 'entitlements', cursor: null, limit: 12 }],
     ['withOutboxReceipt', { consumer: 'entitlements', eventId: grant.eventId }],
     ['callback', grant.eventId],
     ['withOutboxReceipt', { consumer: 'entitlements', eventId: grant.eventId }],
@@ -109,30 +118,209 @@ test('passes the injected debt policy to reversal processing', async () => {
   assert.deepEqual(effects, [['reversal', reversal, 'debt']])
 })
 
-test('surfaces a callback failure, rolls back without acknowledging, and processes redelivery once', async () => {
-  const { deps, effects, receipts, acknowledged } = outboxFixture([grant])
+test('retries a stuck grant, rolls back each attempt, and alerts once while continuing the poll', async () => {
+  const otherReversal = {
+    ...reversal,
+    eventId: 'event-other-reversal',
+    payload: { ...reversal.payload, purchaseEventId: 'stripe:other-purchase' },
+  }
+  const pages = new Map([
+    [null, { events: [grant, otherReversal], nextCursor: 'next-page' }],
+    ['next-page', { events: [grant, reversal], nextCursor: null }],
+  ])
+  const { deps, effects, receipts, acknowledged, calls, alerts, delays } = outboxFixture([], {
+    config: { ...devConfig, maxAttemptsPerRun: 4 }, pages,
+  })
   const applyGrant = deps.applyGrant
+  deps.backoff = (retry) => 5 * 2 ** retry
   deps.applyGrant = async (tx, event) => {
     await applyGrant(tx, event)
     throw Error('grant callback failed')
   }
 
-  await assert.rejects(consumeEntitlementOutbox(deps), { message: 'entitlements_outbox_processing_failed' })
-  assert.equal(receipts.size, 0)
-  assert.equal(acknowledged.size, 0)
-  assert.deepEqual(effects, [])
+  assert.deepEqual(await consumeEntitlementOutbox(deps), {
+    processed: 1, duplicates: 0, skipped: 0, failed: 4, stuck: 1, deferred: 1, acknowledged: 1,
+  })
+  assert.deepEqual(calls.filter(([operation]) => operation === 'callback').map(([, id]) => id), [
+    grant.eventId, grant.eventId, grant.eventId, grant.eventId, otherReversal.eventId,
+  ])
+  assert.deepEqual(calls.filter(([operation]) => operation === 'read').map(([, query]) => query.cursor), [null, 'next-page'])
+  assert.deepEqual(delays, [5, 10, 20])
+  assert.deepEqual(alerts, [{ code: 'entitlements_outbox_stuck', consumer: 'entitlements', eventId: grant.eventId }])
+  assert.deepEqual(receipts, new Set([otherReversal.eventId]))
+  assert.deepEqual(acknowledged, new Set([otherReversal.eventId]))
+  assert.deepEqual(effects, [['reversal', otherReversal, 'clamp']])
 
   deps.applyGrant = applyGrant
   assert.deepEqual(await consumeEntitlementOutbox(deps), {
-    nextCursor: 'next-page', processed: 1, duplicates: 0, skipped: 0, acknowledged: 1,
+    processed: 2, duplicates: 0, skipped: 0, failed: 0, stuck: 0, deferred: 0, acknowledged: 2,
   })
+})
+
+test('commits a transient failure on the second attempt without alerting', async () => {
+  const { deps, alerts, delays, effects, acknowledged } = outboxFixture([grant])
+  const applyGrant = deps.applyGrant
+  let attempts = 0
+  deps.applyGrant = async (tx, event) => {
+    await applyGrant(tx, event)
+    if (++attempts === 1) throw Error('transient grant failure')
+  }
   assert.deepEqual(await consumeEntitlementOutbox(deps), {
-    nextCursor: 'next-page', processed: 0, duplicates: 0, skipped: 0, acknowledged: 0,
+    processed: 1, duplicates: 0, skipped: 0, failed: 1, stuck: 0, deferred: 0, acknowledged: 1,
   })
-  assert.deepEqual(receipts, new Set([grant.eventId]))
+  assert.equal(attempts, 2)
+  assert.deepEqual(alerts, [])
+  assert.deepEqual(delays, [100])
   assert.deepEqual(acknowledged, new Set([grant.eventId]))
   assert.deepEqual(effects, [['grant', grant]])
 })
+
+test('continues to process the next page when alert delivery throws', async () => {
+  const laterGrant = {
+    ...grant,
+    eventId: 'event-later-grant',
+    payload: { ...grant.payload, purchaseEventId: 'stripe:later-purchase' },
+  }
+  const pages = new Map([
+    [null, { events: [grant], nextCursor: 'next-page' }],
+    ['next-page', { events: [laterGrant], nextCursor: 'beyond-cap' }],
+  ])
+  const { deps, effects, acknowledged, calls, delays } = outboxFixture([], { pages })
+  const applyGrant = deps.applyGrant
+  deps.applyGrant = async (tx, event) => {
+    if (event === grant) throw Error('grant failed')
+    await applyGrant(tx, event)
+  }
+  deps.alert = async () => { throw Error('alert failed') }
+
+  assert.deepEqual(await consumeEntitlementOutbox(deps, { maxPages: 2 }), {
+    processed: 1, duplicates: 0, skipped: 0, failed: 3, stuck: 1, deferred: 0, acknowledged: 1,
+  })
+  assert.deepEqual(delays, [100, 200])
+  assert.deepEqual(calls.filter(([operation]) => operation === 'read').map(([, query]) => query.cursor), [null, 'next-page'])
+  assert.deepEqual(acknowledged, new Set([laterGrant.eventId]))
+  assert.deepEqual(effects, [['grant', laterGrant]])
+})
+
+test('rolls back without a receipt or acknowledgement and processes redelivery in the second poll', async () => {
+  const { deps, effects, receipts, acknowledged, calls } = outboxFixture([grant], {
+    config: { ...devConfig, maxAttemptsPerRun: 1 },
+  })
+  const applyGrant = deps.applyGrant
+  deps.applyGrant = async (tx, event) => {
+    await applyGrant(tx, event)
+    throw Error('grant failed after writing')
+  }
+
+  assert.equal((await consumeEntitlementOutbox(deps)).stuck, 1)
+  assert.equal(receipts.has(grant.eventId), false)
+  assert.equal(acknowledged.has(grant.eventId), false)
+  assert.deepEqual(effects, [])
+
+  deps.applyGrant = applyGrant
+  assert.equal((await consumeEntitlementOutbox(deps)).processed, 1)
+  assert.deepEqual(receipts, new Set([grant.eventId]))
+  assert.deepEqual(acknowledged, new Set([grant.eventId]))
+  assert.deepEqual(effects, [['grant', grant]])
+  assert.deepEqual(calls.filter(([operation]) => operation === 'callback'), [
+    ['callback', grant.eventId], ['callback', grant.eventId],
+  ])
+})
+
+test('processes a later unrelated event in the same poll as a stuck grant', async () => {
+  const laterGrant = {
+    ...grant,
+    eventId: 'event-unrelated-grant',
+    payload: { ...grant.payload, purchaseEventId: 'stripe:unrelated' },
+  }
+  const { deps, effects, acknowledged } = outboxFixture([grant, laterGrant])
+  const applyGrant = deps.applyGrant
+  deps.applyGrant = async (tx, event) => {
+    if (event === grant) throw Error('grant failed')
+    await applyGrant(tx, event)
+  }
+
+  const counts = await consumeEntitlementOutbox(deps)
+  assert.equal(counts.stuck, 1)
+  assert.equal(counts.processed, 1)
+  assert.deepEqual(acknowledged, new Set([laterGrant.eventId]))
+  assert.deepEqual(effects, [['grant', laterGrant]])
+})
+
+test('defers the reversal of a grant that got stuck in the same poll', async () => {
+  const { deps, calls, acknowledged } = outboxFixture([grant, reversal])
+  deps.applyGrant = async () => { throw Error('grant failed') }
+
+  assert.equal((await consumeEntitlementOutbox(deps)).deferred, 1)
+  assert.equal(acknowledged.has(reversal.eventId), false)
+  assert.equal(calls.some(([operation, query]) =>
+    operation === 'withOutboxReceipt' && query.eventId === reversal.eventId), false)
+})
+
+test('processes the reversal of a grant that succeeded on retry in the same poll', async () => {
+  const { deps, effects, acknowledged } = outboxFixture([grant, reversal])
+  const applyGrant = deps.applyGrant
+  let attempts = 0
+  deps.applyGrant = async (tx, event) => {
+    await applyGrant(tx, event)
+    if (++attempts === 1) throw Error('transient grant failure')
+  }
+
+  assert.deepEqual(await consumeEntitlementOutbox(deps), {
+    processed: 2, duplicates: 0, skipped: 0, failed: 1, stuck: 0, deferred: 0, acknowledged: 2,
+  })
+  assert.deepEqual(acknowledged, new Set([grant.eventId, reversal.eventId]))
+  assert.deepEqual(effects, [['grant', grant], ['reversal', reversal, 'clamp']])
+})
+
+test('sends exactly the stuck event alert payload', async () => {
+  const { deps, alerts } = outboxFixture([grant])
+  deps.applyGrant = async () => { throw Error('grant failed') }
+
+  await consumeEntitlementOutbox(deps)
+  assert.deepEqual(alerts, [
+    { code: 'entitlements_outbox_stuck', consumer: 'entitlements', eventId: grant.eventId },
+  ])
+})
+
+test('bounds reads and receipt attempts when pending events span more than maxPages', async () => {
+  const maxPages = 3
+  const limit = 5
+  const maxAttemptsPerRun = 2
+  const pages = new Map()
+  for (let page = 0; page < maxPages + 4; page++) {
+    pages.set(page === 0 ? null : String(page), {
+      events: Array.from({ length: limit }, (_, index) => ({
+        ...grant, eventId: `event-${page}-${index}`,
+      })),
+      nextCursor: page === maxPages + 3 ? null : String(page + 1),
+    })
+  }
+  const { deps, calls } = outboxFixture([], {
+    config: { ...devConfig, maxAttemptsPerRun }, pages,
+  })
+  deps.applyGrant = async () => { throw Error('grant failed') }
+
+  await consumeEntitlementOutbox(deps, { maxPages, limit })
+  assert.equal(calls.filter(([operation]) => operation === 'read').length, maxPages)
+  assert.equal(calls.filter(([operation]) => operation === 'withOutboxReceipt').length,
+    maxPages * limit * maxAttemptsPerRun)
+})
+
+for (const [name, page, message] of [
+  ['a missing event array', { events: null, nextCursor: null }, 'entitlements_outbox_invalid_page'],
+  ['a missing cursor', { events: [grant] }, 'entitlements_outbox_invalid_page'],
+  ['an invalid envelope', { events: [{ ...grant, eventId: '' }], nextCursor: null }, 'entitlements_outbox_invalid_event'],
+]) {
+  test(`fails closed for ${name}`, async () => {
+    const { deps, calls, alerts } = outboxFixture([])
+    deps.readOutbox = async () => page
+
+    await assert.rejects(consumeEntitlementOutbox(deps), { message })
+    assert.deepEqual(calls, [])
+    assert.deepEqual(alerts, [])
+  })
+}
 
 test('replay acknowledges an existing receipt without invoking the callback', async () => {
   const { deps, receipts, acknowledged, effects, calls } = outboxFixture([grant])
@@ -142,7 +330,7 @@ test('replay acknowledges an existing receipt without invoking the callback', as
   acknowledged.delete(grant.eventId)
 
   assert.deepEqual(await consumeEntitlementOutbox(deps), {
-    nextCursor: 'next-page', processed: 0, duplicates: 1, skipped: 0, acknowledged: 1,
+    processed: 0, duplicates: 1, skipped: 0, failed: 0, stuck: 0, deferred: 0, acknowledged: 1,
   })
   assert.equal(acknowledged.has(grant.eventId), true)
   assert.deepEqual(calls.filter(([operation]) => operation === 'callback'), [['callback', grant.eventId]])
@@ -162,7 +350,7 @@ test('records a receipt and skips credit processing for an unknown event', async
   const { deps, receipts, acknowledged, effects } = outboxFixture([event])
 
   assert.deepEqual(await consumeEntitlementOutbox(deps), {
-    nextCursor: 'next-page', processed: 0, duplicates: 0, skipped: 1, acknowledged: 1,
+    processed: 0, duplicates: 0, skipped: 1, failed: 0, stuck: 0, deferred: 0, acknowledged: 1,
   })
   assert.deepEqual(receipts, new Set([event.eventId]))
   assert.deepEqual(acknowledged, new Set([event.eventId]))
@@ -172,7 +360,9 @@ test('records a receipt and skips credit processing for an unknown event', async
 test('requires an explicit reversal policy before acknowledging a reversal', async () => {
   const { deps, effects, receipts, acknowledged } = outboxFixture([reversal], { config: {} })
 
-  await assert.rejects(consumeEntitlementOutbox(deps), { message: 'entitlements_outbox_processing_failed' })
+  assert.deepEqual(await consumeEntitlementOutbox(deps), {
+    processed: 0, duplicates: 0, skipped: 0, failed: 3, stuck: 1, deferred: 0, acknowledged: 0,
+  })
   assert.deepEqual(effects, [])
   assert.equal(receipts.size, 0)
   assert.equal(acknowledged.size, 0)
