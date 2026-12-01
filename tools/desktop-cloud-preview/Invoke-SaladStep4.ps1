@@ -79,7 +79,9 @@ try {
             $code = [int]$LASTEXITCODE
         }
         'Push' {
-            & python -I -B ([IO.Path]::Combine($repo, 'tools', 'gpu-smoke', 'push_oci_layout.py')) `
+            $python = & node ([IO.Path]::Combine($PSScriptRoot, '..', 'python-preflight.cjs'))
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $python -I -B ([IO.Path]::Combine($repo, 'tools', 'gpu-smoke', 'push_oci_layout.py')) `
                 'D:\SlipUpClipz-GPU-Validation\salad-enrollment-slim-v3-oci' '--publisher-dpapi' `
                 ([IO.Path]::Combine($dev, 'ghcr-salad-pilot-publisher.dpapi')) | Out-Host
             $code = [int]$LASTEXITCODE

@@ -1,10 +1,14 @@
 'use strict'
 
+const { resolve } = require('node:path')
+const cloudAiDir = resolve(__dirname, '../netlify/lib/cloud-ai')
+const loadPg = () => require(require.resolve('pg', { paths: [cloudAiDir] }))
+
 // No connection on import, npm test, or invocation without the explicit switch.
 async function main(args = process.argv.slice(2)) {
   if (args.length === 1 && args[0] === '--check-files') {
     let available = false
-    try { available = typeof require('../netlify/lib/cloud-ai/node_modules/pg').Client === 'function' } catch { /* Redacted. */ }
+    try { available = typeof loadPg().Client === 'function' } catch { /* Redacted. */ }
     process.stdout.write(`${available ? 'PASS' : 'FAIL'} driver_resolution\n`)
     try {
       const { inspectPrivateConfigFiles } = require('../netlify/lib/cloud-ai/database-config.cjs')
@@ -19,7 +23,7 @@ async function main(args = process.argv.slice(2)) {
   }
   let stage = 'driver_resolution'
   try {
-    const { Client } = require('../netlify/lib/cloud-ai/node_modules/pg')
+    const { Client } = loadPg()
     stage = 'verifier_module_load'
     const { verifyBoth } = require('../netlify/lib/cloud-ai/database-verify.cjs')
     stage = 'configuration_load'

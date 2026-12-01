@@ -106,16 +106,20 @@ test('client imports and Electron packaging exclude the server database while ro
   assert.equal(require('./pg-driver.cjs'), pg)
   assert.equal(require('../../tools/desktop-cloud-preview/pg-driver.cjs'), pg)
   const readJson = relative => JSON.parse(readFileSync(path.join(root, relative), 'utf8'))
-  const serverPin = readJson('netlify/lib/cloud-ai/package.json').dependencies.pg
-  const lock = readJson('netlify/lib/cloud-ai/package-lock.json')
-  assert.equal(serverPin, '8.23.1')
-  assert.equal(lock.packages[''].dependencies.pg, serverPin)
-  assert.equal(lock.packages['node_modules/pg'].version, serverPin)
   const pkg = readJson('package.json')
-  for (const group of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']) {
-    const declared = pkg[group]?.pg
-    if (declared !== undefined) assert.equal(declared, serverPin, `package.json ${group}.pg`)
+  const rootLock = readJson('package-lock.json')
+  const groups = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
+  const rootGroups = groups.filter(group => pkg[group]?.pg !== undefined)
+  const lock = rootGroups.length ? rootLock : readJson('netlify/lib/cloud-ai/package-lock.json')
+  const pin = rootGroups.length
+    ? pkg[rootGroups[0]].pg
+    : readJson('netlify/lib/cloud-ai/package.json').dependencies.pg
+  assert.equal(pin, '8.23.1')
+  for (const group of rootGroups.length ? rootGroups : ['dependencies']) {
+    if (rootGroups.length) assert.equal(pkg[group].pg, pin, `package.json ${group}.pg`)
+    assert.equal(lock.packages[''][group].pg, pin)
   }
+  assert.equal(lock.packages['node_modules/pg'].version, pin)
 
   const config = path.join(root, 'tsconfig.app.json')
   const { options } = ts.getParsedCommandLineOfConfigFile(config, {}, ts.sys)
@@ -162,7 +166,6 @@ test('client imports and Electron packaging exclude the server database while ro
   const expand = value => value
   const contains = (dir, file) => file === dir || file.startsWith(dir + path.sep)
   const forbidden = ['netlify/lib/cloud-ai', 'node_modules/pg'].map(dir => path.resolve(root, dir))
-  const rootLock = readJson('package-lock.json')
   const shipsPg = ['dependencies', 'optionalDependencies', 'peerDependencies'].some(group => pkg[group]?.pg !== undefined) ||
     Object.entries(rootLock.packages).some(([name, entry]) => /(?:^|\/)node_modules\/pg$/.test(name) && !entry.dev)
 
