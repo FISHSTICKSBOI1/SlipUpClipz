@@ -20,4 +20,11 @@ describe('formatDisplayedVersion', () => {
     assert.equal(publicVersionFromStorePackage('1.0.6.0'), '0.1.6')
     assert.equal(publicVersionFromStorePackage('0.1.6'), '0.1.6')
   })
+
+  it('uses the independent public version when the Store package advances', () => {
+    assert.equal(publicVersionFromStorePackage('1.0.6.0', '0.1.6'), '0.1.6')
+    assert.equal(publicVersionFromStorePackage('1.0.7.0', '0.1.6'), '0.1.6')
+    assert.equal(publicVersionFromStorePackage('1.0.8.0', '0.1.7'), '0.1.7')
+    assert.equal(publicVersionFromStorePackage('1.0.6.0', 'invalid'), '0.1.6')
+  })
 })

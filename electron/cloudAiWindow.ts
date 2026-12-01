@@ -118,7 +118,7 @@ export function prepareCloudAiWindow(getMainWindow: () => BrowserWindow | null, 
       const parent = getMainWindow()
       if (!parent) return
       const window = new BrowserWindow({
-        parent, width: 660, height: 800, minWidth: 460, minHeight: 540, show: false,
+        parent, width: 660, height: 800, minWidth: 360, minHeight: 420, show: false,
         title: 'SlipUpClipz Voice AI', backgroundColor: '#090b12', autoHideMenuBar: true,
         webPreferences: {
           preload, partition, additionalArguments: [CLOUD_AI_WINDOW_FLAG],

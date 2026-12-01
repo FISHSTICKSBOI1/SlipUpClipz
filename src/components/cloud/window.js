@@ -36,6 +36,9 @@ const messages = {
   output_unavailable: 'The audio is no longer available.',
   rate_limited: 'Cloud AI is rate limited. Wait before trying again.',
   cloud_timeout: 'The Cloud AI request timed out.',
+  invalid_response: 'Cloud AI returned an unreadable response.',
+  cloud_job_active: 'This generation is still active.',
+  selection_in_progress: 'A reference file picker is already open.',
   cloud_unavailable: 'Cloud AI is temporarily unavailable.',
   capacity_unavailable: 'Cloud AI generation capacity is temporarily unavailable.',
   storage_unavailable: 'Cloud AI storage is temporarily unavailable.',
@@ -54,6 +57,10 @@ const progress = {
   expired: 'Generation expired',
 }
 
+let checkingSession = !!cloud
+let activity = ''
+let recoveryChecked = false
+let loadingBalance = false
 let signedIn = false
 let signInPending = false
 let savedSignInUnreadable = false
@@ -74,7 +81,8 @@ const rateLimited = () => Date.now() < limitedUntil
 
 function render() {
   const locked = busy || rateLimited()
-  show('signed-out', !signedIn)
+  show('signed-out', !signedIn && !checkingSession)
+  setText('activity', signInPending ? 'Complete sign-in in your browser.' : activity || (rateLimited() ? 'Please wait before trying again.' : ''))
   show('cancel-sign-in', signInPending)
   show('reset-saved-sign-in', !signedIn && savedSignInUnreadable)
   element('sign-in').disabled = !cloud || locked
@@ -91,7 +99,10 @@ function render() {
   show('buy', needsCredits || (balance && balance.available <= 0))
   setText('balance', balance
     ? `${balance.available} available · ${balance.reserved} reserved`
-    : 'Credits unavailable')
+    : loadingBalance ? 'Loading credits…' : 'Credits unavailable. Refresh account to try again.')
+  setText('submit-hint', !recoveryChecked ? 'Refresh account to check for previous generations.'
+    : needsCredits ? 'You need 1 available credit.'
+      : !reference || !element('attestation').checked ? 'Choose a WAV and confirm speaker permission to continue.' : '')
   setText('reference-name', reference ?? 'No file selected')
   const status = job ? progress[job.status] : ''
   setText('progress', job?.status === 'failed' && messages[job.error] ? status + '. ' + messages[job.error] : status)
@@ -99,7 +110,7 @@ function render() {
     element(id).disabled = locked
   }
   element('revoke').disabled = locked || !consent
-  element('submit').disabled = locked || !reference || !element('attestation').checked
+  element('submit').disabled = locked || !recoveryChecked || !reference || !element('attestation').checked
     || !balance || balance.available < 1 || needsCredits
   element('sign-out').disabled = busy
   schedule()
@@ -118,6 +129,7 @@ function clearAudio() {
 
 function clearAccount() {
   signedIn = false
+  recoveryChecked = false
   balance = null
   needsCredits = false
   consent = null
@@ -127,7 +139,7 @@ function clearAccount() {
   pollAt = 0
   limitedUntil = 0
   element('generate').reset()
-  show('deletion', false)
+  setText('deletion', '')
   clearAudio()
 }
 
@@ -139,6 +151,7 @@ function showError(error) {
     savedSignInUnreadable = true
   }
   if (code === 'job_not_found' && job) updateJob(null)
+  if (code === 'invalid_grant') clearAccount()
   if (code === 'insufficient_credits') needsCredits = true
   if (code === 'consent_required' || code === 'consent_revoked') {
     consent = null
@@ -149,7 +162,6 @@ function showError(error) {
     limitedUntil = Date.now() + Math.max(250, error.retryAfterMs ?? 1000)
   }
   setText('error', messages[code] ?? 'The Cloud AI request could not be completed.')
-  show('error', true)
 }
 
 async function call(method, ...args) {
@@ -158,17 +170,28 @@ async function call(method, ...args) {
   throw Object.assign(new Error(result.error), { code: result.error, retryAfterMs: result.retryAfterMs })
 }
 
-async function run(operation, allowWhileLimited = false) {
+async function run(operation, pendingText = '', allowWhileLimited = false) {
   if (!cloud || busy || (!allowWhileLimited && rateLimited())) return
+  const focused = document.activeElement
   busy = true
-  show('error', false)
+  activity = pendingText
+  if (pendingText) setText('error', '')
   render()
   try { await operation() } catch (error) { showError(error) } finally {
     busy = false
+    activity = ''
+    checkingSession = false
     render()
+    // A completed action can hide its own button or the entire section.
+    if (focused && focused !== document.body && document.activeElement === document.body) {
+      const target = !focused.disabled && !focused.closest('[hidden]') ? focused
+        : !signedIn ? element('sign-in-title')
+          : recovering ? element('recovery-title')
+            : job ? element(audioUrl ? 'player' : 'job-title') : element('generate-title')
+      target.focus()
+    }
   }
 }
-
 function updateJob(next) {
   if (next?.id !== job?.id) clearAudio()
   job = next
@@ -176,12 +199,20 @@ function updateJob(next) {
 }
 
 async function refreshBalance() {
-  balance = await call('balance')
-  needsCredits = balance.available < 1
+  loadingBalance = true
+  balance = null
+  render()
+  try {
+    balance = await call('balance')
+    needsCredits = balance.available < 1
+  } finally {
+    loadingBalance = false
+  }
 }
 
 async function recover(retry) {
   const result = await call('recover', retry)
+  recoveryChecked = true
   recovering = result.state === 'submission_unconfirmed'
   updateJob(result.state === 'job' ? result.job : null)
 }
@@ -192,7 +223,15 @@ async function refresh() {
   signedIn = true
   savedSignInUnreadable = false
   setText('consent-text', session.consentText)
-  if (!active() || Date.now() >= pollAt) await recover(false)
+  if (!active() || Date.now() >= pollAt) {
+    recoveryChecked = false
+    try {
+      await recover(false)
+    } catch (error) {
+      if (error.code !== 'submission_unconfirmed') throw error
+      showError(error)
+    }
+  }
   await refreshBalance()
 }
 
@@ -214,14 +253,14 @@ function schedule() {
   }
 }
 
-function onClick(id, handler, allowWhileLimited = false) {
-  element(id).addEventListener('click', () => { void run(handler, allowWhileLimited) })
+function onClick(id, pendingText, handler, allowWhileLimited = false) {
+  element(id).addEventListener('click', () => { void run(handler, pendingText, allowWhileLimited) })
 }
 
 element('local').addEventListener('click', () => window.close())
 element('attestation').addEventListener('change', render)
-onClick('refresh', refresh)
-onClick('sign-in', async () => {
+onClick('refresh', 'Refreshing account…', refresh)
+onClick('sign-in', 'Opening sign-in…', async () => {
   signInPending = true
   render()
   try {
@@ -238,14 +277,14 @@ element('cancel-sign-in').addEventListener('click', async () => {
     element('cancel-sign-in').disabled = false
   }
 })
-onClick('reset-saved-sign-in', async () => {
+onClick('reset-saved-sign-in', 'Resetting saved sign-in…', async () => {
   await call('resetSavedSignIn')
   savedSignInUnreadable = false
 })
-onClick('sign-out', async () => {
+onClick('sign-out', 'Signing out…', async () => {
   try { await call('signOut') } finally { clearAccount() }
 }, true)
-onClick('pick', async () => {
+onClick('pick', 'Choose a WAV in the file picker.', async () => {
   const selected = await call('pickReference')
   if (selected) reference = selected.name
 })
@@ -262,32 +301,35 @@ element('generate').addEventListener('submit', event => {
     }))
     element('generate').reset()
     await refreshBalance()
-  })
+  }, 'Submitting generation…')
 })
 for (const [id, retry] of [['lookup', false], ['retry', true]]) {
-  onClick(id, async () => { await recover(retry); await refreshBalance() })
+  onClick(id, retry ? 'Retrying the same request…' : 'Checking the original submission…', async () => {
+    await recover(retry)
+    await refreshBalance()
+  })
 }
-onClick('cancel', async () => {
+onClick('cancel', 'Cancelling generation…', async () => {
   updateJob(await call('cancel', job.id))
   await refreshBalance()
 })
-onClick('load-audio', async () => {
+onClick('load-audio', 'Loading audio…', async () => {
   const bytes = await call('audio', job.id)
   audioUrl = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }))
   element('player').src = audioUrl
   element('save').href = audioUrl
 })
-onClick('new-job', async () => {
+onClick('new-job', 'Preparing a new generation…', async () => {
   if (job.status === 'succeeded') await call('forget', job.id)
   updateJob(null)
   await refreshBalance()
 })
-onClick('revoke', async () => {
+onClick('revoke', 'Revoking consent…', async () => {
   await call('revokeConsent', consent.consentId)
   consent = null
   element('attestation').checked = false
 })
-onClick('delete-data', async () => {
+onClick('delete-data', 'Requesting data deletion…', async () => {
   if (!window.confirm('Request deletion of Cloud AI recordings, generated audio and text? Credit, purchase and consent records may be retained.')) return
   const result = await call('deleteAccountData', { action: 'deleteData', confirmed: true })
   consent = null
@@ -296,9 +338,8 @@ onClick('delete-data', async () => {
   element('generate').reset()
   updateJob(null)
   setText('deletion', result.state === 'completed' ? 'Data deletion completed.' : 'Data deletion requested.')
-  show('deletion', true)
   await refreshBalance()
 })
 window.addEventListener('pagehide', clearAudio)
-if (cloud) void run(refresh)
+if (cloud) void run(refresh, 'Checking your Cloud AI session…')
 else { showError({ code: 'cloud_unavailable' }); render() }

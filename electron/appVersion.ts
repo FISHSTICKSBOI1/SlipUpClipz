@@ -7,13 +7,14 @@ import { isMicrosoftStorePackage } from '../shared/updateChannel.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
-function readPackageVersion(): string {
+function readPackageVersion(field: 'version' | 'slipUpClipzPublicVersion' = 'version'): string {
   try {
     const pkgPath = path.join(__dirname, '..', 'package.json')
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string }
-    return pkg.version?.trim() || '0.0.0'
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as Partial<Record<typeof field, unknown>>
+    const value = pkg[field]
+    return typeof value === 'string' ? value : ''
   } catch {
-    return '0.0.0'
+    return ''
   }
 }
 
@@ -22,7 +23,7 @@ export function getDisplayedAppVersion(): string {
   if (!app.isPackaged) return formatDisplayedVersion(readPackageVersion(), false)
   const packagedVersion = app.getVersion()
   const shown = isMicrosoftStorePackage(process.windowsStore, process.execPath)
-    ? publicVersionFromStorePackage(packagedVersion)
+    ? publicVersionFromStorePackage(packagedVersion, readPackageVersion('slipUpClipzPublicVersion'))
     : packagedVersion
   return formatDisplayedVersion(shown, true)
 }

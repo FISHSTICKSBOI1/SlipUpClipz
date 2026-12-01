@@ -1,52 +1,113 @@
+/* Standalone equivalents of the app-shell, panel and button styles in src/index.css. */
 :root {
   color-scheme: dark;
-  font: 15px/1.5 'Segoe UI', system-ui, sans-serif;
-  color: #e5e9f5;
-  background: #090b12;
-  accent-color: #a994ff;
+  --surface: #090b12;
+  --surface-raised: #10131c;
+  --surface-overlay: #161a27;
+  --surface-border: #2a3148;
+  --ink-soft: #d5dced;
+  --ink-muted: #94a0b8;
+  --ink-faint: #647087;
+  --accent: #7c5cff;
+  --accent-hover: #9580ff;
+  --accent-muted: #5b3fd4;
+  --accent-blue: #3b82f6;
+  font: 14px/1.5 "Segoe UI Variable", "Segoe UI", Inter, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  color: var(--ink-soft);
+  background: var(--surface);
+  accent-color: var(--accent);
 }
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-body { margin: 0; }
-main { max-width: 720px; margin: auto; padding: 24px; }
-h1, h2, p { margin: 0; }
-h1 { font-size: 25px; }
-h2 { font-size: 19px; }
-header, nav, .account, .actions, .reference { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-header { justify-content: space-between; margin-bottom: 16px; }
-nav { gap: 2px; padding: 3px; background: #15182a; border-radius: 10px; }
+body {
+  min-height: 100vh;
+  margin: 0;
+  background:
+    radial-gradient(ellipse 80% 50% at 0% -10%, rgba(124, 92, 255, .18), transparent 55%),
+    radial-gradient(ellipse 55% 40% at 100% 0%, rgba(59, 130, 246, .12), transparent 50%),
+    linear-gradient(180deg, #0c0e16 0%, var(--surface) 40%, #070910 100%);
+}
+main { max-width: 720px; margin: auto; padding: clamp(12px, 4vw, 24px); }
+h1, h2, p { margin: 0; overflow-wrap: anywhere; }
+h1, h2 { color: white; letter-spacing: -.025em; }
+h1 { font-size: 1.85rem; }
+h2 { font-size: 1.14rem; font-weight: 600; }
+header, nav, .account, .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+header, .account { justify-content: space-between; }
+header { margin-bottom: 16px; }
+nav { gap: 4px; padding: 4px; background: var(--surface-raised); border: 1px solid var(--surface-border); border-radius: 12px; }
 nav button { border-color: transparent; background: transparent; }
-nav span { padding: 5px 12px; border-radius: 7px; background: #34265f; }
-section, form, details { margin-bottom: 13px; padding: 16px; border: 1px solid #2b324a; border-radius: 12px; background: #121626; }
-section p { margin-bottom: 10px; }
-.account > div { margin-right: auto; }
-.account p { margin: 0; color: #aeb8d2; }
-.account .placeholder { width: 100%; margin-top: 4px; color: #f4cd80; }
-.error { color: #fecaca; background: #341d29; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
-button, a[download] {
-  padding: 5px 11px;
-  border: 1px solid #465476;
-  border-radius: 7px;
-  background: #222b43;
-  color: #f0f2ff;
+nav span {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 30%, transparent), color-mix(in srgb, var(--accent-blue) 10%, transparent));
+  box-shadow: inset 3px 0 var(--accent);
+  color: white;
+}
+.panel {
+  margin-bottom: 12px;
+  padding: clamp(12px, 3vw, 18px);
+  border: 1px solid rgba(255, 255, 255, .08);
+  border-radius: 16px;
+  background: rgba(18, 21, 31, .9);
+  box-shadow: inset 0 1px rgba(255, 255, 255, .05), 0 12px 32px rgba(0, 0, 0, .4);
+}
+section > p, section > .actions, details > .actions { margin-top: 8px; }
+.balance { color: white; font-weight: 600; }
+.muted, .hint { color: var(--ink-muted); overflow-wrap: anywhere; }
+.hint { font-size: .9rem; margin-top: 4px; }
+.notice, .error { padding: 8px 12px; border-radius: 8px; background: var(--surface-overlay); }
+#activity, #error { margin-bottom: 12px; }
+.notice:empty, .error:empty, .hint:empty { position: absolute; padding: 0; margin: 0; }
+.error { color: #fecaca; background: #341d29; }
+.warning { color: #f4cd80; }
+button, .button {
+  display: inline-block;
+  max-width: 100%;
+  min-height: 36px;
+  padding: 7px 12px;
+  border: 1px solid var(--surface-border);
+  border-radius: 10px;
+  background: var(--surface-overlay);
+  color: white;
   font: inherit;
+  font-weight: 600;
   cursor: pointer;
   text-decoration: none;
+  overflow-wrap: anywhere;
 }
-button:hover:not(:disabled), a[download]:hover { background: #303b58; }
-button:disabled { opacity: .53; cursor: default; }
-:focus-visible { outline: 2px solid #c8b6ff; outline-offset: 2px; }
-form { display: grid; gap: 10px; }
-form button, form label { justify-self: start; }
+button:hover:not(:disabled), .button:hover { background: #252a3d; }
+.primary { background: var(--accent-muted); border-color: var(--accent); }
+.primary:hover:not(:disabled) { background: #6547da; }
+button:disabled { opacity: .5; cursor: not-allowed; }
+:focus-visible { outline: 2px solid var(--accent-hover); outline-offset: 2px; }
+form { display: grid; gap: 8px; }
+form > button { justify-self: start; }
+form > label { margin-top: 4px; font-weight: 600; }
+.inset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--surface-border);
+  border-radius: 12px;
+  background: rgba(0, 0, 0, .2);
+}
+legend { padding: 0 4px; color: white; font-weight: 600; }
 #consent-text { white-space: pre-wrap; }
-.attestation { display: flex; align-items: flex-start; gap: 8px; }
-.attestation input { margin: 5px 0 0; flex: none; }
-.hint, #reference-name { color: #aeb8d2; font-size: 13px; overflow-wrap: anywhere; }
-textarea { width: 100%; resize: vertical; padding: 8px; border: 1px solid #465476; border-radius: 7px; background: #090b12; color: inherit; font: inherit; }
-#submit, #sign-in { background: #5d3abb; border-color: #9778ec; }
-#job h2 { margin-bottom: 5px; }
+.attestation { display: flex; align-items: flex-start; gap: 8px; margin-top: 8px; cursor: pointer; }
+.attestation input { margin: 4px 0 0; width: 16px; height: 16px; flex: none; }
+textarea {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid var(--ink-faint);
+  border-radius: 8px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
 audio { display: block; width: 100%; margin: 12px 0; }
-a[download] { display: inline-block; }
-summary { cursor: pointer; }
-details .actions, #deletion { margin-top: 12px; }
+summary { cursor: pointer; font-weight: 600; }
+#deletion { margin-top: 8px; }

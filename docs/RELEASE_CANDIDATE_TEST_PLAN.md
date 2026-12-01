@@ -1,0 +1,58 @@
+# SlipUpClipz release candidate test plan
+
+Private owner checklist. Manual results are pending. Record the build and channel, Windows version, display scaling, and device types. Mark one box per check after running it. Leave both blank when a prerequisite is missing and record the blocker. Use a disposable Windows profile with synthetic clips, consented test speech, and a test Cloud account. Back up the profile before installing or corrupting fixtures. Keep credentials, personal audio, and account details out of notes and screenshots.
+
+## Windows installation and lifecycle
+
+| Check | Steps | Expected result | Result |
+| --- | --- | --- | --- |
+| Clean install | Install the RC in a fresh Windows profile, launch from Start, finish or dismiss onboarding, then reopen. | Launch reaches the main window. The onboarding choice persists and usable defaults are present. | ☐ Pass ☐ Fail |
+| Upgrade an existing profile | On the previous packaged release, create clips and pads, change capture devices, replay duration, hotkeys, and tray settings. Quit, back up the profile, then install the RC over that release on the same channel. Compare after launch and again after restart. Repeat for each applicable channel. | Settings, hotkeys, library metadata, and playable media survive. The installer and app use the existing profile without duplicating its contents. | ☐ Pass ☐ Fail |
+| Startup and shutdown | Launch normally and reopen several times. With Close to tray off, close the main window while idle, then repeat while replay is armed. Check Task Manager and relaunch. | Startup reaches a responsive UI. Quit stops the app, capture, and hotkeys. Relaunch works and saved data remains readable. | ☐ Pass ☐ Fail |
+| Single instance | Launch twice from Start, then launch again while the window is minimized and while it is hidden in the tray. | The existing window is brought forward with the same state. Only one main window and set of hotkeys remain active. | ☐ Pass ☐ Fail |
+| Tray on and off | Enable Close to tray, close the window, trigger a configured hotkey, restore the window from the tray, then use tray Quit. Reopen, turn the setting off, and close again. | With the setting on, the window hides, hotkeys work, and the tray restores or quits the app. With it off, closing exits and releases hotkeys. | ☐ Pass ☐ Fail |
+| Store and website builds | Install each packaged artifact in its appropriate test profile. Check installed package metadata, sidebar and Settings versions, and the channel's update behavior. | Store package `1.0.7.0` shows public version `0.1.6` in the app and updates through the Store. The website RC shows its embedded public version, `0.1.6` for this candidate, and uses the website update channel. Both show the full version after startup. | ☐ Pass ☐ Fail |
+
+Automated coverage includes profile migration and backup logic, update-channel selection, Store version mapping, and the sidebar version markup. Clean and upgrade installs, real Windows startup and shutdown, single-instance activation, tray interaction, and package metadata checks still require packaged Windows runs. Packaged upgrades and native tray interaction are untested in automation.
+
+## Capture, soundboard, and library
+
+| Check | Steps | Expected result | Result |
+| --- | --- | --- | --- |
+| Capture and clipping | Select real input and output devices. Record a recognizable test sample with each supported source, stop, name the clip, and play it back. Unplug or disable the selected input and try again. | Saved clips contain the selected source and play at the expected duration. Device loss gives a recoverable state or clear error. Reconnecting or selecting another device restores capture. | ☐ Pass ☐ Fail |
+| Replay buffer | Set a short replay window, arm it, play distinguishable sounds before and after the window boundary, and fire the replay hotkey from another app. Disarm and try the hotkey again. | The saved clip contains the most recent configured window of audio. Disarming stops replay capture and prevents a new replay clip. | ☐ Pass ☐ Fail |
+| Soundboard and hotkeys | Assign and play pads with mouse and keyboard. Change routing, volume, and a global hotkey, then trigger it from another app and restart. | The expected pad plays once through the selected route. The saved pad, route, and binding work after restart. | ☐ Pass ☐ Fail |
+| Hotkey conflicts | Try assigning the same chord to two in-app actions, then try a chord already registered globally by another app. Release the external chord and assign a valid chord. Verify both actions after restart. | Conflicts give clear feedback and leave the working bindings intact. A free chord registers and triggers only its assigned action. | ☐ Pass ☐ Fail |
+| Library and corrupt data | Import valid audio, restart, then use a backed-up disposable profile to test a missing media file and a malformed saved library separately. Open the library and restore the backup. | Valid entries persist. Missing or malformed data produces a recoverable error, and a failed read does not overwrite recoverable saved data. Restoring the backup brings back the playable entries. | ☐ Pass ☐ Fail |
+| Playback and editing | Play, pause, and seek a known clip. Preview a trim, save it, and reopen it. Where entitled, remove a selected segment and verify the output. Try editing a missing source. | Audio follows transport and preview controls. Saved edits match the selected boundaries and remain playable after restart. Missing media gives a clear error. | ☐ Pass ☐ Fail |
+| Local AI regression | On a build with Local AI and its supported component installed, use a known reference and short prompt. Preview and save the result, then start another generation and cancel it. | The existing Local AI flow starts, generates, previews, saves, and cancels as before. Saved audio plays in the library. | ☐ Pass ☐ Fail |
+
+Automated coverage includes replay buffering and device-selection logic, audio routing and pad setup, clip import and deletion, corrupt library reads, playback and trim helpers, edit entitlement checks, and Local AI component and worker control logic. Native hotkey collisions and real audio devices are untested in automation. Run capture, replay, routing, and playback with real devices, and run Local AI on supported hardware.
+
+## Cloud AI
+
+Use a Cloud-enabled candidate, live Auth0 through the default system browser, a real test backend, and accounts provisioned for the required balance states. Use short test inputs and record displayed balances before and after each job.
+
+| Check | Steps | Expected result | Result |
+| --- | --- | --- | --- |
+| Browser sign-in | Open Cloud AI, select Sign in, complete login in the default browser, and return to the app. Repeat once with a cancelled sign-in, then retry. | The successful browser callback opens the signed-in view and loads the balance. Cancelling leaves the signed-out view usable and a fresh attempt works. | ☐ Pass ☐ Fail |
+| Reference and consent | Pick an eligible WAV and enter the reference transcript and prompt. Try to generate before attesting, then read and accept consent. Try an invalid WAV separately. | Generation is gated by valid input and consent. The chosen file is identified, and invalid audio gets a clear error without admitting a job. | ☐ Pass ☐ Fail |
+| Balance and buy credits | Open once with credits and once with zero credits. If possible, also have the backend return insufficient credits during submission. Open the buy-credits placeholder. | Available and reserved credits are shown. Zero balance or a rejected admission shows the placeholder and blocks generation. The placeholder creates no purchase or charge. | ☐ Pass ☐ Fail |
+| Generate | Submit a short prompt with a valid reference. Observe progress and balance until the job completes. | The job progresses to ready, one reservation resolves to one charge, and the completed result can be loaded. | ☐ Pass ☐ Fail |
+| Cancel | Submit and cancel while the job is active. Wait for terminal status and refresh balance. Repeat separately if completion wins the race. | A cancelled job releases its reservation and yields no output. If completion wins, the app shows the completed job and its single charge. | ☐ Pass ☐ Fail |
+| Recover after a killed app | Submit, terminate the desktop process from Task Manager while the job is active, then relaunch under the same account. If the response can be interrupted safely, repeat near admission and exercise lookup or retry. | The app recovers the existing job or offers the unconfirmed-submission actions. Recovery reaches a correct terminal state without a duplicate job or charge. | ☐ Pass ☐ Fail |
+| Sign out with a charged job | Complete a job and leave it in recovery. Sign out, then sign in with another test account if available. Sign back into the original account. | Signed-out controls hide account data. The other account cannot see the job. The original account can recover the charged job within its output retention window. | ☐ Pass ☐ Fail |
+| Play and save | Load completed audio, play and seek it, save the WAV to a test folder, and open the file independently. | The player and saved WAV contain the generated audio, and the file plays outside the Cloud window. | ☐ Pass ☐ Fail |
+| Error states | With test backend controls where needed, exercise dropped connectivity, expired sign-in, rate limiting, job failure, and expired output. Restore service and retry when offered. | Each state has readable feedback. Rate limits delay retry, failed work releases reservations, and expired output is unavailable. Recovery or sign-in works once the cause clears. | ☐ Pass ☐ Fail |
+
+Automated coverage includes loopback TLS request headers and methods, the renderer bridge guard, mocked PKCE and session handling, client validation, credit error mapping, cancellation, idempotent recovery, and isolated renderer checks for balance, backoff, and completed audio controls. The isolated renderer uses mocked bridge responses. Native signed-in UI is untested in automation because there is no Auth0-free dev session. Live Auth0, real backend behavior, real process termination and recovery, and native playback and save remain pending here.
+
+## Accessibility and window sizes
+
+| Check | Steps | Expected result | Result |
+| --- | --- | --- | --- |
+| Keyboard only | Use Tab, Shift+Tab, Enter, Space, Escape, and widget arrow keys to navigate the sidebar, settings, soundboard, clip editor, and Cloud dialog. Open and dismiss dialogs and errors. | Focus is visible and follows a logical order. Controls work without a mouse, modal focus stays within the active dialog, and dismissal restores useful focus. | ☐ Pass ☐ Fail |
+| Screen reader | With Windows Narrator or the owner's regular screen reader, navigate the same areas and trigger recording, a validation error, and Cloud progress. | Names, roles, values, and states are meaningful. Important status and error changes are announced, and icons used as controls have names. | ☐ Pass ☐ Fail |
+| Narrow windows | Resize to the minimum width at normal and increased Windows scaling. Toggle compact sidebar and check each desktop page and the Cloud window. Compare the sidebar version with Settings after launch. | Controls and dialogs remain reachable, with scrolling where needed. Sidebar badges fit, the complete version stays readable, and primary actions remain usable. | ☐ Pass ☐ Fail |
+
+Automated coverage includes sidebar and selected page markup checks. Native layout at Windows scaling, keyboard focus behavior, and screen-reader announcements require manual checks on Windows. Cloud signed-in accessibility also requires live Auth0 and a real backend.

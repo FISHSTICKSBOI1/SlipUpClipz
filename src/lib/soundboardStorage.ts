@@ -77,7 +77,8 @@ function normalizePads(rawPads: unknown): SoundboardPad[] {
 export function loadSoundboardState(): SoundboardState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) {
+    if (raw === null) {
+      soundboardUnreadable = false
       return { version: STATE_VERSION, pads: emptyPads() }
     }
 
@@ -89,7 +90,7 @@ export function loadSoundboardState(): SoundboardState {
       return { version: STATE_VERSION, pads: migrateLegacySlots(parsed) }
     }
 
-    if (parsed && typeof parsed === 'object') {
+    if (parsed && typeof parsed === 'object' && 'pads' in parsed && Array.isArray(parsed.pads)) {
       soundboardUnreadable = false
       const record = parsed as Partial<SoundboardState>
       return {

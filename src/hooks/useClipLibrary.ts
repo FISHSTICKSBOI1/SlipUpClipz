@@ -129,15 +129,10 @@ export function useClipLibrary() {
     playingIdRef.current = id
     setPlayingId(id)
 
-    const started = await playClipAudio(id, () => {
+    await playClipAudio(id, () => {
       playingIdRef.current = null
       setPlayingId(null)
     })
-
-    if (!started) {
-      playingIdRef.current = null
-      setPlayingId(null)
-    }
   }, [clips])
 
   const renameClip = useCallback((id: string, name: string) => {

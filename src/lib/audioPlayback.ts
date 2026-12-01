@@ -2,9 +2,14 @@ import { getAudioBlob } from './audioStorage'
 
 let activeAudio: HTMLAudioElement | null = null
 let activeObjectUrl: string | null = null
+let playbackRequest = 0
 
 function cleanupActiveAudio() {
-  activeAudio?.pause()
+  if (activeAudio) {
+    activeAudio.onended = null
+    activeAudio.onerror = null
+    activeAudio.pause()
+  }
   activeAudio = null
   if (activeObjectUrl) {
     URL.revokeObjectURL(activeObjectUrl)
@@ -13,6 +18,7 @@ function cleanupActiveAudio() {
 }
 
 export function stopPlayback(): void {
+  playbackRequest += 1
   cleanupActiveAudio()
 }
 
@@ -20,24 +26,31 @@ export async function playClipAudio(
   clipId: string,
   onEnded: () => void,
 ): Promise<boolean> {
-  const blob = await getAudioBlob(clipId)
-  if (!blob) return false
-
+  const request = ++playbackRequest
   cleanupActiveAudio()
-
-  activeObjectUrl = URL.createObjectURL(blob)
-  activeAudio = new Audio(activeObjectUrl)
-
-  activeAudio.onended = () => {
-    cleanupActiveAudio()
+  const finish = () => {
+    if (request !== playbackRequest) return
+    stopPlayback()
     onEnded()
   }
 
-  activeAudio.onerror = () => {
-    cleanupActiveAudio()
-    onEnded()
-  }
+  try {
+    const blob = await getAudioBlob(clipId)
+    if (request !== playbackRequest) return false
+    if (!blob) {
+      finish()
+      return false
+    }
 
-  await activeAudio.play()
-  return true
+    activeObjectUrl = URL.createObjectURL(blob)
+    const audio = new Audio(activeObjectUrl)
+    activeAudio = audio
+    audio.onended = finish
+    audio.onerror = finish
+    await audio.play()
+    return request === playbackRequest
+  } catch {
+    finish()
+    return false
+  }
 }

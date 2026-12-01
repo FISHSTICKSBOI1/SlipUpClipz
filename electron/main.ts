@@ -158,8 +158,7 @@ function createWindow() {
       return
     }
 
-    if (!shouldMinimizeToTray()) {
-      intentionalQuitting = true
+    if (!shouldMinimizeToTray() || !isTrayActive()) {
       return
     }
 
@@ -203,6 +202,7 @@ if (!gotSingleInstanceLock) {
   app.quit()
 } else {
   app.on('second-instance', () => {
+    if (intentionalQuitting) return
     // Focus the existing app instead of starting a duplicate process.
     if (!mainWindow || mainWindow.isDestroyed()) {
       if (app.isReady()) {
@@ -252,6 +252,7 @@ if (!gotSingleInstanceLock) {
     setupAutoUpdater(getMainWindow)
 
     app.on('activate', () => {
+      if (intentionalQuitting) return
       const mainWindows = BrowserWindow.getAllWindows().filter(
         (win) => !isCaptureNotificationWindow(win),
       )
