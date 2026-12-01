@@ -10,7 +10,14 @@ const issuer = 'https://issuer.example/'
 const audience = 'urn:cloud-ai:test'
 const accountId = '59d726af-e98c-4757-ab0e-434722026509'
 const subject = 'auth0|entry-test'
-const env = { CLOUD_AI_ENABLED: 'true', AUTH0_ISSUER: issuer, AUTH0_AUDIENCE: audience }
+const env = {
+  CONTEXT: 'production',
+  CLOUD_AI_ENABLED: 'true',
+  AUTH0_ISSUER: issuer,
+  AUTH0_AUDIENCE: audience,
+  CLOUD_AI_DATABASE_URL: 'fixture-database-value',
+  CLOUD_AI_MEDIA_KEY: 'fixture-media-value',
+}
 const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'entry-test', use: 'sig', alg: 'RS256' }
 const functionPath = require.resolve('../../netlify/functions/cloud-ai.cjs')
@@ -76,6 +83,9 @@ test('missing or invalid Auth0 configuration fails before initializing the runti
   for (const invalid of [
     { AUTH0_ISSUER: undefined }, { AUTH0_ISSUER: 'http://issuer.example/' },
     { AUTH0_ISSUER: 'https://issuer.example' }, { AUTH0_ISSUER: 'https:///' }, { AUTH0_AUDIENCE: '' },
+    { AUTH0_ISSUER: 'https://@issuer.example/' }, { AUTH0_ISSUER: 'https://name:secret@issuer.example/' },
+    { AUTH0_ISSUER: 'https://issuer.example/?/' }, { AUTH0_ISSUER: 'https://issuer.example/#/' },
+    { AUTH0_AUDIENCE: ' ' },
   ]) {
     const entry = createCloudAiEntry({
       env: { ...env, ...invalid },
@@ -84,7 +94,7 @@ test('missing or invalid Auth0 configuration fails before initializing the runti
     })
     assertError(await entry({}), 503, 'cloud_unavailable')
   }
-  assert.equal(log.mock.callCount(), 5)
+  assert.equal(log.mock.callCount(), 10)
   for (const call of log.mock.calls) assert.deepEqual(call.arguments, ['cloud_ai_auth_config_invalid'])
 })
 
@@ -340,4 +350,175 @@ test('the v1 function loads without its runtime and returns 503 when the runtime
   assert.equal(loadRuntime.mock.callCount(), 1)
   assert.equal(fetch.mock.callCount(), 0)
   assert.deepEqual(log.mock.calls.map(call => call.arguments), [['cloud_ai_runtime_unavailable']])
+})
+
+test('the kill switch and context gate require exact opt-ins', async t => {
+  const createRuntime = t.mock.fn(() => ({ resolveAccount: () => accountId, handleCloudAi: () => ({ statusCode: 200 }) }))
+  const fetchJwks = async () => ({ keys: [jwk] })
+  for (const CLOUD_AI_ENABLED of [undefined, '', 'false', 'TRUE', 'true ', true]) {
+    const entry = createCloudAiEntry({ env: { ...env, CLOUD_AI_ENABLED }, createRuntime, fetchJwks })
+    assertError(await entry(makeEvent()), 503, 'cloud_unavailable')
+  }
+  for (const CONTEXT of ['deploy-preview', 'branch-deploy', 'dev', undefined, 'unknown']) {
+    for (const CLOUD_AI_ALLOW_NONPROD of [undefined, 'TRUE']) {
+      const entry = createCloudAiEntry({
+        env: { ...env, CONTEXT, CLOUD_AI_ALLOW_NONPROD }, createRuntime, fetchJwks,
+      })
+      assertError(await entry(makeEvent()), 503, 'cloud_unavailable')
+    }
+  }
+  assert.equal(createRuntime.mock.callCount(), 0)
+  const entry = createCloudAiEntry({
+    env: { ...env, CONTEXT: 'dev', CLOUD_AI_ALLOW_NONPROD: 'true' }, createRuntime, fetchJwks,
+  })
+  assert.equal((await entry(makeEvent())).statusCode, 200)
+})
+
+test('Origin and OPTIONS are checked before initialization, JWKS and account resolution', async t => {
+  const origin = 'https://desktop.example'
+  const event = makeEvent()
+  const fetchJwks = t.mock.fn(async () => ({ keys: [jwk] }))
+  const resolveAccount = t.mock.fn(() => accountId)
+  const createRuntime = t.mock.fn(() => ({
+    resolveAccount,
+    handleCloudAi: () => ({
+      statusCode: 200,
+      headers: { 'access-control-allow-origin': '*', 'Cache-Control': 'no-store' },
+      multiValueHeaders: { 'Access-Control-Expose-Headers': ['*'] },
+    }),
+  }))
+  const entry = createCloudAiEntry({
+    env: { ...env, CLOUD_AI_ALLOWED_ORIGINS: `https://other.example, ${origin}, http://invalid.example` },
+    createRuntime, fetchJwks,
+  })
+  const defaultEntry = createCloudAiEntry({ env, createRuntime, fetchJwks })
+  assertError(await defaultEntry({ ...event, headers: { ...event.headers, Origin: origin } }), 403, 'cloud_access_denied')
+  for (const request of [
+    ...['null', 'http://invalid.example', `${origin}/`, `${origin}.evil.example`, ''].map(Origin =>
+      ({ ...event, headers: { ...event.headers, Origin } })),
+    { ...event, headers: { ...event.headers, Origin: origin, origin } },
+    { ...event, multiValueHeaders: { origin: [origin, origin] } },
+    { ...event, multiValueHeaders: { origin: ['https://blocked.example'] } },
+    { ...event, httpMethod: 'OPTIONS' },
+    { ...event, httpMethod: 'OPTIONS', headers: { ...event.headers, Origin: origin } },
+  ]) {
+    assertError(await entry(request), 403, 'cloud_access_denied')
+  }
+  for (const mock of [createRuntime, fetchJwks, resolveAccount]) assert.equal(mock.mock.callCount(), 0)
+  for (const headers of [event.headers, { ...event.headers, oRiGiN: origin }]) {
+    assert.deepEqual(await entry({ ...event, headers }), {
+      statusCode: 200,
+      headers: { 'Cache-Control': 'no-store' },
+      multiValueHeaders: {},
+    })
+  }
+})
+
+test('health uses cached initialization without auth, handlers, or account lookups', async t => {
+  t.mock.method(console, 'error', () => {})
+  const resolveAccount = t.mock.fn()
+  const handleCloudAi = t.mock.fn()
+  const fetchJwks = t.mock.fn()
+  const createRuntime = t.mock.fn(async () => ({ resolveAccount, handleCloudAi }))
+  const health = { httpMethod: 'GET', path: '/cloud-ai/health' }
+  const rewritten = { ...health, path: '/.netlify/functions/cloud-ai',
+    rawUrl: 'https://site.example/cloud-ai/health?omit=1' }
+  const entry = createCloudAiEntry({ env, createRuntime, fetchJwks })
+  for (const response of await Promise.all([entry(health), entry(rewritten), entry(health)])) {
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(JSON.parse(response.body), { status: 'ok' })
+    assert.equal(response.headers['Cache-Control'], 'no-store')
+  }
+  assert.equal(createRuntime.mock.callCount(), 1)
+  for (const mock of [resolveAccount, handleCloudAi, fetchJwks]) assert.equal(mock.mock.callCount(), 0)
+
+  for (const [overrides, factory] of [
+    [{ CLOUD_AI_ENABLED: 'false' }, createRuntime],
+    [{ CONTEXT: 'deploy-preview' }, createRuntime],
+    [{ CLOUD_AI_DATABASE_URL: '' }, createRuntime],
+    [{ CLOUD_AI_MEDIA_KEY: undefined }, createRuntime],
+    [{ AUTH0_ISSUER: 'http://invalid.example/' }, createRuntime],
+    [{}, () => { throw new Error('startup failed') }],
+  ]) {
+    const unavailable = createCloudAiEntry({ env: { ...env, ...overrides }, createRuntime: factory, fetchJwks })
+    const response = await unavailable(health)
+    assert.equal(response.statusCode, 503)
+    assert.deepEqual(JSON.parse(response.body), { status: 'unavailable' })
+  }
+  assert.equal(createRuntime.mock.callCount(), 1)
+  assert.equal(fetchJwks.mock.callCount(), 0)
+})
+
+test('a deferred runtime configuration error invalidates cached health during startup backoff', async t => {
+  t.mock.method(console, 'error', () => {})
+  const health = { httpMethod: 'GET', path: '/cloud-ai/health' }
+  const now = Date.now()
+  const createRuntime = t.mock.fn(() => ({
+    resolveAccount() { throw Object.assign(new Error('config failure'), { code: 'cloud_ai_config_invalid' }) },
+    handleCloudAi: () => assert.fail('cloud handler called'),
+  }))
+  const entry = createCloudAiEntry({ env, createRuntime, now: () => now, fetchJwks: async () => ({ keys: [jwk] }) })
+  assert.equal((await entry(health)).statusCode, 200)
+  assertError(await entry(makeEvent()), 503, 'cloud_unavailable')
+  const response = await entry(health)
+  assert.equal(response.statusCode, 503)
+  assert.deepEqual(JSON.parse(response.body), { status: 'unavailable' })
+  assert.equal(createRuntime.mock.callCount(), 1)
+})
+
+test('returns the original rate-limit response with Retry-After', async () => {
+  const response = Object.freeze({
+    statusCode: 429,
+    headers: Object.freeze({ 'Retry-After': '37', 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ error: 'rate_limited' }),
+  })
+  const entry = createCloudAiEntry({ env, fetchJwks: async () => ({ keys: [jwk] }),
+    createRuntime: () => ({ resolveAccount: () => accountId, handleCloudAi: () => response }),
+  })
+  assert.equal(await entry(makeEvent()), response)
+})
+
+test('entry errors and runtime telemetry only log allowlisted codes and numeric fields', async t => {
+  const methods = ['log', 'info', 'warn', 'error', 'debug']
+  const logs = methods.map(method => t.mock.method(console, method, () => {}))
+  const email = 'private-person@example.test'
+  const event = makeEvent({ email })
+  const authorization = event.headers.Authorization
+  const secrets = [authorization, authorization.slice(7), 'Authorization', subject, accountId,
+    email, issuer, audience, env.CLOUD_AI_DATABASE_URL, env.CLOUD_AI_MEDIA_KEY]
+  const fail = (code = secrets.join(' ')) => () => { throw Object.assign(new Error(secrets.join(' ')), { code }) }
+  const verify = async () => ({ keys: [jwk] })
+  const runtime = { resolveAccount: () => accountId, handleCloudAi: () => ({ statusCode: 200 }) }
+  for (const options of [
+    { env: { ...env, AUTH0_ISSUER: secrets.join(' ') } },
+    { env: { ...env, CLOUD_AI_DATABASE_URL: undefined } },
+    { createRuntime: fail() },
+    { createRuntime: fail('cloud_ai_config_invalid') },
+    { fetchJwks: fail() },
+    { createRuntime: () => ({ ...runtime, resolveAccount: () => email }) },
+    { createRuntime: () => ({ ...runtime, resolveAccount: fail() }) },
+    { createRuntime: () => ({ ...runtime, resolveAccount: fail('cloud_ai_config_invalid') }) },
+    { createRuntime: () => ({ ...runtime, handleCloudAi: fail() }) },
+    { createRuntime: () => ({ ...runtime, handleCloudAi: fail('cloud_ai_config_invalid') }) },
+  ]) {
+    const entry = createCloudAiEntry({ env, fetchJwks: verify, createRuntime: () => runtime, ...options })
+    assertError(await entry(event), 503, 'cloud_unavailable')
+  }
+  const entry = createCloudAiEntry({ env, fetchJwks: verify, createRuntime: () => runtime })
+  assertError(await entry({ ...event, headers: {} }), 401, 'unauthenticated')
+  assertError(await entry(makeEvent({ iss: 'https://wrong.example/' })), 401, 'unauthenticated')
+  assertError(await entry(makeEvent({ aud: email })), 401, 'unauthenticated')
+  assertError(await entry({ ...event, headers: { ...event.headers, Origin: email } }), 403, 'cloud_access_denied')
+
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, json: verify }))
+  const fn = loadFunction(t, () => ({
+    createCloudAiRuntimeFromEnv(_, { telemetry }) {
+      telemetry({ status: 503, durationMs: email, accountId, secret: secrets.join(' ') })
+      return { ...runtime, handleCloudAi: fail() }
+    },
+  }))
+  assertError(await fn(event), 503, 'cloud_unavailable')
+  assert.deepEqual(logs[1].mock.calls.map(call => call.arguments), [['cloud_ai_request', { status: 503 }]])
+  const output = JSON.stringify(logs.flatMap(log => log.mock.calls.map(call => call.arguments)))
+  for (const secret of secrets) assert.ok(!output.includes(secret))
 })
