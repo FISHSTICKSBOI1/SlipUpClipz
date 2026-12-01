@@ -20,9 +20,11 @@ import {
   shouldMinimizeToTray,
   showMainWindow,
 } from './tray.js'
-import { destroyCaptureNotificationOverlay, isCaptureNotificationWindow } from './captureNotification.js'
+import { destroyCaptureNotificationOverlay } from './captureNotification.js'
 import { registerAiComponentIpc } from './aiComponentIpc.js'
 import { registerUpdaterIpc, setupAutoUpdater } from './updater.js'
+import { loadCloudAiDevSession } from './cloudAiDevSession.js'
+import { canHideToTray, restoreMainWindow, shouldQuitAfterLastWindow } from './windowLifecycle.js'
 import { prepareCloudAiWindow } from './cloudAiWindow.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -46,6 +48,17 @@ let mainWindow: BrowserWindow | null = null
 /** True only when the user (or updater) intentionally exits — not hide-to-tray. */
 let intentionalQuitting = false
 let cloudAiEnabled = false
+
+function hideToTray() {
+  return canHideToTray(intentionalQuitting, shouldMinimizeToTray(), isTrayActive())
+}
+
+function restoreMain(create: () => void) {
+  restoreMainWindow({
+    quitting: intentionalQuitting, ready: app.isReady(),
+    hasWindow: !!mainWindow && !mainWindow.isDestroyed(), show: showMainWindow, create,
+  })
+}
 
 function getMainWindow(): BrowserWindow | null {
   return mainWindow
@@ -153,14 +166,7 @@ function createWindow() {
   })
 
   mainWindow.on('close', (event) => {
-    // Real quit (tray Quit, updater, or Close to tray disabled).
-    if (intentionalQuitting) {
-      return
-    }
-
-    if (!shouldMinimizeToTray() || !isTrayActive()) {
-      return
-    }
+    if (!hideToTray()) return
 
     // Close button → hide to tray. Minimize is a separate action (taskbar).
     event.preventDefault()
@@ -201,24 +207,24 @@ if (!gotSingleInstanceLock) {
   // Do not create a window, tray, or replay buffer.
   app.quit()
 } else {
-  app.on('second-instance', () => {
-    if (intentionalQuitting) return
-    // Focus the existing app instead of starting a duplicate process.
-    if (!mainWindow || mainWindow.isDestroyed()) {
-      if (app.isReady()) {
-        createWindow()
-        createTray(getMainWindow)
-      }
-      return
-    }
-    showMainWindow()
-  })
+  app.on('second-instance', () => restoreMain(() => {
+    createWindow()
+    createTray(getMainWindow)
+  }))
 
   registerIpcHandlers(getMainWindow)
   registerUpdaterIpc(getMainWindow)
   registerAiComponentIpc(getMainWindow)
   setTrayQuitHandler(requestAppQuit)
-  const installCloudAi = prepareCloudAiWindow(getMainWindow, path.join(__dirname, 'preload.mjs'))
+  let devCloudSession = null
+  if (app.isPackaged === false) {
+    try {
+      devCloudSession = loadCloudAiDevSession(app.isPackaged, process.env)
+    } catch {
+      console.warn('cloud_dev_session_invalid')
+    }
+  }
+  const installCloudAi = prepareCloudAiWindow(getMainWindow, path.join(__dirname, 'preload.mjs'), devCloudSession)
 
   app.whenReady().then(() => {
     setupApplicationMenu()
@@ -251,17 +257,7 @@ if (!gotSingleInstanceLock) {
     // Check for updates only after the main window exists (packaged builds only).
     setupAutoUpdater(getMainWindow)
 
-    app.on('activate', () => {
-      if (intentionalQuitting) return
-      const mainWindows = BrowserWindow.getAllWindows().filter(
-        (win) => !isCaptureNotificationWindow(win),
-      )
-      if (mainWindows.length === 0) {
-        createWindow()
-      } else {
-        showMainWindow()
-      }
-    })
+    app.on('activate', () => restoreMain(createWindow))
   })
 
   let aiWorkerStopped = false
@@ -286,15 +282,6 @@ if (!gotSingleInstanceLock) {
   })
 
   app.on('window-all-closed', () => {
-    if (process.platform === 'darwin') {
-      return
-    }
-
-    // Stay alive while hidden to tray.
-    if (!intentionalQuitting && shouldMinimizeToTray() && isTrayActive()) {
-      return
-    }
-
-    requestAppQuit()
+    if (shouldQuitAfterLastWindow(process.platform, hideToTray())) requestAppQuit()
   })
 }

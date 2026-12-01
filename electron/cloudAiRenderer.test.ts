@@ -24,14 +24,15 @@ test('Cloud renderer assets use the desktop bridge and contain no fetch or XMLHt
 async function renderCloud(cloudAI: Record<string, (...args: never[]) => Promise<unknown>>) {
   const elements = new Map(Array.from(html.matchAll(/<[^>]+ id="([^"]+)"[^>]*>/g), ([tag, id]) => {
     const events = new Map<string, (event: { preventDefault: () => void }) => void>()
-    return [id, {
+    const node = {
       hidden: tag.includes(' hidden'), disabled: tag.includes(' disabled'), textContent: '',
-            checked: false, value: '', src: '', href: '',
+      checked: false, value: '', src: '', href: '',
       addEventListener: (event: string, handler: (args: { preventDefault: () => void }) => void) => events.set(event, handler),
       dispatch: (event: string) => events.get(event)!({ preventDefault: () => {} }),
-      click: () => events.get('click')!({ preventDefault: () => {} }), reset: () => {},
+      click: () => { if (!node.disabled) events.get('click')!({ preventDefault: () => {} }) }, reset: () => {},
       pause: () => {}, load: () => {}, removeAttribute: () => {},
-    }]
+    }
+    return [id, node] as const
   }))
   const element = (id: string) => elements.get(id)!
   let scheduled: { callback: () => void; delay: number } | undefined
@@ -121,11 +122,19 @@ test('zero balance and a submission rejected with 402 both show the purchase pla
 })
 
 test('a recovered job polls to completion and exposes playback and a WAV save link', async () => {
+  let balanceCalls = 0
+  let finishBalance!: (value: typeof balance) => void
+  const pendingBalance = new Promise<typeof balance>(resolve => { finishBalance = resolve })
+  let audioCalls = 0
   const view = await renderCloud({
-    status: async () => signedIn, balance: async () => balance,
+    status: async () => signedIn,
+    balance: async () => ++balanceCalls === 2 ? pendingBalance : balance,
     recover: async () => ({ ok: true, value: { state: 'job', job: { id: 'job', status: 'queued' } } }),
     job: async (id: string) => ({ ok: true, value: { id, status: 'succeeded' } }),
-    audio: async () => ({ ok: true, value: new Uint8Array([1, 2, 3]) }),
+    audio: async () => {
+      audioCalls += 1
+      return { ok: true, value: new Uint8Array([1, 2, 3]) }
+    },
     forget: async () => ({ ok: true, value: null }),
   })
   assert.equal(view.element('progress').textContent, 'Queued')
@@ -135,8 +144,17 @@ test('a recovered job polls to completion and exposes playback and a WAV save li
   assert.equal(view.element('progress').textContent, 'Audio ready')
   assert.equal(view.element('cancel').hidden, true)
   assert.equal(view.element('save').hidden, true)
-  view.element('load-audio').click()
+  const load = view.element('load-audio')
+  assert.equal(load.hidden, false)
+  assert.equal(load.disabled, true)
+  load.click()
+  assert.equal(audioCalls, 0)
+  finishBalance(balance)
   await flush()
+  assert.equal(load.disabled, false)
+  load.click()
+  await flush()
+  assert.equal(audioCalls, 1)
   assert.equal(view.element('player').hidden, false)
   assert.equal(view.element('save').hidden, false)
   assert.match(view.element('save').href, /^blob:/)
