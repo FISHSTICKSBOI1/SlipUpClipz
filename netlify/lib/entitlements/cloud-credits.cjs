@@ -112,6 +112,45 @@ async function handleCreditPayment(event, deps) {
   return { handled: 'credits_grant' }
 }
 
+async function handleRefund(event, charge, purchase, deps) {
+  const { amount, amount_refunded: amountRefunded, refunds } = charge
+  const policyRequired = 'entitlements_partial_refund_policy_required'
+  if (!Number.isSafeInteger(amount) || amount <= 0 ||
+      !Number.isSafeInteger(amountRefunded) || amountRefunded <= 0 || amountRefunded > amount ||
+      (charge.refunded === true && amountRefunded !== amount)) {
+    throw new CreditError(policyRequired)
+  }
+
+  if (amountRefunded === amount) {
+    const previous = event.data.previous_attributes?.amount_refunded
+    const entries = Array.isArray(refunds?.data) ? refunds.data : []
+    const priorPartial = (Number.isSafeInteger(previous) && previous > 0 && previous < amount) ||
+      entries.some((refund) => Number.isSafeInteger(refund?.amount) &&
+        refund.amount > 0 && refund.amount < amount && !['failed', 'canceled'].includes(refund.status))
+    const singleFullRefund = refunds?.has_more !== true && entries.length === 1 &&
+      entries[0]?.amount === amount && !['failed', 'canceled'].includes(entries[0].status)
+    if (!priorPartial && (previous === 0 || singleFullRefund)) return
+    if (!priorPartial) throw new CreditError(policyRequired)
+  }
+
+  const { partialRefundPolicy } = deps.config
+  if (typeof partialRefundPolicy !== 'function') throw new CreditError(policyRequired)
+  const grantedCredits = purchase.credits
+  const cumulativeCredits = await partialRefundPolicy({
+    ...purchase, eventId: event.id, amount, amountRefunded, grantedCredits,
+  })
+  if (!Number.isSafeInteger(cumulativeCredits) || cumulativeCredits < 0 || cumulativeCredits > grantedCredits) {
+    throw new CreditError('entitlements_refund_over_reversal')
+  }
+  if (cumulativeCredits > 0) {
+    if (typeof deps.applyCumulativeRefund !== 'function') throw new CreditError(policyRequired)
+    // The ledger atomically applies only the increase over prior refund reversals
+    // for this purchase and enforces the persisted grant limit.
+    await deps.applyCumulativeRefund({ purchaseEventId: purchase.purchaseEventId, cumulativeCredits })
+  }
+  return { handled: 'credits_partial_refund' }
+}
+
 async function handleCreditAdjustment(event, charge, deps) {
   const tagged = isCreditObject(charge)
   // Checkout stamps the PaymentIntent so tagged adjustments fail closed even without a runtime.
@@ -139,16 +178,9 @@ async function handleCreditAdjustment(event, charge, deps) {
   }
 
   const reason = event.type === 'charge.refunded' ? 'refund' : 'chargeback'
-  const fullyRefunded = charge.refunded === true ||
-    (Number.isSafeInteger(charge.amount) && charge.amount > 0 && charge.amount_refunded === charge.amount)
-  if (reason === 'refund' && !fullyRefunded) {
-    if (typeof deps.config?.partialRefundPolicy !== 'function') {
-      throw new CreditError('entitlements_partial_refund_policy_required')
-    }
-    await deps.config.partialRefundPolicy({
-      ...purchase, eventId: event.id, amount: charge.amount, amountRefunded: charge.amount_refunded,
-    })
-    return { handled: 'credits_partial_refund' }
+  if (reason === 'refund') {
+    const result = await handleRefund(event, charge, purchase, deps)
+    if (result) return result
   }
 
   // Bind the injected ledger adapter to the same reversal policy.

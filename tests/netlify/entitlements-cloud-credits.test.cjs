@@ -23,7 +23,10 @@ const session = {
   id: 'cs_test_placeholder', mode: 'payment', payment_status: 'paid',
   client_reference_id: accountId, metadata, payment_intent: 'pi_placeholder',
 }
-const charge = { id: 'ch_placeholder', payment_intent: 'pi_placeholder', refunded: true }
+const charge = {
+  id: 'ch_placeholder', payment_intent: 'pi_placeholder', refunded: true,
+  amount: 100, amount_refunded: 100, refunds: { data: [{ amount: 100 }] },
+}
 const verifySession = async () => ({ accountId })
 
 const dir = mkdtempSync(join(tmpdir(), 'entitlements-credits-'))
@@ -46,10 +49,21 @@ function notification(type, object) {
   return { id: `evt_${randomUUID()}`, type, created: 1700000000, livemode: false, data: { object } }
 }
 
+function refundEvent(amountRefunded, previous) {
+  const { refunds, ...baseCharge } = charge
+  const event = notification('charge.refunded', {
+    ...baseCharge, refunded: amountRefunded === charge.amount, amount_refunded: amountRefunded,
+  })
+  if (previous !== undefined) event.data.previous_attributes = { amount_refunded: previous }
+  return event
+}
+
 function webhookFixture(overrides = {}) {
   const grants = new Map()
   const attempts = []
   const reversals = []
+  const refundDeltas = []
+  const refundTotals = new Map()
   const lookups = []
   const credits = {
     stripeKey,
@@ -63,6 +77,12 @@ function webhookFixture(overrides = {}) {
       return { grantId: id, duplicate }
     },
     reverseGrant: async (reversal) => { reversals.push(reversal) },
+    applyCumulativeRefund: async ({ purchaseEventId, cumulativeCredits }) => {
+      const previous = refundTotals.get(purchaseEventId) ?? 0
+      const total = Math.max(previous, cumulativeCredits)
+      refundTotals.set(purchaseEventId, total)
+      refundDeltas.push(total - previous)
+    },
     ...overrides,
   }
   const stripe = {
@@ -80,7 +100,7 @@ function webhookFixture(overrides = {}) {
   const deliver = (event, signature = 'fake-signature') => handleStripeWebhook({
     httpMethod: 'POST', headers: { 'stripe-signature': signature }, body: JSON.stringify(event),
   }, { webhookSecret: 'fake-secret', stripe, credits })
-  return { deliver, grants, attempts, reversals, lookups, credits }
+  return { deliver, grants, attempts, reversals, lookups, credits, refundDeltas }
 }
 
 async function eventRecord(event) {
@@ -165,11 +185,119 @@ test('4. Partial refund remains retryable until an injected policy handles it', 
     assert.equal(input.eventId, event.id)
     assert.equal(input.amountRefunded, 25)
     calls++
+    return 0
   }
   assert.equal((await deliver(event)).statusCode, 200)
   assert.equal((await eventRecord(event)).status, 'completed')
   assert.equal(calls, 1)
   assert.deepEqual(reversals, [])
+})
+
+test('Partial then full refunds without a policy both fail and stay retryable', async () => {
+  const { deliver, reversals, refundDeltas } = webhookFixture()
+  for (const event of [refundEvent(25, 0), refundEvent(100, 25)]) {
+    assert.equal((await deliver(event)).statusCode, 500)
+    const record = await eventRecord(event)
+    assert.equal(record.error, 'entitlements_partial_refund_policy_required')
+    assert.equal(record.status, 'failed')
+  }
+  assert.deepEqual(reversals, [])
+  assert.deepEqual(refundDeltas, [])
+})
+
+test('Partial then full refunds apply a cumulative policy target capped at the grant', async () => {
+  const inputs = []
+  const { deliver, credits, reversals, refundDeltas } = webhookFixture()
+  credits.config.partialRefundPolicy = async ({ amount, amountRefunded, grantedCredits }) => {
+    inputs.push({ amount, amountRefunded, grantedCredits })
+    return Math.floor(grantedCredits * amountRefunded / amount)
+  }
+  const full = refundEvent(100)
+  full.data.object.refunds = { data: [{ amount: 75 }, { amount: 25 }] }
+  for (const event of [refundEvent(25, 0), full]) assert.equal((await deliver(event)).statusCode, 200)
+  assert.deepEqual(inputs, [
+    { amount: 100, amountRefunded: 25, grantedCredits: 10 },
+    { amount: 100, amountRefunded: 100, grantedCredits: 10 },
+  ])
+  assert.deepEqual(refundDeltas, [2, 8])
+  assert.deepEqual(reversals, [])
+})
+
+test('A policy target above the grant or outside the safe integer range fails before reversal', async () => {
+  const { deliver, credits, reversals, refundDeltas } = webhookFixture()
+  for (const value of [11, -1, 1.5, NaN, Number.MAX_SAFE_INTEGER + 1, '5', undefined]) {
+    credits.config.partialRefundPolicy = async () => value
+    const event = refundEvent(25, 0)
+    assert.equal((await deliver(event)).statusCode, 500)
+    const record = await eventRecord(event)
+    assert.equal(record.error, 'entitlements_refund_over_reversal')
+    assert.equal(record.status, 'failed')
+  }
+  assert.deepEqual(reversals, [])
+  assert.deepEqual(refundDeltas, [])
+})
+
+test('A first full refund proven by either history field reverses the whole grant once', async () => {
+  for (const event of [refundEvent(100, 0), notification('charge.refunded', charge)]) {
+    const { deliver, reversals, refundDeltas } = webhookFixture()
+    assert.equal((await deliver(event)).statusCode, 200)
+    assert.equal((await deliver(event)).statusCode, 200)
+    assert.deepEqual(reversals, [{ purchaseEventId: 'stripe:cs_test_placeholder', reason: 'refund' }])
+    assert.deepEqual(refundDeltas, [])
+  }
+})
+
+test('Unknown full refund history fails closed even with a policy configured', async () => {
+  const { deliver, credits, reversals, refundDeltas } = webhookFixture()
+  let calls = 0
+  credits.config.partialRefundPolicy = async () => { calls++; return 10 }
+  const event = refundEvent(100)
+  assert.equal((await deliver(event)).statusCode, 500)
+  const record = await eventRecord(event)
+  assert.equal(record.error, 'entitlements_partial_refund_policy_required')
+  assert.equal(record.status, 'failed')
+  assert.equal(calls, 0)
+  assert.deepEqual(reversals, [])
+  assert.deepEqual(refundDeltas, [])
+})
+
+test('A positive partial refund target stays retryable without a cumulative ledger adapter', async () => {
+  const { deliver, credits, reversals } = webhookFixture({ applyCumulativeRefund: undefined })
+  credits.config.partialRefundPolicy = async () => 2
+  const event = refundEvent(25, 0)
+  assert.equal((await deliver(event)).statusCode, 500)
+  const record = await eventRecord(event)
+  assert.equal(record.error, 'entitlements_partial_refund_policy_required')
+  assert.equal(record.status, 'failed')
+  assert.deepEqual(reversals, [])
+})
+
+test('Refund sequences stay within the grant for repeated, decreasing, and invalid policy targets', async () => {
+  const policies = [
+    undefined,
+    () => 0,
+    ({ grantedCredits }) => grantedCredits,
+    ({ amountRefunded }) => amountRefunded === 25 ? 8 : 2,
+    ({ amountRefunded }) => amountRefunded === 100 ? 11 : 3,
+  ]
+  const sequences = [
+    [[25, 0], [50, 25], [100, 50]],
+    [[100, 50], [50, 25], [25, 0]],
+    [[25, 0], [25, 0], [100, 25], [100, 25]],
+  ]
+  for (const policy of policies) {
+    for (const sequence of sequences) {
+      const { deliver, credits, reversals, refundDeltas } = webhookFixture()
+      credits.config.partialRefundPolicy = policy
+      for (const [amountRefunded, previous] of sequence) {
+        const event = refundEvent(amountRefunded, previous)
+        const invalid = policy === policies.at(-1) && amountRefunded === 100
+        assert.equal((await deliver(event)).statusCode, !policy || invalid ? 500 : 200)
+        assert.equal(reversals.length, 0)
+        assert.ok(refundDeltas.reduce((sum, delta) => sum + delta, 0) <= 10)
+      }
+    }
+  }
 })
 
 test('5. Reversal requires an explicit debt or clamp policy', async () => {
