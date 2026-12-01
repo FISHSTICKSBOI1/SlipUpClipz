@@ -112,10 +112,14 @@ export function Sidebar() {
         )}
         <div
           className={`flex items-center ${
-            compact ? 'justify-center' : 'justify-between gap-2 px-1'
+            compact ? 'flex-col gap-1' : 'justify-between gap-2 px-1'
           }`}
         >
-          <span className="badge-accent">{appVersion ? `v${appVersion}` : 'v…'}</span>
+          {appVersion && (
+            <span className={`badge-accent whitespace-nowrap ${compact ? 'px-1 tracking-normal' : ''}`}>
+              v{appVersion}
+            </span>
+          )}
           {access === 'development' && (
             <span className="badge-amber" title="Development Pro. Not a customer license.">
               Dev Pro

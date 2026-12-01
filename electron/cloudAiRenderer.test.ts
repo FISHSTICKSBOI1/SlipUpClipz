@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 
 const html = readFileSync(new URL('../src/components/cloud/window.html', import.meta.url), 'utf8')
@@ -8,6 +10,16 @@ const script = readFileSync(new URL('../src/components/cloud/window.js', import.
 const signedIn = { ok: true, value: { signedIn: true, consentText: 'Consent fixture' } }
 const balance = { ok: true, value: { available: 1, reserved: 0 } }
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
+
+test('Cloud renderer assets use the desktop bridge and contain no fetch or XMLHttpRequest', () => {
+  const root = fileURLToPath(new URL('../src/components/cloud/', import.meta.url))
+  for (const entry of readdirSync(root, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile()) continue
+    const path = join(entry.parentPath, entry.name)
+    assert.doesNotMatch(readFileSync(path, 'utf8'), /\b(?:fetch|XMLHttpRequest)\b/, path)
+  }
+  assert.match(script, /\bwindow\.cloudAI\b/)
+})
 
 async function renderCloud(cloudAI: Record<string, (...args: never[]) => Promise<unknown>>) {
   const elements = new Map(Array.from(html.matchAll(/<[^>]+ id="([^"]+)"[^>]*>/g), ([tag, id]) => {

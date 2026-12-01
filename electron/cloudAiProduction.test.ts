@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import type { RequestListener } from 'node:http'
 import { createServer } from 'node:https'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { CLOUD_AI_DOCUMENT, productionCloudAiBridge } from './cloudAiBridge.ts'
 import { CloudDesktopError, createCloudAiClient, type CloudAccess, type CloudRequest } from './cloudAiClient.ts'
 import { createCloudAiHttps } from './cloudAiHttps.ts'
@@ -342,23 +343,83 @@ test('production IPC exposes eight channels and redacts injected access tokens a
   assert.equal(log.mock.callCount() + error.mock.callCount() + warn.mock.callCount(), 0)
 })
 
-test('production HTTPS pins the CA and refuses a redirect without contacting the target', async t => {
+async function loopbackTls(t: TestContext, listener: RequestListener) {
   const fixtures = new URL('../tests/cloud-ai/tls-fixtures/', import.meta.url)
   const [key, cert] = await Promise.all([
     readFile(new URL('localhost-key.pem', fixtures)), readFile(new URL('localhost-cert.pem', fixtures)),
   ])
-  const routes: string[] = []
-  const server = createServer({ key, cert }, (req, res) => {
-    routes.push(req.url ?? '')
-    res.writeHead(307, { Location: '/never-followed' }).end()
-  })
+  const server = createServer({ key, cert }, listener)
   await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
   t.after(() => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() }))
   const address = server.address()
   assert.ok(address && typeof address !== 'string')
-  const origin = 'https://127.0.0.1:' + address.port
+  return { origin: 'https://127.0.0.1:' + address.port, ca: cert.toString() }
+}
+
+test('production HTTPS pins the CA and refuses a redirect without contacting the target', async t => {
+  const routes: string[] = []
+  const { origin, ca } = await loopbackTls(t, (req, res) => {
+    routes.push(req.url ?? '')
+    res.writeHead(307, { Location: '/never-followed' }).end()
+  })
   await assert.rejects(fixture(createCloudAiHttps(origin)).start().balance(), { code: 'cloud_unavailable' })
-  await assert.rejects(fixture(createCloudAiHttps(origin, cert.toString())).start().balance(),
+  await assert.rejects(fixture(createCloudAiHttps(origin, ca)).start().balance(),
     { code: 'cloud_unavailable', status: 307 })
   assert.deepEqual(routes, ['/cloud-ai/balance'])
+})
+
+test('desktop Cloud client sends GET, POST and DELETE over TLS without browser headers or OPTIONS', async t => {
+  const backend = fixture()
+  const received: Array<{ method: string; path: string; headerNames: string[] }> = []
+  const forbidden = /^(?:origin$|referer$|sec-fetch-)/i
+  const { origin, ca } = await loopbackTls(t, async (req, res) => {
+    const method = req.method ?? ''
+    const path = req.url ?? ''
+    const headerNames = req.rawHeaders.filter((_value, index) => index % 2 === 0)
+    received.push({ method, path, headerNames })
+    if (method === 'OPTIONS' || headerNames.some(name => forbidden.test(name))) {
+      res.writeHead(403, { ...headers, 'Content-Type': 'application/json' }).end('{"error":"cloud_access_denied"}')
+      return
+    }
+    try {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk)
+      const bytes = Buffer.concat(chunks)
+      const contentType = req.headers['content-type']
+      const reply = await backend.request({
+        method: method as CloudRequest['method'], path, signal: access.signal,
+        headers: { authorization: req.headers.authorization ?? '', 'Content-Type': contentType },
+        body: method !== 'POST' ? undefined : contentType === 'audio/wav' ? bytes : bytes.toString('utf8'),
+      })
+      res.writeHead(reply.status, Object.fromEntries(reply.headers)).end(Buffer.from(await reply.arrayBuffer()))
+    } catch (error) {
+      t.diagnostic(String(error))
+      res.writeHead(500).end()
+    }
+  })
+  const send = createCloudAiHttps(origin, ca)
+  const client = backend.start(send)
+  assert.deepEqual(await client.balance(), { available: 10, reserved: 0 })
+  assert.equal((await client.consent()).consentId, consentId)
+  assert.equal((await client.submit(input)).id, jobId)
+  assert.equal((await client.status(jobId)).status, 'succeeded')
+  assert.deepEqual(await client.audio(jobId), new Uint8Array(input.audioWav))
+  assert.equal((await client.cancel(jobId)).status, 'cancelled')
+  await client.revokeConsent(consentId)
+  assert.equal((await client.deleteAccountData()).state, 'requested')
+  const preflight = {
+    method: 'OPTIONS', path: '/cloud-ai/balance', signal: access.signal,
+    headers: { authorization: 'Bearer ' + access.token },
+  }
+  await assert.rejects(send(preflight as unknown as CloudRequest), { code: 'invalid_cloud_route' })
+
+  assert.deepEqual(received.map(({ method, path }) => method + ' ' + path), [
+    'GET /cloud-ai/balance', 'POST /cloud-ai/consents', 'POST /cloud-ai/references',
+    'POST /cloud-ai/references/' + referenceId, 'POST /cloud-ai/jobs', 'GET /cloud-ai/jobs/' + jobId,
+    'GET /cloud-ai/jobs/' + jobId + '/audio', 'DELETE /cloud-ai/jobs/' + jobId,
+    'DELETE /cloud-ai/consents/' + consentId, 'DELETE /cloud-ai/account/data',
+  ])
+  for (const { method, path, headerNames } of received) {
+    assert.deepEqual(headerNames.filter(name => forbidden.test(name)), [], method + ' ' + path)
+  }
 })
