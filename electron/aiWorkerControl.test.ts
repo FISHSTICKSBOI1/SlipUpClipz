@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { describe, it } from 'node:test'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
@@ -15,6 +16,7 @@ import {
   releaseWorkerClaim,
   removeOwnedSessionTemps,
   REUSE_PROBE_MS,
+  stopOwnedProcess,
   updateWorkerClaim,
   workerClaimHeld,
   workerClaimPath,
@@ -284,6 +286,67 @@ describe('AI worker lifecycle', () => {
     await assert.rejects(() => worker.run(true, async () => undefined), /will not stop that program/i)
     assert.equal(spawned, 0)
     assert.equal(probed, 0)
+    await worker.shutdown()
+  })
+
+  it('keeps Windows tree termination in flight when the direct child exits', async () => {
+    const child = Object.assign(new EventEmitter(), {
+      pid: 123, exitCode: null, signalCode: null, kill: () => assert.fail('tree kill must run first'),
+    })
+    const killer = new EventEmitter()
+    const spawnTreeKill = ((command: string, args: string[]) => {
+      assert.equal(command, 'taskkill')
+      assert.deepEqual(args, ['/PID', '123', '/T', '/F'])
+      return killer
+    }) as typeof spawn
+    let finished = false
+    const stopping = stopOwnedProcess(child as unknown as ChildProcess, 'win32', spawnTreeKill)
+      .then(() => { finished = true })
+    child.emit('exit', null)
+    await Promise.resolve()
+    assert.equal(finished, false)
+    killer.emit('exit', 0)
+    await stopping
+    assert.equal(finished, true)
+  })
+
+  it('keeps the claim until termination and worker exit are confirmed', async () => {
+    const signalSent = deferred<void>()
+    const treeStopped = deferred<void>()
+    const exited = deferred<number | null>()
+    let releases = 0
+    const worker = controller({
+      claim: () => 'acquired',
+      releaseClaim: () => { releases += 1 },
+      probe: async () => ({ state: 'ready', model: 'mock' }),
+      spawn: () => ({
+        pid: 123, exited: exited.promise,
+        kill: () => {
+          signalSent.resolve(undefined)
+          return treeStopped.promise
+        },
+      }),
+    })
+    await worker.run(true, async () => undefined)
+    const shutdown = worker.shutdown()
+    await signalSent.promise
+    treeStopped.resolve(undefined)
+    await Promise.resolve()
+    assert.equal(releases, 0)
+    exited.resolve(null)
+    await shutdown
+    assert.equal(releases, 1)
+  })
+
+  it('does not report a generic CUDA failure as low GPU memory', async () => {
+    const worker = controller({
+      probe: async () => ({ state: 'down' }),
+      spawn: () => {
+        worker.remember('CUDA error: illegal memory access')
+        return { ...liveProcess(), exited: Promise.resolve(1) }
+      },
+    })
+    await assert.rejects(worker.run(true, async () => undefined), /CUDA failed while starting/)
     await worker.shutdown()
   })
 

@@ -6,6 +6,7 @@ import {
   archiveMatchesPin,
   componentFilesReady,
   hashFileSha256,
+  recoverPreviousRuntime,
   diskSpaceMessage,
   storeMayDownloadExecutables,
   type AiComponentPin,
@@ -17,6 +18,23 @@ export type InstallProgress = {
   stage: string
 }
 
+export class InstallFlight {
+  private active: AbortController | null = null
+
+  run<T>(operation: (signal: AbortSignal) => Promise<T>): Promise<T> | undefined {
+    if (this.active) return
+    const controller = new AbortController()
+    this.active = controller
+    return Promise.resolve().then(() => operation(controller.signal)).finally(() => {
+      this.active = null
+    })
+  }
+
+  cancel(): void {
+    this.active?.abort()
+  }
+}
+
 export async function installVerifiedArchive(options: {
   archivePath: string
   componentDir: string
@@ -24,6 +42,7 @@ export async function installVerifiedArchive(options: {
   windowsStore: boolean
   freeBytes?: number
   signal?: AbortSignal
+  activate?: (swap: () => void) => Promise<void>
   onProgress?: (progress: InstallProgress) => void
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   if (!storeMayDownloadExecutables(options.windowsStore)) {
@@ -32,6 +51,11 @@ export async function installVerifiedArchive(options: {
 
   const report = (percent: number, stage: string) => options.onProgress?.({ percent, stage })
   if (options.signal?.aborted) return { ok: false, error: 'Installation canceled.' }
+  try {
+    recoverPreviousRuntime(options.componentDir)
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
   report(5, 'Checking storage')
   const free = options.freeBytes ?? freeBytes(path.dirname(options.componentDir))
   const extraction = extractionAllowanceBytes(options.pin.bytes, options.pin.minFreeBytes)
@@ -75,15 +99,25 @@ export async function installVerifiedArchive(options: {
       ),
     )
     writeFileSync(path.join(incoming, 'COMPLETE'), 'ok\n')
-    rmSync(previous, { recursive: true, force: true })
-    if (existsDir(options.componentDir)) renameSync(options.componentDir, previous)
-    renameSync(incoming, options.componentDir)
+    const swap = () => {
+      if (options.signal?.aborted) throw new Error('Installation canceled.')
+      rmSync(previous, { recursive: true, force: true })
+      if (existsSync(options.componentDir)) renameSync(options.componentDir, previous)
+      try {
+        renameSync(incoming, options.componentDir)
+      } catch (error) {
+        recoverPreviousRuntime(options.componentDir)
+        throw error
+      }
+    }
+    if (options.activate) await options.activate(swap)
+    else swap()
     rmSync(previous, { recursive: true, force: true })
     report(100, 'Ready to use')
     return { ok: true }
   } catch (error) {
     rmSync(incoming, { recursive: true, force: true })
-    if (!existsDir(options.componentDir) && existsDir(previous)) {
+    if (!existsSync(options.componentDir) && existsSync(previous)) {
       try {
         renameSync(previous, options.componentDir)
       } catch {
@@ -92,10 +126,6 @@ export async function installVerifiedArchive(options: {
     }
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
-}
-
-function existsDir(dir: string): boolean {
-  return existsSync(dir)
 }
 
 export function freeBytesAt(dir: string): number {

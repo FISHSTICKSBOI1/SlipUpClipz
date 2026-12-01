@@ -53,9 +53,17 @@ export function getAiWorker(): AiWorkerController {
   return created
 }
 
-export async function shutdownAiWorker(): Promise<void> {
-  if (!controller) return
+export async function replaceAiWorkerRuntime(swap: () => void): Promise<void> {
   const current = controller
-  controller = null
-  await current.shutdown()
+  if (current) await current.shutdown()
+  try {
+    swap()
+  } finally {
+    controller = null
+    outputDirectory = ''
+  }
+}
+
+export async function shutdownAiWorker(): Promise<void> {
+  await controller?.shutdown()
 }

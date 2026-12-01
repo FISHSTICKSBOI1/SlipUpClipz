@@ -154,6 +154,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave, cloudPrevi
   }
 
   useEffect(() => {
+    if (!localActive) return
     let cancelled = false
     if (!window.electronAPI?.ai) {
       setAvailable(false)
@@ -167,7 +168,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave, cloudPrevi
       if (!cancelled) setAvailable(false)
     })
     return () => { cancelled = true }
-  }, [])
+  }, [localActive])
 
   useEffect(() => {
     if (!localActive || !permission || available !== true || !durationValid || !window.electronAPI?.ai) {
@@ -186,6 +187,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave, cloudPrevi
         const source = await getAudioBlob(clip.id)
         if (!source) throw new Error('The selected clip has no saved audio.')
         const wav = await audioClipToWav(source)
+        if (cancelled) return
         const result = await window.electronAPI!.ai.transcribe({ audioWav: wav, consent: true })
         if (cancelled || requestId !== transcribeRequestId.current || userEditedTranscript.current) {
           return
@@ -250,6 +252,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave, cloudPrevi
   }, [job])
 
   useEffect(() => {
+    if (!localActive) return
     return window.electronAPI?.ai.onGenerateProgress?.((event) => {
       setJob((current) => {
         if (!current || current.requestId !== event.requestId) return current
@@ -258,7 +261,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave, cloudPrevi
         return { ...current, phase: 'finishing' }
       })
     })
-  }, [])
+  }, [localActive])
 
   function beginGeneration(label: string, completed: number, total: number, textLength: number) {
     generationSeq.current += 1
@@ -454,7 +457,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave, cloudPrevi
   }
 
   async function handleRestartEngine() {
-    if (restarting || !window.electronAPI?.ai.restart) return
+    if (!localActive || restarting || !window.electronAPI?.ai.restart) return
     setRestarting(true)
     try {
       const result = await window.electronAPI.ai.restart()
@@ -475,8 +478,8 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave, cloudPrevi
   async function stopAndClose() {
     const requestId = job?.requestId ?? ''
     if (requestId) cancelledRequest.current = requestId
-    const cancel = window.electronAPI?.ai.cancel
-    if (generating && !cancel) {
+    const cancel = localActive ? window.electronAPI?.ai.cancel : undefined
+    if (localActive && generating && !cancel) {
       setConfirmStop(false)
       reportAiError(new Error('AI Clone could not stop the current generation.'), 'AI Clone could not stop the current generation.')
       return
@@ -523,6 +526,7 @@ export function AIVoiceDialog({ clip, existingNames, onClose, onSave, cloudPrevi
                 <input type="radio" name="voice-generation-mode" checked={mode === option} className="mt-1 accent-accent"
                   onChange={() => {
                     for (const player of previewPlayers.current) player.pause()
+                    if (option !== mode) setAvailable(null)
                     setMode(option)
                   }} />
                 <span>
