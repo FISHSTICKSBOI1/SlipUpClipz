@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createLoopbackTestCert } = require('./tls-test-certs.cjs')
 const { test } = require('node:test')
 const { createCipheriv, createDecipheriv, randomBytes } = require('node:crypto')
 const { createServer } = require('node:https')
@@ -208,8 +209,7 @@ test('navigation during an IPC request suppresses its eventual result', async t 
 
 test('HTTPS validates trust, keeps redirects closed, and sends only existing authenticated routes', async t => {
   const h = await harness(t)
-  const key = await readFile(join(__dirname, 'tls-fixtures/localhost-key.pem'))
-  const cert = await readFile(join(__dirname, 'tls-fixtures/localhost-cert.pem'))
+  const { key, cert, caPem } = createLoopbackTestCert()
   const seen = []
   const server = createServer({ key, cert }, async (req, res) => {
     seen.push(req.url)
@@ -230,7 +230,7 @@ test('HTTPS validates trust, keeps redirects closed, and sends only existing aut
   assert.throws(() => createCloudAiHttps(origin.replace('https:', 'http:')), { code: 'invalid_cloud_origin' })
   assert.throws(() => createCloudAiHttps(origin + '/arbitrary'), { code: 'invalid_cloud_origin' })
   await assert.rejects(h.start({ request: createCloudAiHttps(origin) }).balance(), { code: 'cloud_unavailable' })
-  const request = createCloudAiHttps(origin, cert.toString())
+  const request = createCloudAiHttps(origin, caPem)
   const client = h.start({ request })
   await assert.rejects(request({ path: '//untrusted.invalid/cloud-ai/balance', method: 'GET',
     headers: { authorization: 'Bearer alice-token' }, signal: AbortSignal.timeout(500) }),

@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createLoopbackTestCert } = require('./tls-test-certs.cjs')
 const { generateKeyPairSync } = require('node:crypto')
 const { EventEmitter } = require('node:events')
 const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
@@ -28,7 +29,7 @@ function createFixture(t, { post = timeout, absentReads = 0, pendingReads = 0, c
   writeFileSync(paramsFile, JSON.stringify({
     group, leaseId, profile: 'step6', preparedAt, admissionExpiresAt: preparedAt + step5Windows.admissionMs,
     startupDeadline: preparedAt + step5Windows.workerCeilingMs,
-    caPem: readFileSync(join(__dirname, 'tls-fixtures', 'localhost-cert.pem'), 'utf8'),
+    caPem: createLoopbackTestCert().caPem,
     enrollHost: 'fixture-enroll.slipupclipz.com', workerHost: 'fixture-worker.slipupclipz.com',
   }))
   const calls = []

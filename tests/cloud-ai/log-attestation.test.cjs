@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createLoopbackTestCert } = require('./tls-test-certs.cjs')
 const { test } = require('node:test')
 const { createHash, generateKeyPairSync } = require('node:crypto')
 const { createServer } = require('node:http')
@@ -84,7 +85,7 @@ async function fixture(t, options = {}) {
   const state = { at: 0, wallOffset: 0, calls: [], output: [], running: false, deleted: false, approved: false, closed: false }
   const now = () => epoch + state.at + state.wallOffset
   if (profile === 'step4') {
-    const caPem = await readFile(join(__dirname, 'tls-fixtures', 'localhost-cert.pem'), 'utf8')
+    const { caPem } = createLoopbackTestCert()
     const tokens = { TUNNEL_SERVICE_TOKEN_ID: 'test-tunnel-token-ID', TUNNEL_SERVICE_TOKEN_SECRET: 'test-tunnel-token-secret' }
     const hashes = Object.fromEntries(Object.entries(tokens).map(([name, value]) => [name, tokenHash(value)]))
     targetProfile = { ...step4Target({ group, leaseId, startupDeadline: startupEnd, caPem,

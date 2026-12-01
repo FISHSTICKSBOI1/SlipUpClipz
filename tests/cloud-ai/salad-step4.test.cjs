@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createLoopbackTestCert } = require('./tls-test-certs.cjs')
 const { generateKeyPairSync, randomUUID } = require('node:crypto')
 const { once } = require('node:events')
 const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises')
@@ -27,7 +28,7 @@ const approved = approvedGroup('step4')
 const quiet = output => Object.values(tokens).every(token => !output.join('\n').includes(token))
 
 async function fixture(t, drift = () => {}) {
-  const caPem = await readFile(join(__dirname, 'tls-fixtures', 'localhost-cert.pem'), 'utf8')
+  const { caPem } = createLoopbackTestCert()
   const params = { group, leaseId, caPem, startupDeadline,
     enrollHost: 'pilot-enroll.slipupclipz.com', workerHost: 'pilot-worker.slipupclipz.com' }
   const environment = { ...step4Environment(params), ...tokens }

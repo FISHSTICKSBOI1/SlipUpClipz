@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert/strict')
+const { createLoopbackTestCert } = require('./tls-test-certs.cjs')
 const { test } = require('node:test')
 const { generateKeyPairSync, randomUUID } = require('node:crypto')
 const { once, EventEmitter } = require('node:events')
@@ -55,7 +56,7 @@ const tokens = { TUNNEL_SERVICE_TOKEN_ID: 'test-id', TUNNEL_SERVICE_TOKEN_SECRET
 async function parameters() {
   return { group, leaseId, preparedAt: epoch, admissionExpiresAt: epoch + step5Windows.admissionMs,
     startupDeadline: epoch + step5Windows.workerCeilingMs,
-    caPem: await readFile(join(__dirname, 'tls-fixtures', 'localhost-cert.pem'), 'utf8'),
+    caPem: createLoopbackTestCert().caPem,
     enrollHost: 'test-enroll.slipupclipz.com', workerHost: 'test-worker.slipupclipz.com' }
 }
 
