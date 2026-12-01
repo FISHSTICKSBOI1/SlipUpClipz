@@ -1,8 +1,10 @@
 /**
- * Store Identity 1.0.6.0 is the package version. Customers still see the public
- * version, 0.1.6. Other versions pass through unchanged.
+ * Store packages carry the independent public version in package metadata.
+ * Keep the numeric mapping for packages built before the metadata was added.
  */
-export function publicVersionFromStorePackage(version: string): string {
+export function publicVersionFromStorePackage(version: string, publicVersion = ''): string {
+  const embedded = publicVersion.trim()
+  if (/^\d+\.\d+\.\d+$/.test(embedded)) return embedded
   const match = /^1\.0\.(\d+)(?:\.0)?$/.exec(version.trim())
   return match ? `0.1.${match[1]}` : version.trim() || '0.0.0'
 }
