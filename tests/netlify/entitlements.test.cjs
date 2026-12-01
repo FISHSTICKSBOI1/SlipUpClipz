@@ -296,15 +296,109 @@ test('bounds reads and receipt attempts when pending events span more than maxPa
       nextCursor: page === maxPages + 3 ? null : String(page + 1),
     })
   }
-  const { deps, calls } = outboxFixture([], {
-    config: { ...devConfig, maxAttemptsPerRun }, pages,
-  })
+  const { deps, calls } = outboxFixture([], { pages })
   deps.applyGrant = async () => { throw Error('grant failed') }
 
-  await consumeEntitlementOutbox(deps, { maxPages, limit })
+  await consumeEntitlementOutbox(deps, { maxPages, limit, maxAttemptsPerRun })
   assert.equal(calls.filter(([operation]) => operation === 'read').length, maxPages)
   assert.equal(calls.filter(([operation]) => operation === 'withOutboxReceipt').length,
     maxPages * limit * maxAttemptsPerRun)
+})
+
+test('requires a callable alert before reading the outbox', async () => {
+  const { deps, calls } = outboxFixture([grant])
+  delete deps.alert
+  await assert.rejects(consumeEntitlementOutbox(deps), { message: 'entitlements_outbox_invalid_config' })
+  deps.alert = {}
+  await assert.rejects(consumeEntitlementOutbox(deps), { message: 'entitlements_outbox_invalid_config' })
+  assert.deepEqual(calls, [])
+})
+
+test('wall-time budget stops before a new event attempt and leaves unreached events unacknowledged', async () => {
+  const { deps, acknowledged, receipts, effects } = outboxFixture([grant, reversal])
+  let time = 1000
+  deps.now = () => time
+  const applyGrant = deps.applyGrant
+  deps.applyGrant = async (tx, event) => {
+    await applyGrant(tx, event)
+    time += 11
+  }
+
+  assert.deepEqual(await consumeEntitlementOutbox(deps, { wallTimeBudgetMs: 10 }), {
+    processed: 1, duplicates: 0, skipped: 0, failed: 0, stuck: 0, deferred: 0, acknowledged: 1,
+    budgetExhausted: true,
+  })
+  assert.deepEqual(acknowledged, new Set([grant.eventId]))
+  assert.deepEqual(receipts, new Set([grant.eventId]))
+  assert.deepEqual(effects, [['grant', grant]])
+  assert.equal((await consumeEntitlementOutbox(deps)).processed, 1)
+  assert.equal(acknowledged.has(reversal.eventId), true)
+})
+
+test('wall-time budget accounts for the next backoff before waiting or retrying', async () => {
+  const { deps, acknowledged, receipts, effects, alerts, delays } = outboxFixture([grant, reversal])
+  deps.now = () => 0
+  const applyGrant = deps.applyGrant
+  deps.applyGrant = async (tx, event) => {
+    await applyGrant(tx, event)
+    throw Error('grant failed after writing')
+  }
+
+  assert.deepEqual(await consumeEntitlementOutbox(deps, { wallTimeBudgetMs: 99 }), {
+    processed: 0, duplicates: 0, skipped: 0, failed: 1, stuck: 0, deferred: 0, acknowledged: 0,
+    budgetExhausted: true,
+  })
+  assert.equal(acknowledged.size, 0)
+  assert.equal(receipts.size, 0)
+  assert.deepEqual(effects, [])
+  assert.deepEqual(alerts, [])
+  assert.deepEqual(delays, [])
+})
+
+test('wall-time budget stops before the next page read', async () => {
+  const { deps, calls } = outboxFixture([], {
+    pages: new Map([[null, { events: [], nextCursor: 'next-page' }]]),
+  })
+  let time = 0
+  deps.now = () => time
+  const readOutbox = deps.readOutbox
+  deps.readOutbox = async (query) => {
+    time += 20_001
+    return readOutbox(query)
+  }
+
+  assert.equal((await consumeEntitlementOutbox(deps)).budgetExhausted, true)
+  assert.deepEqual(calls, [['read', { consumer: 'entitlements', cursor: null, limit: 100 }]])
+})
+
+test('caps retry backoff at maxBackoffMs', async () => {
+  const { deps, delays } = outboxFixture([grant])
+  let time = 0
+  deps.now = () => time
+  const sleep = deps.sleep
+  deps.sleep = async (delay) => {
+    time += delay
+    await sleep(delay)
+  }
+  deps.backoff = (retry) => [10, 1_000][retry]
+  deps.applyGrant = async () => { throw Error('grant failed') }
+
+  const counts = await consumeEntitlementOutbox(deps, { maxBackoffMs: 25, wallTimeBudgetMs: 36 })
+  assert.deepEqual(delays, [10, 25])
+  assert.equal(counts.failed, 3)
+  assert.equal(counts.stuck, 1)
+})
+
+test('rejects invalid budget values before reading the outbox', async () => {
+  const { deps, calls } = outboxFixture([grant])
+  for (const option of ['limit', 'maxPages', 'maxAttemptsPerRun', 'wallTimeBudgetMs', 'maxBackoffMs']) {
+    for (const value of [0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '1', null]) {
+      await assert.rejects(consumeEntitlementOutbox(deps, { [option]: value }), {
+        message: 'entitlements_outbox_invalid_config',
+      }, `${option} = ${value}`)
+    }
+  }
+  assert.deepEqual(calls, [])
 })
 
 for (const [name, page, message] of [
