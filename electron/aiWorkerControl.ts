@@ -30,7 +30,7 @@ export type WorkerProbe =
 
 export type OwnedProcess = {
   pid: number | undefined
-  kill: () => void
+  kill: () => void | Promise<void>
   exited: Promise<number | null>
 }
 
@@ -353,30 +353,38 @@ export function startUvicornWorker(
     settle(code)
   }
   child.once('exit', (code) => finish(code))
-  child.once('error', () => finish(null))
+  child.once('error', () => {
+    if (!child.pid) finish(null)
+  })
   return {
     pid: child.pid,
     exited,
-    kill: () => stopOwnedProcess(child, finish),
+    kill: () => stopOwnedProcess(child),
   }
 }
 
-function stopOwnedProcess(child: ChildProcess, finish: (code: number | null) => void): void {
-  if (child.exitCode !== null || child.signalCode !== null) {
-    finish(child.exitCode)
-    return
+export async function stopOwnedProcess(
+  child: ChildProcess,
+  platform = process.platform,
+  spawnProcess = spawn,
+): Promise<void> {
+  if (platform === 'win32' && child.pid) {
+    // Signal the tree while its root PID still exists. Killing the root first
+    // can orphan the interpreter launched by the Windows Python executable.
+    const stopped = await new Promise<boolean>((resolve) => {
+      try {
+        const killer = spawnProcess('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          windowsHide: true, stdio: 'ignore',
+        })
+        killer.once('error', () => resolve(false))
+        killer.once('exit', (code) => resolve(code === 0))
+      } catch {
+        resolve(false)
+      }
+    })
+    if (stopped) return
   }
-  const timer = setTimeout(() => {
-    if (child.exitCode === null && child.pid) {
-      spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
-    }
-  }, 5000)
-  child.once('exit', () => clearTimeout(timer))
-  try {
-    child.kill()
-  } catch {
-    finish(child.exitCode)
-  }
+  if (child.exitCode === null && child.signalCode === null) child.kill()
 }
 
 export class AiWorkerController {
@@ -388,6 +396,7 @@ export class AiWorkerController {
   private claimOwned = false
   private workerGeneration = 0
   private closed = false
+  private stopping: Promise<void> | null = null
   private chain: Promise<void> = Promise.resolve()
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private idleEpoch = 0
@@ -433,11 +442,13 @@ export class AiWorkerController {
   async run<T>(
     consent: boolean,
     operation: (session: WorkerSession) => Promise<T>,
-    notice?: { onLoading?: () => void },
+    notice?: { onLoading?: () => void; signal?: AbortSignal; onActive?: () => void },
   ): Promise<T> {
     return this.enqueue(async () => {
       if (this.closed) throw new Error('AI Clone is shutting down.')
+      if (notice?.signal?.aborted) throw new Error(AI_GENERATION_STOPPED)
       if (!consent) throw new Error('Speaker permission is required before AI Clone can start.')
+      notice?.onActive?.()
       this.active += 1
       this.clearIdle()
       this.loadingNotice = notice?.onLoading
@@ -513,6 +524,8 @@ export class AiWorkerController {
 
   private async ensure(): Promise<WorkerSession> {
     const mark = this.cancellation
+    if (this.stopping) await this.stopping
+    if (this.closed) throw new Error('AI Clone is shutting down.')
     if (this.owned && this.token) {
       const owned = this.owned
       const token = this.token
@@ -527,6 +540,7 @@ export class AiWorkerController {
         await this.stopOwned()
         throw new Error('AI Clone is shutting down.')
       }
+      if (this.cancellation !== mark) throw new Error(AI_GENERATION_STOPPED)
       if (status === 'ready' && this.owned === owned && this.token) {
         this.ready = true
         return { url: AI_SERVER_URL, token: this.token }
@@ -562,9 +576,14 @@ export class AiWorkerController {
       this.releaseClaim()
       throw new Error(AI_GENERATION_STOPPED)
     }
+    if (this.closed) {
+      this.releaseClaim()
+      throw new Error('AI Clone is shutting down.')
+    }
     const token = randomBytes(32).toString('hex')
     this.loadingNotice?.()
     this.readyLineSeen = false
+    this.recent.length = 0
     const generation = ++this.workerGeneration
     let owned: OwnedProcess
     try {
@@ -620,7 +639,6 @@ export class AiWorkerController {
       : logged
     this.note(`${this.diagnosticKind(message)}: ${message}`)
     if (this.owned === owned) await this.stopOwned()
-    else this.releaseClaim()
     throw new Error(message)
   }
 
@@ -632,7 +650,7 @@ export class AiWorkerController {
   ): Promise<'ready' | 'exited' | 'occupied' | 'timeout'> {
     const started = this.now()
     while (this.now() - started < deadlineMs) {
-      if (this.closed || this.owned !== owned) return 'exited'
+      if (this.closed || this.stopping || this.owned !== owned) return 'exited'
       if (requireLine && !this.readyLineSeen) {
         const code = await this.waitForExit(owned)
         if (code !== undefined || this.owned !== owned) return 'exited'
@@ -649,16 +667,10 @@ export class AiWorkerController {
   }
 
   private async waitForExit(owned: OwnedProcess): Promise<number | null | undefined> {
-    const code = await Promise.race([
-      owned.exited.then((exitCode) => exitCode),
+    return Promise.race([
+      owned.exited,
       this.sleep(400).then(() => undefined),
     ])
-    if (code !== undefined && this.owned === owned) {
-      this.owned = null
-      this.token = null
-      this.ready = false
-    }
-    return code
   }
 
   private scheduleIdle(): void {
@@ -677,17 +689,26 @@ export class AiWorkerController {
   }
 
   private async stopOwned(): Promise<void> {
+    if (this.stopping) return this.stopping
     const owned = this.owned
+    if (!owned) return
     this.workerGeneration += 1
-    this.owned = null
     this.token = null
     this.ready = false
     this.clearIdle()
-    if (owned) {
-      owned.kill()
-      await Promise.race([owned.exited, this.sleep(6000)])
-    }
-    this.releaseClaim()
+    this.stopping = Promise.resolve().then(async () => {
+      try {
+        await owned.kill()
+      } catch (error) {
+        this.note(`lifecycle: Could not signal the AI worker: ${String(error)}`)
+      }
+      await owned.exited
+      this.owned = null
+      this.releaseClaim()
+    }).finally(() => {
+      this.stopping = null
+    })
+    return this.stopping
   }
 
   private releaseClaim(): void {
@@ -711,12 +732,18 @@ export class AiWorkerController {
     if (/paging file is too small|os error 1455/i.test(text)) {
       return 'Windows ran out of memory while loading the voice model (error 1455). Close other programs and try again. SlipUpClipz will not change Windows virtual-memory settings.'
     }
-    if (/out of memory|cuda error/i.test(text)) {
+    if (/cuda (?:error: )?out of memory|OutOfMemoryError/i.test(text)) {
       return 'The GPU does not have enough free memory for AI Clone. Close other GPU programs and try again.'
     }
     if (/address already in use|10048/i.test(text)) return PORT_IN_USE_MESSAGE
-    if (/nvidia|cuda|no gpu|not compiled with cuda/i.test(text)) {
-      return 'AI Voice Clip Cloning needs a supported NVIDIA GPU and a current NVIDIA driver. No CUDA toolkit installation is required.'
+    if (/unsupported GPU|compute capability|BF16.*(?:not supported|unsupported)|no kernel image/i.test(text)) {
+      return 'This NVIDIA GPU does not support the compute capability or BF16 required by AI Voice Clip Cloning.'
+    }
+    if (/no CUDA device|no GPU|not compiled with CUDA|no NVIDIA driver/i.test(text)) {
+      return 'No CUDA device is available. AI Voice Clip Cloning requires an NVIDIA GPU and a current NVIDIA driver.'
+    }
+    if (/CUDA error/i.test(text)) {
+      return 'CUDA failed while starting the voice engine. Details are in the AI log.'
     }
     if (/no such file|not found|local_files_only|couldn't connect/i.test(text)) {
       return 'The voice model files are not installed on this computer.'

@@ -81,7 +81,7 @@ function worker(): AiWorkerController {
   return getAiWorker()
 }
 
-const activeGenerations = new Map<string, AbortController>()
+const activeGenerations = new Map<string, { abort: AbortController; activeWorker?: AiWorkerController }>()
 
 async function postAi(
   session: WorkerSession,
@@ -150,9 +150,12 @@ export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): v
 
   ipcMain.handle('ai:cancel', async (event, input: { requestId?: string; sessionId?: string }) => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) return { stopped: false, message: STORE_LOCAL_AI_MESSAGE }
     const requestId = generationRequestId(input?.requestId)
-    activeGenerations.get(requestId)?.abort()
-    const outcome = await worker().cancelOwnedGeneration()
+    const generation = activeGenerations.get(requestId)
+    if (!generation) return { stopped: true }
+    generation.abort.abort()
+    const outcome = await generation.activeWorker?.cancelOwnedGeneration()
     if (outcome !== 'foreign') {
       const sessionId = generationSessionId(input?.sessionId)
       if (sessionId) removeOwnedSessionTemps(getAiOutputDirectory(), sessionId)
@@ -207,10 +210,13 @@ export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): v
 
     const requestId = generationRequestId(input?.requestId)
     const abort = new AbortController()
-    if (requestId) activeGenerations.set(requestId, abort)
+    const generation: { abort: AbortController; activeWorker?: AiWorkerController } = { abort }
+    if (requestId && activeGenerations.has(requestId)) throw new Error('This generation is already running.')
+    const currentWorker = worker()
+    if (requestId) activeGenerations.set(requestId, generation)
     let response: Response
     try {
-      response = await worker().run(
+      response = await currentWorker.run(
         input?.consent === true,
         (session) => {
           if (abort.signal.aborted) throw new Error(AI_GENERATION_STOPPED)
@@ -218,6 +224,8 @@ export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): v
           return postAi(session, '/generate-from-clip', form, 180000, abort.signal)
         },
         {
+          signal: abort.signal,
+          onActive: () => { generation.activeWorker = currentWorker },
           onLoading: () => publishGenerationStage(getMainWindow, requestId, 'loading'),
         },
       )
