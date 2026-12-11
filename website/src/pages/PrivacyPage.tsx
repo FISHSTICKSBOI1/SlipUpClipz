@@ -4,7 +4,7 @@ import { Seo } from '../components/Seo'
 import { SITE } from '../config/site'
 import type { ReactNode } from 'react'
 
-
+const PRIVACY_POLICY_EFFECTIVE_DATE = 'December 10, 2026'
 
 export function PrivacyPage() {
   return (
@@ -14,134 +14,154 @@ export function PrivacyPage() {
         description="How SlipUpClipz handles clips on your PC, website feedback, Stripe purchases, license checks, and support messages."
         path={SITE.paths.privacy}
       />
-      <LegalShell title="Privacy Policy">
+      <LegalShell title="Privacy Policy" updated={`Effective date ${PRIVACY_POLICY_EFFECTIVE_DATE}`}>
         <p>
-          This policy covers the SlipUpClipz Windows app and the website at {SITE.websiteUrl}. It
-          is written from the current product. It is not a claim that every privacy law has been
-          formally satisfied.
+          SlipUpClipz is operated by SlipUpClipz LLC. This policy covers slipupclipz.com, the
+          SlipUpClipz Windows app from the Microsoft Store, and the Windows edition downloaded from
+          our website. For privacy questions, email{' '}
+          <a href={`mailto:${SITE.supportEmail}`}>{SITE.supportEmail}</a> or use our{' '}
+          <Link to={SITE.paths.contact}>Contact page</Link>.
         </p>
 
-        <h2>What stays on your computer</h2>
+        <h2>Replay and your clips</h2>
         <p>
-          Clips you capture or import, trim settings, soundboard pads, hotkeys, and app preferences
-          are stored on your Windows PC. SlipUpClipz does not upload those recordings as part of
-          normal clipping, playback, or AI Voice Clip Cloning.
+          When SlipUpClipz opens, replay starts listening to the selected audio source if it is
+          available and Windows permits access. The microphone is the default. You can choose
+          system sound, which can include games and calls, or a virtual audio input. Replay can
+          keep listening when the window is minimized or closed to the tray. Recent audio stays in
+          a rolling buffer in your PC&apos;s memory as older audio is overwritten. To stop listening
+          and clear the buffer, right-click the SlipUpClipz tray icon and choose{' '}
+          <strong>Stop replay buffer</strong>, or choose <strong>Quit</strong> to exit the app.
         </p>
         <p>
-          AI Voice Clip Cloning in the Pro Windows installer runs on your computer with a local
-          model. The current Microsoft Store release does not include it. The reference recording and the generated clip stay on that PC. The website does
-          not receive your microphone audio. Sample voices played on this website are files we
-          host for the product demonstration. They are not recordings from site visitors.
+          Replay audio is saved to your local Clip Library only when you press <strong>Clip</strong>{' '}
+          or use the clip hotkey. SlipUpClipz does not send replay audio or your clips to us during
+          clipping or playback. Get permission before recording someone else&apos;s voice or playing
+          it into a game or call. If you route soundboard clips through a virtual audio device to a
+          chat app or game, that service and its participants may receive the audio.
         </p>
         <p>
-          The whole app does not work without an internet connection. License checks, downloads,
-          update checks, and purchases need a network. An already validated Pro license can keep
-          working offline for up to 24 hours after the last successful check. Opening the app
-          again does not start those 24 hours over. After that, the app
-          needs to reach the license server again.
-        </p>
-
-        <h2>License checks</h2>
-        <p>
-          When you activate Pro, the app sends the license key and a one-way device id to the
-          SlipUpClipz license server at slipupclipz.com. The server returns whether that key is
-          valid, whether this computer holds the single Pro seat, and when the current period ends.
-          The key and that status are saved on your PC. While the PC is online, the app rechecks at
-          launch and about every 15 minutes. One license works on one computer at a time. Installed
-          copies from before that check keep working until SlipUpClipz ends that period, and only
-          after an update is available through the Microsoft Store and the website. The device
-          id is a hash of the Windows installation id, not a list of hardware parts.
+          Imported clips, trim settings, soundboard pads, hotkeys, and preferences are stored in
+          your Windows app profile. Delete saved clips in the Clip Library and remove exported
+          files separately. To clear the local profile, quit SlipUpClipz and remove its app data,
+          including any local migration backups. In the direct-download edition, the profile is{' '}
+          <code>%APPDATA%\slipupclipz</code> and uninstalling leaves it on the PC. Contact support
+          for help finding your Store edition profile. Depending on your Windows settings, Windows
+          may back up the Store app&apos;s data, which can include saved clips, to your OneDrive.
+          If you enable Windows OneDrive folder backup or sync, files you put in a backed-up or
+          synced folder, such as exported clips, may be copied to your Microsoft account. Manage
+          those copies in OneDrive.
         </p>
 
-        <h2>Purchases</h2>
+        <h2>Pro license and device transfers</h2>
         <p>
-          Website Pro purchases are processed by Stripe. Card details are entered on Stripe&apos;s
-          checkout page, not on a SlipUpClipz form. Stripe&apos;s privacy policy applies to that
-          payment data. We receive what we need to email your license key and to turn Pro on or off,
-          including subscription status. The license email is sent through Resend to the address
-          used at checkout.
+          To activate and check Pro, the app sends your license key over HTTPS to slipupclipz.com.
+          Versions 0.1.6 and later also send a device identifier. The identifier comes from a hash
+          of the Windows installation ID when available, with a randomly generated identifier saved
+          locally as a fallback. We store which device holds the single Pro seat when a device
+          identifier is used. The server returns your license status and the end of the current
+          period, and the app saves the key and status on your PC. The app checks at launch and
+          periodically while running, about every 12 hours in 0.1.5 and every 15 minutes in 0.1.6
+          and 0.1.7. A validated license can work offline within its licensed period for up to
+          seven days in 0.1.5 or 24 hours in 0.1.6 and 0.1.7 after its last successful check.
+          Reopening the app does not restart that window. Older copies that do not send a device
+          ID may still validate during a transition period.
         </p>
         <p>
-          Microsoft Store purchases are handled by Microsoft. This website does not receive your
-          Store payment details.
-        </p>
-
-        <h2>Survey feedback</h2>
-        <p>
-          The pricing-page survey asks how you heard about SlipUpClipz, where you downloaded it, and
-          an optional note about what to improve. It does not ask for your name, email, or payment
-          details. A hidden field is used to reject automated submissions.
-        </p>
-        <p>
-          We store the answers, the time, and the first 8 characters of a salted hash of your
-          network address. A full salted hash is used as the private rate-limit key, with submission times,
-          to limit repeat submissions from the same network. A random submission identifier
-          helps us recognize retries of the same submission from the same network. A separate submission can still be saved. We do not publish the answers. They are kept in a private store on our website
-          host, Netlify. We have not set a fixed deletion date. Email{' '}
-          <a href={`mailto:${SITE.supportEmail}`}>{SITE.supportEmail}</a> to ask for deletion.
-        </p>
-        <p>
-          A successful submission also tells the browser to expire an old cookie named{' '}
-          <code>slipup_survey_claim</code> if one is still present. The current survey does not save
-          a new tracking cookie, and it does not require a cookie to reveal the thank-you discount.
+          If your version supports in-app device transfers, you provide the purchase email and
+          license key, and the app sends the destination device ID. Resend delivers a one-time
+          code to the matching purchase email. The code expires after 60 minutes. To confirm, the
+          app sends the code, key, and destination ID. We store a hash of the code with the key and
+          device ID, and use hashes of the network address and email to limit requests. Removing
+          a license clears it from the app&apos;s active settings. If your app supports device
+          seats, it also attempts to release its seat. The purchase record remains.
         </p>
 
-        <h2>Support and the website assistant</h2>
+        <h2>Purchases and billing</h2>
         <p>
-          The contact form asks for your name, email, subject, and message, and may include a
-          category, app version, and Windows version if you provide them. The message is emailed to
-          support through Resend. Do not include passwords, full license keys, payment card numbers,
-          or private recordings.
-        </p>
-        <p>
-          If you use the AI Support Assistant, the question you type and the recent messages in that
-          open panel are sent to OpenAI to produce a reply. This version does not save that
-          conversation on a SlipUpClipz server after the response is returned. The assistant is rate
-          limited. Do not send secrets in a chat message.
-        </p>
-
-        <h2>Downloads, updates, and embedded video</h2>
-        <p>
-          The Windows download button redirects to the latest public installer on GitHub Releases.
-          Packaged copies of the app can also contact GitHub to check for updates. GitHub&apos;s
-          policies apply to those requests.
-        </p>
-        <p>
-          The product demo on this site loads a YouTube video only after you press play, using
-          YouTube&apos;s privacy-enhanced player domain. YouTube may set its own cookies at that
-          point. See the <Link to={SITE.paths.cookies}>Cookie Policy</Link>.
+          Optional Pro licenses for either edition can be purchased on our website through Stripe
+          Checkout. You enter card details on Stripe&apos;s site. Microsoft delivers the Store app
+          and distributes Store updates. The website receives no Store payment details. For Stripe
+          purchases, we receive your checkout email, transaction amounts, Stripe customer,
+          subscription and payment identifiers, subscription status, and billing dates. We store
+          these with your license in Netlify to issue Pro and handle renewals, cancellations, and
+          refunds. If Stripe identifies a creator referral, we record it to account for
+          commissions. Resend delivers license emails, billing management links, and renewal
+          notices. To cancel a website subscription, use subscription management on the{' '}
+          <Link to={SITE.paths.pricing}>pricing page</Link> or contact support. We use your
+          purchase email to find your subscription and limit requests for management links using
+          hashes of your email and network address.
         </p>
 
+        <h2>Website survey and support</h2>
         <p>
-          The website requests font styles and font files from Google Fonts when a page loads.
-          Those requests send your network address and normal browser request information to Google.
-          If the fonts cannot load, the site uses fonts available on your device.
+          The pricing survey asks how you heard about SlipUpClipz, where you downloaded it, and,
+          optionally, what we can improve. It does not ask for your name, email, or payment
+          details. A hidden field screens automated submissions. We privately store answers,
+          submission time, and the first eight characters of a salted network address hash in
+          Netlify. A full salted hash and submission times help limit repeat requests. A submission
+          ID helps us recognize retries of the same submission from the same network. A separate
+          submission can still be saved.
+        </p>
+        <p>
+          The contact form sends your name, email, subject, message, and any category, app version,
+          Windows version, or diagnostic follow-up choice you provide. Resend delivers the message
+          to support. In versions with an in-app bug report, it prepares text for you to submit
+          yourself. It includes the app version and can include your platform, Free or Pro status,
+          and voice cloning readiness. Please leave passwords, full license keys, card numbers,
+          and private recordings out of messages.
+        </p>
+        <p>
+          If you use the website&apos;s AI Support Assistant, we send OpenAI your question, recent
+          messages in that chat, your page, the website&apos;s app version, and an indication of
+          which plan your question concerns. The assistant limits repeat requests.
+          SlipUpClipz&apos;s assistant does not save the conversation after responding.
         </p>
 
-        <h2>Analytics and advertising</h2>
+        <h2>Cookies, downloads and Local AI</h2>
         <p>
-          The website code does not include a third-party analytics or advertising script. If that
-          changes, this policy will be updated first.
-        </p>
-
-        <h2>Children</h2>
-        <p>
-          SlipUpClipz is not directed at children under 13. Do not send a child&apos;s personal
-          information through the survey or the contact form.
-        </p>
-
-        <h2>Requests</h2>
-        <p>
-          To ask what survey or support information we have, or to ask us to delete it, email{' '}
-          <a href={`mailto:${SITE.supportEmail}`}>{SITE.supportEmail}</a> or use the{' '}
-          <Link to={SITE.paths.contact}>Contact</Link> page. We may need enough detail to find the
-          message. We do not control data that Stripe, Microsoft, GitHub, YouTube, OpenAI, or Resend
-          hold under their own policies.
-        </p>
-        <p>
-          Related pages: <Link to={SITE.paths.terms}>Terms</Link>,{' '}
-          <Link to={SITE.paths.refund}>Refund Policy</Link>, and{' '}
+          The site loads Google Fonts. Google receives your network address and browser request
+          information. Our website code contains an AdSense account tag and loads no ad or
+          third-party analytics script. It sets no advertising, analytics, or login cookies. A
+          successful survey submission tells your browser to expire the old{' '}
+          <code>slipup_survey_claim</code> cookie. The discount does not depend on that cookie. The
+          demo loads YouTube&apos;s privacy-enhanced player after you press play. YouTube, Stripe,
+          and GitHub may set cookies when you use their services. See our{' '}
           <Link to={SITE.paths.cookies}>Cookie Policy</Link>.
+        </p>
+        <p>
+          The website installer link sends you to GitHub Releases. The direct-download edition can
+          contact GitHub to check for and download updates. Microsoft Store provides updates for
+          the Store edition. The 0.1.5 Store app can also contact GitHub to check for and download
+          an installer update. Downloads, purchases, and online license checks need an internet
+          connection.
+        </p>
+        <p>
+          The direct-download edition offers optional Local AI Voice Clip Cloning for Pro. Setup
+          can download the runtime and models from downloads.slipupclipz.com. The app processes
+          reference audio, transcripts, and text for generation on your PC. Generated audio stays
+          on your PC. The Store edition does not offer Local AI. The website&apos;s voice demos
+          play hosted sample files and do not use your microphone.
+        </p>
+
+        <h2>Sharing, retention and your choices</h2>
+        <p>
+          The services named above handle the information needed for those features under their
+          own privacy policies. License requests use HTTPS. We have no fixed deletion date for
+          records we hold, including survey answers. We delete records on request unless we need
+          them for purchases, refunds, taxes, or disputes.
+        </p>
+        <p>
+          To request access to, correction of, or deletion of information we hold, email{' '}
+          <a href={`mailto:${SITE.supportEmail}`}>{SITE.supportEmail}</a>. We confirm who is asking
+          before acting on the request and may ask for details to find your records. For records
+          held independently by another service, contact that service.
+        </p>
+        <p>
+          SlipUpClipz is not directed at children under 13. Please do not send children&apos;s
+          personal information. We will post changes on this page and update the effective date.
+          Related pages include our <Link to={SITE.paths.terms}>Terms</Link> and{' '}
+          <Link to={SITE.paths.refund}>Refund Policy</Link>.
         </p>
       </LegalShell>
     </>
