@@ -45,8 +45,18 @@ describe('support-assistant helpers', () => {
       planInterest: 'free',
     })
 
-    assert.match(prompt, /CAPTURE TROUBLESHOOTING/)
-    assert.match(prompt, /SOUNDBOARD TROUBLESHOOTING/)
+    assert.match(prompt, /HELP GUIDE TROUBLESHOOTING/)
+    const { websiteUrl, articles } = require('../../netlify/lib/support-knowledge.json')
+    assert.equal(articles.length, 8)
+    for (const article of articles) {
+      for (const section of article.sections) {
+        assert.ok(prompt.includes(websiteUrl + article.path + '#' + section.id))
+        for (const step of section.steps) assert.ok(prompt.includes(step))
+      }
+    }
+    assert.match(prompt, /Transfer to this computer/)
+    assert.match(prompt, /Open Microsoft Store/)
+    assert.doesNotMatch(prompt, /\/help\/moving-to-another-computer/)
     assert.match(prompt, /Never invent license keys/)
     assert.match(prompt, /Current page: \/contact/)
   })

@@ -1,6 +1,6 @@
 import { useRef } from 'react'
 import { useHydrated } from './lib/useHydrated'
-import { Route, Routes, useLocation, useParams } from 'react-router-dom'
+import { matchPath, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { Layout } from './components/Layout'
 import { ChangelogPage } from './pages/ChangelogPage'
 import { ContactPage } from './pages/ContactPage'
@@ -15,20 +15,34 @@ import { NotFoundPage } from './pages/NotFoundPage'
 import { PricingPage } from './pages/PricingPage'
 import { deferredPages } from './deferredPages'
 import { SITE } from './config/site'
-import { getArticleBySlug } from './data/helpArticles'
+import { getArticleBySlug, HELP_REDIRECTS } from './data/helpArticles'
 
 export { preloadDeferredPage } from './deferredPages'
 
+function getHelpRedirect(slug: string) {
+  return HELP_REDIRECTS.find(({ alias }) => alias === slug.toLowerCase())
+}
+
 function HelpArticleRoute() {
   const { slug = '' } = useParams()
-  return getArticleBySlug(slug) ? <HelpArticlePage /> : <NotFoundPage />
+  const { search } = useLocation()
+  const redirect = getHelpRedirect(slug)
+  if (redirect) {
+    const [pathname, hash] = redirect.path.split('#')
+    return <Navigate to={{ pathname, search, hash: '#' + hash }} replace />
+  }
+
+  const article = getArticleBySlug(slug)
+  return article ? <HelpArticlePage article={article} /> : <NotFoundPage />
 }
 
 export function App({ prerenderedPath }: { prerenderedPath?: string }) {
   const location = useLocation()
   const requestedPath = useRef(location.pathname)
   const hydrated = useHydrated()
-  const onPrerendered404 = prerenderedPath === '/404' && location.pathname === requestedPath.current
+  const oldHelpSlug = matchPath(`${SITE.paths.help}/:slug`, location.pathname)?.params.slug
+  const onPrerendered404 = prerenderedPath === '/404' && location.pathname === requestedPath.current &&
+    !(oldHelpSlug && getHelpRedirect(oldHelpSlug))
   // Match the static document on the first render. Query-dependent content uses the live URL after hydration.
   const routeLocation = {
     ...location,

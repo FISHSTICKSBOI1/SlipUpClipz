@@ -29,13 +29,46 @@ For a $4.99/year utility, display ads are a weak default. Visitors come to solve
 ## Plan ranked by visitor value
 
 1. **Help visitors finish a task.** The worktree adds a trimmer with preview, fades, peak normalization and WAV export, a microphone signal and sample test, and an interactive Discord/VB-CABLE checklist. The official Discord and VB-Audio references appear with the helper. The helper follows the current worktree’s Clips microphone selector, Soundboard Output, Live audio mixer Microphone, and Hear myself controls. No standalone format converter was added. The trimmer opens files supported by the browser and exports PCM WAV without new dependencies.
-2. **Make fixes easy to find.** The worktree links the tools in the footer and relevant guides, links all 15 previously unreachable quick fixes from the full guides, and removes the repeated workflow. Maintain navigation and expand a short answer only when a real troubleshooting step is missing.
+2. **Make fixes easy to find.** W1 linked the tools in the footer and guides, made the 15 previously unreachable quick fixes reachable, and removed the repeated workflow. W2 merged the quick fixes into guide sections and added Help Center search.
 3. **Verify delivery from a network that can reach production.** Check TLS and redirects, compare live raw HTML with rendered output for every sitemap URL, inspect both 404 probes, then run the Search Console checklist. Follow with throttled mobile lab runs and field CWV when available, focusing on the image and voice sample requests. Verify the upstream operator correction on the public page.
 4. **Revisit monetization after evidence.** Compare tool use and Pro conversion using data the owner is authorized to collect, then decide whether another web-only review is worthwhile.
 
 The owner could add this wording to the policy page. “Our browser tools process audio files and microphone samples in your browser. We do not receive the files, filenames, recordings, meter readings, or setup-helper answers. The microphone test requests permission only when you start it. Use Stop microphone to release that input. A WAV you export is saved by your browser to your device.”
 
-## Local verification
+## W2 help consolidation
+
+W2 merged 28 short help articles into sections of seven guides and retained the standalone cancellation page. The help article count fell from 35 to 8 and the sitemap from 52 to 25 URLs. The prior install and activation URLs now carry the expanded install/update and Pro guides.
+
+Each retired URL has a forced 301 rule in the built `_redirects` file that points directly to its new heading. The same topic map powers client navigation and Help Center search by old topic terms. The support assistant uses the guide steps and section URLs, and the desktop tour and audio setup link to their guide sections.
+
+The help copy follows the source for automatic buffer startup, the separate capture and Soundboard output controls, the voice-chat route that pauses live effects, Store versus direct updates, and one-PC license transfers with an emailed code. It drops unverified codec-size rules, exclusive-mode workarounds and latency claims. The guided tour retains the existing screenshot of the hotkey step.
+
+The word count compares the immediate pre-W2 build at `f015375a` and the W2 build in a local JavaScript-disabled Edge session. It counts whitespace-delimited words in normalized, laid-out headings, paragraphs, list items, form labels and buttons within `main`. It counts each exact block once per route and excludes blocks shared across sitemap routes in each build. This W2 extraction uses the same block selection on both builds. See the older baseline table below for the original audit.
+
+| Current route | Before | Merged slugs with before counts | After |
+| --- | ---: | --- | ---: |
+| `/help` | 332 | — | 203 |
+| `/help/capture-trim-replay-first-clip` | 309 | `choosing-replay-audio-source` (28), `setting-the-clip-hotkey` (32) | 358 |
+| `/help/route-discord-audio-and-fix-echo` | 338 | `installing-vb-audio-virtual-cable` (31), `selecting-virtual-device-in-slipupclipz` (26), `selecting-virtual-microphone-in-discord` (29), `mixing-live-mic-and-soundboard` (35), `using-hear-myself` (24), `troubleshooting-echo-or-doubled-audio` (28) | 478 |
+| `/help/fix-silent-clips-system-audio-and-hotkeys` | 362 | `clip-button-does-nothing` (29), `clip-has-no-audio` (23), `wrong-microphone-selected` (25), `system-audio-not-captured` (27), `hotkey-does-not-work` (31), `could-not-decode-clip` (30), `soundboard-cannot-be-heard` (47), `imported-mp3-wav-will-not-play` (44), `stop-all-sounds` (41), `adjusting-pad-volume` (37) | 763 |
+| `/help/ai-voice-cloning` | 256 | — | 281 |
+| `/help/installing-slipupclipz` | 135 | `first-time-guided-tour` (39), `checking-for-updates` (29), `restarting-to-install` (41) | 254 |
+| `/help/microphone-and-voice-effects` | New | `choosing-your-microphone` (40), `enabling-voice-effects` (23), `adjusting-pitch-and-bass` (33), `using-voice-presets` (33), `reducing-delay-or-distortion` (38) | 374 |
+| `/help/activating-pro` | 73 | `moving-to-another-computer` (48), `restoring-access` (39) | 291 |
+| `/help/canceling-pro` | 190 | — | 147 |
+| **Article totals** | **2,593 across 35 articles, including merged slugs** | | **2,946 across 8 articles** |
+
+`npm.cmd run website:typecheck` and `npm.cmd run website:build` passed. `npm.cmd run website:test` passed 113 Netlify and 21 website tests, with zero skipped. Build and unit tests used a temporary Windows compatibility shim for the sandbox's `os.userInfo` failure. The desktop renderer also passed `node node_modules/typescript/bin/tsc -p tsconfig.app.json --noEmit --incremental false`.
+
+The command below passed 26 Edge-based Playwright cases with zero skipped. It checked both redirect representations, all 25 sitemap routes, the internal link graph, the unknown-help 404, search, desktop link targets, and automated accessibility on the Help Center and all eight articles. The redirect test reads the generated 301 rules and exercises the client fallback separately because Vite preview serves the static build locally.
+
+```powershell
+npm.cmd run website:test:browser -- website.spec.ts tools.spec.ts --grep 'tools.spec.ts|help|every sitemap route' --reporter=line --trace=off --output=.website-w2/playwright-final
+```
+
+Live Netlify redirect execution, hardware behavior in an installed desktop app, third-party account flows, and Google indexing remain unverified. This work does not predict AdSense approval.
+
+## W1 local verification
 
 Home entry JavaScript went from 405,364 to 388,499 bytes (122,852 to 118,193 bytes gzip). The main stylesheet stayed at 45,450 bytes (10,368 bytes gzip). The tool JavaScript and stylesheet load when visitors go to a tool route. Legal pages also use route chunks, which reduced the home entry size.
 

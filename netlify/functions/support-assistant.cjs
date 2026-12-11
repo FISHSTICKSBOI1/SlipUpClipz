@@ -2,7 +2,7 @@ const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const { buildKnowledgeContext, PRODUCT } = require('../lib/slipupclipz-knowledge.cjs')
 
-const LEGACY_KNOWLEDGE_PATH = join(__dirname, '../lib/support-knowledge.json')
+const HELP_KNOWLEDGE_PATH = join(__dirname, '../lib/support-knowledge.json')
 
 const MAX_USER_MESSAGE = 1000
 const MAX_HISTORY_MESSAGES = 12
@@ -27,12 +27,11 @@ function json(statusCode, body) {
   }
 }
 
-function loadLegacyHelpSnippets() {
+function loadHelpKnowledge() {
   try {
-    const knowledge = JSON.parse(readFileSync(LEGACY_KNOWLEDGE_PATH, 'utf8'))
+    const knowledge = JSON.parse(readFileSync(HELP_KNOWLEDGE_PATH, 'utf8'))
     if (!knowledge?.context || typeof knowledge.context !== 'string') return ''
-    // Keep a short supplemental slice so Help article titles remain available.
-    return knowledge.context.slice(0, 6000)
+    return knowledge.context
   } catch {
     return ''
   }
@@ -109,7 +108,7 @@ function sanitizePageContext(raw) {
 
 function buildSystemPrompt(pageContext) {
   const structured = buildKnowledgeContext()
-  const legacy = loadLegacyHelpSnippets()
+  const help = loadHelpKnowledge()
 
   return `You are the SlipUpClipz AI Support Assistant on the public marketing website.
 
@@ -122,6 +121,7 @@ BEHAVIOR:
 - Give direct numbered troubleshooting steps. Prefer solving the problem over summarizing Help.
 - Ask exactly one clarifying question when required information is missing.
 - Refer to exact pages: Settings, Clips, Soundboard, Help, Pricing, Download, Contact.
+- When linking to a guide, use the exact section URL listed with its steps.
 - Use short paragraphs.
 - Use conversation history. Do not ignore earlier turns.
 - Never invent features, license keys, creator codes, or payment status.
@@ -135,8 +135,8 @@ BEHAVIOR:
 STRUCTURED KNOWLEDGE:
 ${structured}
 
-SUPPLEMENTAL HELP ARTICLE CONTEXT:
-${legacy || '(none loaded)'}`
+HELP GUIDE TROUBLESHOOTING:
+${help || '(none loaded)'}`
 }
 
 function buildUserContent(message, pageContext) {

@@ -53,45 +53,6 @@ const PRICING = {
     'After a successful purchase, a license key is emailed automatically. Never invent or generate license keys.',
 }
 
-const CAPTURE_TROUBLESHOOTING = [
-  'Open Settings and confirm the selected microphone/input device.',
-  'Make sure Windows microphone permission is enabled for SlipUpClipz.',
-  'Confirm the level meter reacts when speaking.',
-  'Ensure the replay buffer is enabled and running.',
-  'Check whether another application is holding the audio device exclusively.',
-  'Restart SlipUpClipz after changing audio devices.',
-  'Check whether the capture hotkey conflicts with another application.',
-  'Microphone capture records the selected mic input. System/output capture records what Windows can provide as system/loopback audio when supported. They are different sources and require different setup.',
-]
-
-const SOUNDBOARD_TROUBLESHOOTING = [
-  'Confirm the clip plays correctly inside the Clips library first.',
-  'Confirm a clip is assigned to the desired Soundboard pad.',
-  'Confirm the selected playback/output device in Settings is correct.',
-  'Global hotkeys are included on the Free plan. They must be enabled in Settings and can conflict with a game or Discord shortcut.',
-  'For Discord/game routing: install VB-Audio Virtual Cable, select the cable correctly in SlipUpClipz output routing, then select that virtual input/cable microphone in Discord or the target app. SlipUpClipz cannot automatically change Discord or Windows settings.',
-  'Hear Myself lets you monitor your microphone locally. Microphone toggles control whether mic audio is mixed/enabled for monitoring or routing features. If you hear echo, turn down monitoring or adjust Discord/self-listen settings carefully.',
-]
-
-const CLIP_WORKFLOW = [
-  'Capture: use the Clip button or capture hotkey while the replay buffer is running.',
-  'Open Clips to preview the new clip.',
-  'Trim the clip in the Trim editor, then save.',
-  'Rename or delete clips from the Clips library as needed.',
-  'Assign a clip to a Soundboard pad, then replay from Soundboard or with hotkeys.',
-  'If a clip cannot decode or open: capture a new short test clip, re-check audio permissions, restart the app, then contact support with the exact error if it continues.',
-]
-
-const INSTALL_UPDATES = [
-  'SlipUpClipz is Windows only. There is no macOS or mobile app.',
-  'Download the installer from slipupclipz.com (Download for Windows).',
-  'Windows security prompts (SmartScreen) can appear for new apps. Choose More info → Run anyway only if you trust the official SlipUpClipz download source.',
-  'The Windows installer for this release is v0.1.6. A direct update from v0.1.5 keeps clips, settings, and Pro licenses.',
-  'AI Voice Cloning is in the v0.1.6 Windows installer. The current Microsoft Store release does not include it. Do not tell a Store customer that the Store app can generate AI voices.',
-  'The app includes an auto-updater.',
-  'If updating fails: close and reopen the app, then download the newest installer from the website if needed.',
-]
-
 const AFFILIATES = [
   'The regular Pro purchase is an annual Stripe subscription. The advertised price is $4.99 per year. Do not change that price in conversation. Checkout shows the exact charge.',
   'A $1 first-year thank-you is available after someone completes the feedback survey on the pricing page. Do not tell the visitor the promotion code. Direct them to Take the Survey & Save $1.',
@@ -133,10 +94,6 @@ function buildKnowledgeContext() {
         PRICING.licenseDelivery,
       ]),
     ),
-    section('CAPTURE TROUBLESHOOTING', CAPTURE_TROUBLESHOOTING),
-    section('SOUNDBOARD TROUBLESHOOTING', SOUNDBOARD_TROUBLESHOOTING),
-    section('CLIP WORKFLOW AND TROUBLESHOOTING', CLIP_WORKFLOW),
-    section('INSTALLATION AND UPDATES', INSTALL_UPDATES),
     section('AFFILIATE / CREATOR CODES', AFFILIATES),
     section('ASSISTANT BEHAVIOR', ASSISTANT_RULES),
     `Support email: ${PRODUCT.supportEmail}`,

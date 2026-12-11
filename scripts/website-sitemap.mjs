@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import ts from 'typescript'
 import { SITE } from '../website/src/config/site.ts'
-import { HELP_ARTICLES } from '../website/src/data/helpArticles.ts'
+import { HELP_ARTICLES, HELP_REDIRECTS } from '../website/src/data/helpArticles.ts'
 
 const appUrl = new URL('../website/src/App.tsx', import.meta.url)
 const app = ts.createSourceFile('App.tsx', readFileSync(appUrl, 'utf8'), ts.ScriptTarget.Latest)
@@ -54,3 +54,10 @@ const sitemap = [
 ].join('\n')
 
 writeFileSync(new URL('../dist-website/sitemap.xml', import.meta.url), sitemap, 'utf8')
+
+const redirectsFile = new URL('../dist-website/_redirects', import.meta.url)
+const baseRules = readFileSync(new URL('../website/public/_redirects', import.meta.url), 'utf8')
+const fallback = '/*  /404.html  404'
+if (!baseRules.includes(fallback)) throw new Error('Missing catch-all 404 rule')
+const articleRules = HELP_REDIRECTS.map(({ alias, path }) => `/help/${alias}  ${path}  301!`)
+writeFileSync(redirectsFile, baseRules.replace(fallback, [...articleRules, fallback].join('\n')), 'utf8')

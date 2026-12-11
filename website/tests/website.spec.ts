@@ -1,5 +1,8 @@
+import { existsSync } from 'node:fs'
 import { test, expect } from '@playwright/test'
 import AxeBuilder from '@axe-core/playwright'
+import { EXTERNAL_LINKS } from '../../shared/externalLinks'
+import { HELP_ARTICLES } from '../src/data/helpArticles'
 
 // Static preview only. Never allow a browser test to send data to external services.
 test.beforeEach(async ({ context }) => {
@@ -17,7 +20,7 @@ test.beforeEach(async ({ context }) => {
 })
 
 const routes = ['/', '/features', '/how-it-works', '/pricing', '/download', '/help', '/contact', '/faq', '/changelog', '/privacy', '/terms', '/refund', '/cookies']
-for (const path of routes) {
+for (const path of [...routes, ...HELP_ARTICLES.map(({ slug }) => '/help/' + slug)]) {
   test(`route, media, accessibility ${path}`, async ({ page }) => {
     await page.goto(path)
     await expect(page.locator('main')).toBeVisible()
@@ -515,11 +518,6 @@ test('every sitemap route ships readable HTML, internal links, and unique head m
 })
 
 test('the Netlify 404 document hydrates at an unknown help URL', async ({ page, request }) => {
-  const rules = await (await request.get('/_redirects')).text()
-  expect(rules.trim().split(/\r?\n/).map(line => line.trim().split(/\s+/))).toEqual([
-    ['/download/latest', '/.netlify/functions/download-latest', '302!'],
-    ['/*', '/404.html', '404'],
-  ])
   const fallback = await request.get('/404.html')
   expect(fallback.ok()).toBe(true)
   const body = await fallback.text()
@@ -566,33 +564,96 @@ test('checkout status appears after hydration without replacing the prerendered 
   expect(errors).toEqual([])
 })
 
-test('help guides are listed and folded article URLs still link to them', async ({ page, request }) => {
-  const guides = [
-    { slug: 'capture-trim-replay-first-clip', section: 'Trim the clip', oldSlug: 'choosing-replay-audio-source' },
-    { slug: 'route-discord-audio-and-fix-echo', section: 'Remove echo or doubled audio', oldSlug: 'troubleshooting-echo-or-doubled-audio' },
-    { slug: 'fix-silent-clips-system-audio-and-hotkeys', section: 'Get the Clip or pad hotkey working', oldSlug: 'clip-has-no-audio' },
-    { slug: 'ai-voice-cloning', section: 'Recover from an engine failure' },
-  ]
-
+test('help guides are listed and search links directly to the matching section', async ({ page }) => {
   await page.goto('/help')
   const index = page.getByRole('region', { name: 'Guides' })
-  for (const { slug } of guides) {
+  for (const { slug } of HELP_ARTICLES) {
     await expect(index.locator(`a[href="/help/${slug}"]`)).toBeVisible()
   }
 
-  for (const { slug, section, oldSlug } of guides) {
-    const guidePath = `/help/${slug}`
-    if (oldSlug) {
-      const oldPath = `/help/${oldSlug}`
-      const response = await request.get(oldPath)
-      expect(response.ok()).toBe(true)
-      expect(await response.text()).toContain(`data-prerendered-path="${oldPath}"`)
+  const search = page.getByRole('searchbox', { name: 'Search help topics' })
+  await search.fill('imported mp3 wav will not play')
+  const result = page.getByRole('link', { name: 'Test an imported MP3 or WAV' })
+  await expect(result).toHaveAttribute('href', '/help/fix-silent-clips-system-audio-and-hotkeys#fix-imported-audio')
+  await result.click()
+  await expect(page.getByRole('heading', { name: 'Test an imported MP3 or WAV' })).toBeFocused()
+  await page.goBack()
+  await search.fill('no help topic for this phrase')
+  await expect(page.getByRole('status')).toHaveText('No matching topics.')
+})
 
-      await page.goto(oldPath)
-      await page.locator(`main article a[href="${guidePath}"]`).click()
-    } else {
-      await page.goto(guidePath)
-    }
-    await expect(page.getByRole('heading', { name: section, exact: true })).toBeVisible()
+const retiredHelpSlugs = [
+  'first-time-guided-tour',
+  'choosing-your-microphone',
+  'choosing-replay-audio-source',
+  'setting-the-clip-hotkey',
+  'clip-button-does-nothing',
+  'clip-has-no-audio',
+  'could-not-decode-clip',
+  'wrong-microphone-selected',
+  'system-audio-not-captured',
+  'soundboard-cannot-be-heard',
+  'hotkey-does-not-work',
+  'imported-mp3-wav-will-not-play',
+  'stop-all-sounds',
+  'adjusting-pad-volume',
+  'installing-vb-audio-virtual-cable',
+  'selecting-virtual-device-in-slipupclipz',
+  'selecting-virtual-microphone-in-discord',
+  'mixing-live-mic-and-soundboard',
+  'using-hear-myself',
+  'troubleshooting-echo-or-doubled-audio',
+  'enabling-voice-effects',
+  'adjusting-pitch-and-bass',
+  'using-voice-presets',
+  'reducing-delay-or-distortion',
+  'checking-for-updates',
+  'restarting-to-install',
+  'moving-to-another-computer',
+  'restoring-access',
+]
+
+test('every retired help URL has a single built 301 and a client redirect to its section', async ({ page, request }) => {
+  test.slow()
+  const rules = (await (await request.get('/_redirects')).text()).trim().split(/\r?\n/)
+    .map(line => line.trim().split(/\s+/))
+  const fallback = rules.pop()
+  expect(fallback).toEqual(['/*', '/404.html', '404'])
+  expect(rules.shift()).toEqual(['/download/latest', '/.netlify/functions/download-latest', '302!'])
+  expect(rules.map(([source]) => source).sort()).toEqual(retiredHelpSlugs.map(slug => '/help/' + slug).sort())
+
+  const sitemap = await (await request.get('/sitemap.xml')).text()
+  const fallbackHtml = await (await request.get('/404.html')).text()
+  const errors: Error[] = []
+  page.on('pageerror', error => errors.push(error))
+  for (const [source, destination, status] of rules) {
+    expect(status, source).toBe('301!')
+    expect(sitemap).not.toContain(`https://slipupclipz.com${source}</loc>`)
+    const [path, id] = destination.split('#')
+    expect(id, source).toBeTruthy()
+    expect(rules.some(([other]) => other === path), source).toBe(false)
+    expect(sitemap).toContain(`https://slipupclipz.com${path}</loc>`)
+    const target = await request.get(path, { maxRedirects: 0 })
+    expect(target.status(), source).toBe(200)
+    expect(await target.text()).toContain(`id="${id}"`)
+    expect(existsSync(new URL(`../../dist-website${source}.html`, import.meta.url)), source).toBe(false)
+
+    // Vite preview does not interpret Netlify rules. Exercise the client fallback
+    // separately by hydrating the static 404 document at the original request URL.
+    await page.route(url => url.pathname === source, route =>
+      route.fulfill({ status: 404, contentType: 'text/html', body: fallbackHtml }), { times: 1 })
+    await page.goto(`${source}?test=alias`)
+    await expect(page).toHaveURL(`${path}?test=alias#${id}`)
+    await expect(page.locator(`h2[id="${id}"]`)).toBeFocused()
+  }
+  expect(errors).toEqual([])
+})
+
+test('desktop help links open canonical guide sections', async ({ request }) => {
+  for (const link of [EXTERNAL_LINKS.helpGuidedTour, EXTERNAL_LINKS.helpDiscordRouting]) {
+    const target = new URL(link)
+    const response = await request.get(target.pathname, { maxRedirects: 0 })
+    expect(response.status()).toBe(200)
+    expect(await response.text()).toContain(`id="${target.hash.slice(1)}"`)
   }
 })
