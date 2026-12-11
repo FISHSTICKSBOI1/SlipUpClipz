@@ -4,7 +4,7 @@ import { Seo } from '../components/Seo'
 import { SITE } from '../config/site'
 import type { ReactNode } from 'react'
 
-const PRIVACY_POLICY_EFFECTIVE_DATE = 'December 10, 2026'
+const PRIVACY_POLICY_EFFECTIVE_DATE = 'December 11, 2026'
 
 export function PrivacyPage() {
   return (
@@ -16,7 +16,7 @@ export function PrivacyPage() {
       />
       <LegalShell title="Privacy Policy" updated={`Effective date ${PRIVACY_POLICY_EFFECTIVE_DATE}`}>
         <p>
-          SlipUpClipz is operated by SlipUpClipz LLC. This policy covers slipupclipz.com, the
+          SlipUpClipz is an independently developed app and website. This policy covers slipupclipz.com, the
           SlipUpClipz Windows app from the Microsoft Store, and the Windows edition downloaded from
           our website. For privacy questions, email{' '}
           <a href={`mailto:${SITE.supportEmail}`}>{SITE.supportEmail}</a> or use our{' '}
