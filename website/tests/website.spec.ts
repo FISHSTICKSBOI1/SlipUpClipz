@@ -34,28 +34,40 @@ for (const path of routes) {
   })
 }
 
-test('every rendered internal route and anchor resolves, including help articles', async ({ page }) => {
-  const pending = [...routes]
-  const seen = new Set<string>()
-  while (pending.length) {
-    const path = pending.shift()!
-    if (seen.has(path)) continue
-    seen.add(path)
-    await page.goto(path)
-    await expect(page.getByText('Page not found', { exact: true })).toHaveCount(0)
-    if (path.includes('#')) {
-      expect(await page.evaluate(() => !!document.getElementById(decodeURIComponent(location.hash.slice(1))))).toBe(true)
-    }
-    const links = await page.locator('a[href]').evaluateAll(links => links.map(a => (a as HTMLAnchorElement).href))
+test('every rendered internal route and anchor resolves, including help articles', async ({ page, request }) => {
+  test.slow()
+  const pending = new Set(['/'])
+  const pages = new Map<string, Set<string>>()
+  const fragments = new Set<string>()
+
+  // A shared footer and skip link produce many repeats. Load each document once.
+  for (const path of pending) {
+    const response = await page.goto(path, { waitUntil: 'domcontentloaded' })
+    expect(response?.status(), path).toBe(200)
+    await expect(page.locator('main h1')).toBeVisible()
+    await expect(page.locator('title')).not.toHaveText(/Page not found/i)
+    const { links, ids } = await page.evaluate(() => ({
+      links: Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href]'), a => a.href),
+      ids: Array.from(document.querySelectorAll('[id]'), element => element.id),
+    }))
+    pages.set(path, new Set(ids))
     for (const href of links) {
-      const u = new URL(href)
-      if (u.origin !== 'http://127.0.0.1:4174' || u.pathname.startsWith('/.netlify/') || u.pathname === '/download/latest') continue
-      const target = u.pathname + u.hash
-      if (!seen.has(target) && !pending.includes(target)) pending.push(target)
+      const url = new URL(href)
+      if (url.origin !== 'http://127.0.0.1:4174' || url.pathname.startsWith('/.netlify/') || url.pathname === '/download/latest') continue
+      pending.add(url.pathname)
+      if (url.hash) fragments.add(url.pathname + url.hash)
     }
-    expect(seen.size).toBeLessThan(130)
+    expect(pending.size).toBeLessThan(130)
   }
-  expect(seen.size).toBeGreaterThan(25)
+
+  for (const target of fragments) {
+    const [path, fragment] = target.split('#')
+    expect(pages.get(path)?.has(decodeURIComponent(fragment)), target).toBe(true)
+  }
+  const sitemap = await (await request.get('/sitemap.xml')).text()
+  for (const [, url] of sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)) {
+    expect(pages.has(new URL(url).pathname), url).toBe(true)
+  }
 })
 
 test('desktop disclosure hover, pointer bridge, keyboard, escape and outside click', async ({ page }) => {

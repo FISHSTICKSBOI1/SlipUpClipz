@@ -8,7 +8,7 @@ import { build } from 'vite'
 
 const rootPlaceholder = '<div id="root"></div>'
 
-export function renderWebsite(outputDir, App) {
+export async function renderWebsite(outputDir, App, preloadDeferredPage) {
   const template = readFileSync(path.join(outputDir, 'index.html'), 'utf8')
   const sitemap = readFileSync(path.join(outputDir, 'sitemap.xml'), 'utf8')
   const routes = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(([, url]) => new URL(url).pathname)
@@ -16,7 +16,9 @@ export function renderWebsite(outputDir, App) {
     throw new Error('Prerendering requires the built HTML template and a nonempty sitemap')
   }
 
-  const pages = [...routes, '/404'].map((route) => {
+  const pages = []
+  for (const route of [...routes, '/404']) {
+    await preloadDeferredPage(route)
     const page = renderToString(
       createElement('div', { id: 'root', 'data-prerendered-path': route },
         createElement(StrictMode, null,
@@ -32,8 +34,8 @@ export function renderWebsite(outputDir, App) {
       .replace(rootPlaceholder, () => page.slice(rootStart))
     // Netlify serves these HTML files at their extensionless URLs.
     const file = route === '/' ? 'index.html' : `${decodeURIComponent(route.slice(1))}.html`
-    return { route, file: path.join(outputDir, file), html }
-  })
+    pages.push({ route, file: path.join(outputDir, file), html })
+  }
 
   for (const { route, file, html } of pages) {
     mkdirSync(path.dirname(file), { recursive: true })
@@ -47,6 +49,7 @@ export async function prerenderWebsite(root) {
   try {
     await build({
       configFile: path.join(root, 'website/vite.config.ts'),
+      configLoader: 'runner',
       build: {
         ssr: path.join(root, 'website/src/App.tsx'),
         outDir: serverDir,
@@ -54,8 +57,8 @@ export async function prerenderWebsite(root) {
         rollupOptions: { output: { entryFileNames: 'app.mjs' } },
       },
     })
-    const { App } = await import(pathToFileURL(path.join(serverDir, 'app.mjs')).href)
-    renderWebsite(outputDir, App)
+    const { App, preloadDeferredPage } = await import(pathToFileURL(path.join(serverDir, 'app.mjs')).href)
+    await renderWebsite(outputDir, App, preloadDeferredPage)
   } finally {
     rmSync(serverDir, { recursive: true, force: true })
   }

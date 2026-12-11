@@ -40,7 +40,7 @@ function localNetlifyFunctions(): Plugin {
         if (match?.[1] === 'download-latest') {
           try {
             const loaded = (await import(
-              pathToFileURL(path.join(root, '../netlify/functions/download-latest.js')).href
+              /* @vite-ignore */ pathToFileURL(path.join(root, '../netlify/functions/download-latest.js')).href
             )) as {
               handler: () => Promise<{ statusCode?: number; headers?: Record<string, string> }>
             }

@@ -13,6 +13,7 @@ const PRODUCT = [
 
 const SUPPORT = [
   { to: SITE.paths.help, label: 'Help Center' },
+  { to: SITE.paths.tools, label: 'Free Browser Tools' },
   { to: SITE.paths.faq, label: 'FAQ' },
   { to: SITE.paths.contact, label: 'Contact Support' },
 ] as const

@@ -1,4 +1,5 @@
-import { useRef, useSyncExternalStore } from 'react'
+import { useRef } from 'react'
+import { useHydrated } from './lib/useHydrated'
 import { Route, Routes, useLocation, useParams } from 'react-router-dom'
 import { Layout } from './components/Layout'
 import { ChangelogPage } from './pages/ChangelogPage'
@@ -12,14 +13,11 @@ import { HomePage } from './pages/HomePage'
 import { HowItWorksPage } from './pages/HowItWorksPage'
 import { NotFoundPage } from './pages/NotFoundPage'
 import { PricingPage } from './pages/PricingPage'
-import { CookiesPage } from './pages/CookiesPage'
-import { PrivacyPage } from './pages/PrivacyPage'
-import { RefundPage } from './pages/RefundPage'
-import { TermsPage } from './pages/TermsPage'
+import { deferredPages } from './deferredPages'
 import { SITE } from './config/site'
 import { getArticleBySlug } from './data/helpArticles'
 
-const subscribe = () => () => {}
+export { preloadDeferredPage } from './deferredPages'
 
 function HelpArticleRoute() {
   const { slug = '' } = useParams()
@@ -29,7 +27,7 @@ function HelpArticleRoute() {
 export function App({ prerenderedPath }: { prerenderedPath?: string }) {
   const location = useLocation()
   const requestedPath = useRef(location.pathname)
-  const hydrated = useSyncExternalStore(subscribe, () => true, () => false)
+  const hydrated = useHydrated()
   const onPrerendered404 = prerenderedPath === '/404' && location.pathname === requestedPath.current
   // Match the static document on the first render. Query-dependent content uses the live URL after hydration.
   const routeLocation = {
@@ -51,10 +49,14 @@ export function App({ prerenderedPath }: { prerenderedPath?: string }) {
         <Route path={SITE.paths.contact} element={<ContactPage />} />
         <Route path={SITE.paths.faq} element={<FaqPage />} />
         <Route path={SITE.paths.changelog} element={<ChangelogPage />} />
-        <Route path={SITE.paths.privacy} element={<PrivacyPage />} />
-        <Route path={SITE.paths.terms} element={<TermsPage />} />
-        <Route path={SITE.paths.refund} element={<RefundPage />} />
-        <Route path={SITE.paths.cookies} element={<CookiesPage />} />
+        <Route path={SITE.paths.privacy} Component={deferredPages[SITE.paths.privacy].Page} />
+        <Route path={SITE.paths.tools} Component={deferredPages[SITE.paths.tools].Page} />
+        <Route path={SITE.paths.audioTrimmer} Component={deferredPages[SITE.paths.audioTrimmer].Page} />
+        <Route path={SITE.paths.microphoneTest} Component={deferredPages[SITE.paths.microphoneTest].Page} />
+        <Route path={SITE.paths.discordSetup} Component={deferredPages[SITE.paths.discordSetup].Page} />
+        <Route path={SITE.paths.terms} Component={deferredPages[SITE.paths.terms].Page} />
+        <Route path={SITE.paths.refund} Component={deferredPages[SITE.paths.refund].Page} />
+        <Route path={SITE.paths.cookies} Component={deferredPages[SITE.paths.cookies].Page} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>

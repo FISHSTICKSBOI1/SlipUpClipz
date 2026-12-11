@@ -76,6 +76,7 @@ it('publishes the AdSense and crawler files with every indexable route', async (
   const pagePaths = [
     '/', '/features', '/how-it-works', '/pricing', '/download', '/help', '/contact',
     '/faq', '/changelog', '/privacy', '/terms', '/refund', '/cookies',
+    '/tools', '/tools/audio-trimmer', '/tools/microphone-test', '/tools/discord-setup',
   ]
   const expectedUrls = [
     ...pagePaths,

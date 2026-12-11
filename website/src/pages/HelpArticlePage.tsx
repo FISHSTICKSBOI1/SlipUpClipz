@@ -5,6 +5,7 @@ import { StillNeedHelp } from '../components/StillNeedHelp'
 import { SITE } from '../config/site'
 import {
   getArticleBySlug,
+  HELP_ARTICLES,
   HELP_CATEGORIES,
   type HelpCategoryId,
 } from '../data/helpArticles'
@@ -43,6 +44,15 @@ const SLUG_SHOT: Record<string, ShotKey> = {
   'activating-pro': 'settings',
 }
 
+const RELATED_TOOLS: Record<string, { path: string; label: string }[]> = {
+  'capture-trim-replay-first-clip': [{ path: SITE.paths.audioTrimmer, label: 'Trim an audio file in your browser' }],
+  'route-discord-audio-and-fix-echo': [
+    { path: SITE.paths.discordSetup, label: 'Find your Discord setup steps' },
+    { path: SITE.paths.microphoneTest, label: 'Test your microphone in your browser' },
+  ],
+  'fix-silent-clips-system-audio-and-hotkeys': [{ path: SITE.paths.microphoneTest, label: 'Check your microphone signal' }],
+}
+
 export function HelpArticlePage() {
   const { slug = '' } = useParams()
   const article = getArticleBySlug(slug)
@@ -55,6 +65,7 @@ export function HelpArticlePage() {
   const shot = SLUG_SHOT[article.slug] ?? CATEGORY_SHOT[article.category]
   const guide = article.guideSlug ? getArticleBySlug(article.guideSlug) : undefined
   const sections = article.sections ?? [{ title: '', steps: article.steps }]
+  const quickFixes = article.sections ? HELP_ARTICLES.filter(({ guideSlug }) => guideSlug === article.slug) : []
 
   return (
     <>
@@ -106,6 +117,14 @@ export function HelpArticlePage() {
           ))}
         </div>
 
+        {RELATED_TOOLS[article.slug]?.length ? (
+          <ul className="mt-8 space-y-2 text-sm">
+            {RELATED_TOOLS[article.slug].map((tool) => (
+              <li key={tool.path}><Link to={tool.path} className="text-glow-magenta underline">{tool.label}</Link></li>
+            ))}
+          </ul>
+        ) : null}
+
         {article.slug === 'ai-voice-cloning' ? (
           <p className="mt-8 text-sm text-slate-400">
             <Link to={`${SITE.paths.features}#ai-voice`} className="text-glow-magenta hover:underline">
@@ -124,6 +143,17 @@ export function HelpArticlePage() {
             </ul>
           </div>
         ) : null}
+
+        {!!quickFixes.length && (
+          <section className="mt-10 max-w-3xl" aria-labelledby="quick-fixes">
+            <h2 id="quick-fixes" className="font-display text-lg font-semibold text-white">Related quick fixes</h2>
+            <ul className="mt-3 space-y-2 text-sm">
+              {quickFixes.map(({ slug, title }) => (
+                <li key={slug}><Link to={SITE.paths.help + '/' + slug} className="text-glow-magenta underline">{title}</Link></li>
+              ))}
+            </ul>
+          </section>
+        )}
 
         <div className="max-w-3xl">
           <StillNeedHelp />

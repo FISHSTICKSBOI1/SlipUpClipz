@@ -5,9 +5,6 @@ import { SectionHeading } from '../components/SectionHeading'
 import { Seo } from '../components/Seo'
 import { WorkflowDemo } from '../components/WorkflowDemo'
 import { SITE } from '../config/site'
-import { WORKFLOW_STEPS } from '../data/features'
-
-const ICONS = ['◎', '✂', '+', '▶'] as const
 
 export function HowItWorksPage() {
   return (
@@ -29,23 +26,6 @@ export function HowItWorksPage() {
           <div className="mt-10">
             <WorkflowDemo />
           </div>
-
-          <ol className="mx-auto mt-14 max-w-2xl space-y-8">
-            {WORKFLOW_STEPS.map((step, index) => (
-              <li key={step.title} className="flex gap-4">
-                <span
-                  className="mt-1 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-glow-purple/15 text-lg text-glow-magenta"
-                  aria-hidden
-                >
-                  {ICONS[index]}
-                </span>
-                <div>
-                  <h2 className="font-display text-xl font-bold text-white">{step.title}</h2>
-                  <p className="mt-2 text-sm leading-relaxed text-slate-400">{step.body}</p>
-                </div>
-              </li>
-            ))}
-          </ol>
 
           <div className="mt-12 flex flex-wrap justify-center gap-3">
             <Button href={SITE.downloadUrl} className="btn-lift">
