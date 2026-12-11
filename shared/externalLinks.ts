@@ -11,6 +11,8 @@ export const EXTERNAL_LINKS = {
    */
   manageSubscription: 'https://slipupclipz.com/pricing#manage',
   helpCenter: 'https://slipupclipz.com/help',
+  helpGuidedTour: 'https://slipupclipz.com/help/installing-slipupclipz#guided-tour',
+  helpDiscordRouting: 'https://slipupclipz.com/help/route-discord-audio-and-fix-echo#install-virtual-cable',
   contactSupport: 'https://slipupclipz.com/contact',
 } as const
 

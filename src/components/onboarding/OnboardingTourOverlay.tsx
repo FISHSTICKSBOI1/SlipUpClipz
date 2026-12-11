@@ -360,10 +360,10 @@ export function OnboardingTourOverlay() {
               </button>
               <button
                 type="button"
-                onClick={() => openExternalLink(EXTERNAL_LINKS.helpCenter)}
+                onClick={() => openExternalLink(EXTERNAL_LINKS.helpGuidedTour)}
                 className="rounded-lg border border-surface-border px-3 py-2 text-xs font-medium text-gray-200 transition-colors hover:border-accent hover:text-white"
               >
-                Open Help Center
+                Guided tour help
               </button>
             </>
           ) : (

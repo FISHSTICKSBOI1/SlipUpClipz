@@ -1,4 +1,5 @@
 import { VB_AUDIO_CABLE_URL } from '../../lib/audioDevices'
+import { EXTERNAL_LINKS, openExternalLink } from '../../lib/externalLinks'
 
 export function VirtualAudioSetupPanel({ compact = false }: { compact?: boolean }) {
   function openVBCableWebsite() {
@@ -27,6 +28,13 @@ export function VirtualAudioSetupPanel({ compact = false }: { compact?: boolean 
         }`}
       >
         Get VB-Audio Virtual Cable
+      </button>
+      <button
+        type="button"
+        onClick={() => openExternalLink(EXTERNAL_LINKS.helpDiscordRouting)}
+        className="ml-3 text-xs text-amber-100 underline"
+      >
+        Routing guide
       </button>
     </div>
   )
