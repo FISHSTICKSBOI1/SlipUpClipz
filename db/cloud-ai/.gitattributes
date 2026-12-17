@@ -1,0 +1,2 @@
+# Migration history hashes the original SQL bytes on every platform.
+*.sql text eol=lf

@@ -1,0 +1,12 @@
+{
+  "tunnelId": "<PILOT_TUNNEL_ID>",
+  "workerHost": "<PILOT_WORKER_HOST>",
+  "enrollHost": "<PILOT_ENROLL_HOST>",
+  "auth0Tenant": "<PILOT_AUTH0_TENANT>",
+  "auth0Audience": "<PILOT_AUTH0_AUDIENCE>",
+  "auth0Connection": "<PILOT_AUTH0_CONNECTION>",
+  "saladOrganization": "<PILOT_SALAD_ORGANIZATION>",
+  "saladProject": "<PILOT_SALAD_PROJECT>",
+  "imageRepository": "<PILOT_IMAGE_REPOSITORY>",
+  "registryUsername": "<PILOT_REGISTRY_USERNAME>"
+}

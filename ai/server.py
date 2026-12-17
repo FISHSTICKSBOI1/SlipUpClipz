@@ -38,6 +38,8 @@ from reference_audio import (
     reference_wav_problem,
 )
 from server_temp_outputs import (
+    NO_CUDA_DEVICE_MESSAGE,
+    classify_cuda_error,
     recover_orphan_session_temps,
     temp_output_filename,
     unlink_owned_temp,
@@ -87,10 +89,7 @@ def local_qwen_dir() -> str:
 print("Loading Qwen3-TTS 0.6B...")
 model_load_started = time.perf_counter()
 if not torch.cuda.is_available():
-    print(
-        "AI Voice Clip Cloning needs a supported NVIDIA GPU and a current NVIDIA driver. "
-        "The CUDA development toolkit is not required."
-    )
+    print(NO_CUDA_DEVICE_MESSAGE)
     raise SystemExit(1)
 qwen_dir = local_qwen_dir()
 print("Voice model directory:", qwen_dir)
@@ -103,6 +102,9 @@ try:
         local_files_only=True,
     )
 except Exception as exc:
+    diagnostic = classify_cuda_error(exc, oom_type=torch.cuda.OutOfMemoryError)
+    if diagnostic:
+        print(diagnostic)
     print("The voice engine failed to load:", repr(exc))
     raise SystemExit(1) from exc
 print(f"SlipUpClipz AI engine ready! model_load_s={time.perf_counter() - model_load_started:.2f}")
@@ -466,7 +468,11 @@ async def generate_from_clip(
             raise
         except Exception as exc:
             print("Qwen generation failed:", repr(exc))
-            raise HTTPException(status_code=500, detail="Voice generation failed. Check Python server logs.") from exc
+            diagnostic = classify_cuda_error(exc, oom_type=torch.cuda.OutOfMemoryError)
+            raise HTTPException(
+                status_code=500,
+                detail=diagnostic or "Voice generation failed. Check Python server logs.",
+            ) from exc
 
     # Preview bytes are returned to the app. The WAV stays only while that session still owns it.
     if temporary == "1":

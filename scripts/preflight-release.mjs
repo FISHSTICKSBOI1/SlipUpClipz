@@ -73,6 +73,7 @@ async function githubJson(url, token) {
   return { status: response.status, body }
 }
 
+await import('./check-cloud-ai-config.mjs').then(({ checkCloudAiConfig }) => checkCloudAiConfig())
 const version = readPackageVersion()
 const token = getToken()
 const tag = `v${version}`

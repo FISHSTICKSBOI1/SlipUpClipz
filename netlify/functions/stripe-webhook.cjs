@@ -12,6 +12,9 @@ const {
   cancelLicenseSubscription,
 } = require('../lib/refund-policy.cjs')
 const { claimStripeEvent, completeStripeEvent, failStripeEvent } = require('../lib/idempotency.cjs')
+const {
+  CreditError, isCreditObject, handleCreditPayment, handleCreditAdjustment,
+} = require('../lib/entitlements/cloud-credits.cjs')
 const { generateUniqueLicenseKey } = require('../lib/license.cjs')
 const { maybeApprovePendingAffiliateCommission } = require('../lib/affiliate-commissions.cjs')
 const {
@@ -223,7 +226,7 @@ async function handleInvoicePaymentSucceeded(stripe, invoice) {
   const existing = await getLicenseBySubscriptionId(subscriptionId)
 
   if (!existing) {
-    console.warn(`Renewal received for unknown subscription ${subscriptionId}`)
+    console.warn('[stripe-webhook] unknown-subscription')
     return { skipped: true, reason: 'unknown-subscription' }
   }
 
@@ -419,13 +422,16 @@ async function handleChargeRefunded(stripe, charge) {
   }
 }
 
-async function handleDisputeCreated(stripe, dispute) {
+async function getDisputeCharge(stripe, dispute) {
   const chargeId = typeof dispute.charge === 'string' ? dispute.charge : dispute.charge?.id
-  if (!chargeId) {
+  return chargeId ? stripe.charges.retrieve(chargeId) : null
+}
+
+async function handleDisputeCreated(stripe, dispute, charge) {
+  if (!charge) {
     return { skipped: true, reason: 'missing-charge' }
   }
 
-  const charge = await stripe.charges.retrieve(chargeId)
   const license = await resolveLicenseFromCharge(stripe, charge)
   if (!license) {
     return { skipped: true, reason: 'unknown-charge' }
@@ -450,12 +456,10 @@ async function handleDisputeCreated(stripe, dispute) {
   return { licenseKey: license.licenseKey, disputeId: dispute.id }
 }
 
-async function handleDisputeClosed(stripe, dispute) {
+async function handleDisputeClosed(stripe, dispute, charge) {
   if (dispute.status === 'won') {
-    const chargeId = typeof dispute.charge === 'string' ? dispute.charge : dispute.charge?.id
-    if (!chargeId) return { skipped: true, reason: 'missing-charge' }
+    if (!charge) return { skipped: true, reason: 'missing-charge' }
 
-    const charge = await stripe.charges.retrieve(chargeId)
     const license = await resolveLicenseFromCharge(stripe, charge)
     if (!license) return { skipped: true, reason: 'unknown-charge' }
 
@@ -479,19 +483,19 @@ async function handleDisputeClosed(stripe, dispute) {
   return { skipped: true, reason: 'dispute-lost-or-unhandled' }
 }
 
-exports.handler = async (event) => {
+async function handleStripeWebhook(event, deps = {}) {
   connectCommerceBlobs(event)
 
   if (event.httpMethod !== 'POST') {
     return jsonResponse(405, { error: 'Method not allowed' })
   }
 
-  const webhookSecret = normalizeSecret(process.env.STRIPE_WEBHOOK_SECRET)
+  const webhookSecret = normalizeSecret(deps.webhookSecret ?? process.env.STRIPE_WEBHOOK_SECRET)
   if (!webhookSecret) {
     return jsonResponse(503, { error: 'Webhook secret is not configured' })
   }
 
-  const stripe = getStripe()
+  const stripe = deps.stripe ?? getStripe()
   const headers = event.headers || {}
   const signature =
     getHeader(headers, 'stripe-signature') ||
@@ -499,10 +503,7 @@ exports.handler = async (event) => {
   const rawBody = getRawBody(event)
 
   if (!signature) {
-    console.error('[stripe-webhook] Missing stripe-signature header', {
-      headerKeys: Object.keys(headers),
-      multiValueHeaderKeys: Object.keys(event.multiValueHeaders || {}),
-    })
+    console.error('[stripe-webhook] Missing stripe-signature header')
     return jsonResponse(400, { error: 'Invalid webhook signature' })
   }
 
@@ -518,19 +519,26 @@ exports.handler = async (event) => {
   try {
     // Stripe requires the exact raw request body bytes + endpoint signing secret.
     stripeEvent = stripe.webhooks.constructEvent(rawBody, signature, webhookSecret)
-  } catch (error) {
+  } catch {
     console.error('[stripe-webhook] Signature verification failed', {
-      message: error instanceof Error ? error.message : String(error),
       bodyType: typeof event.body,
       isBase64Encoded: Boolean(event.isBase64Encoded),
       bodyLength: typeof rawBody === 'string' ? rawBody.length : 0,
-      secretPrefix: webhookSecret.slice(0, 6),
     })
     return jsonResponse(400, { error: 'Invalid webhook signature' })
   }
 
+  const creditDeps = { stripeKey: process.env.STRIPE_SECRET_KEY, ...deps.credits, stripe }
+  const object = stripeEvent.data?.object
   const claim = await claimStripeEvent(stripeEvent.id, stripeEvent.type)
   if (!claim.claimed) {
+    const creditAdjustment = creditDeps.config && (
+      stripeEvent.type === 'charge.refunded' || stripeEvent.type === 'charge.dispute.created' ||
+      (stripeEvent.type === 'charge.dispute.closed' && object?.status === 'won')
+    )
+    if ((isCreditObject(object) || creditAdjustment) && ['processing', 'lost-race'].includes(claim.reason)) {
+      return jsonResponse(503, { error: 'entitlements_event_processing' })
+    }
     return jsonResponse(200, { received: true, duplicate: true, reason: claim.reason })
   }
 
@@ -539,7 +547,14 @@ exports.handler = async (event) => {
 
     switch (stripeEvent.type) {
       case 'checkout.session.completed':
-        result = await handleCheckoutCompleted(stripe, stripeEvent.data.object)
+        result = isCreditObject(object)
+          ? await handleCreditPayment(stripeEvent, creditDeps)
+          : await handleCheckoutCompleted(stripe, object)
+        break
+      case 'checkout.session.async_payment_succeeded':
+        result = isCreditObject(object)
+          ? await handleCreditPayment(stripeEvent, creditDeps)
+          : { skipped: true, reason: 'ignored-event-type' }
         break
       case 'invoice.payment_succeeded':
         result = await handleInvoicePaymentSucceeded(stripe, stripeEvent.data.object)
@@ -552,14 +567,21 @@ exports.handler = async (event) => {
         result = await handleSubscriptionUpdated(stripeEvent.data.object)
         break
       case 'charge.refunded':
-        result = await handleChargeRefunded(stripe, stripeEvent.data.object)
+        result = await handleCreditAdjustment(stripeEvent, object, creditDeps) ??
+          await handleChargeRefunded(stripe, object)
         break
-      case 'charge.dispute.created':
-        result = await handleDisputeCreated(stripe, stripeEvent.data.object)
+      case 'charge.dispute.created': {
+        const charge = await getDisputeCharge(stripe, object)
+        result = await handleCreditAdjustment(stripeEvent, charge, creditDeps) ??
+          await handleDisputeCreated(stripe, object, charge)
         break
-      case 'charge.dispute.closed':
-        result = await handleDisputeClosed(stripe, stripeEvent.data.object)
+      }
+      case 'charge.dispute.closed': {
+        const charge = object.status === 'won' ? await getDisputeCharge(stripe, object) : null
+        result = await handleCreditAdjustment(stripeEvent, charge, creditDeps) ??
+          await handleDisputeClosed(stripe, object, charge)
         break
+      }
       default:
         result = { skipped: true, reason: 'ignored-event-type' }
         break
@@ -568,8 +590,12 @@ exports.handler = async (event) => {
     await completeStripeEvent(stripeEvent.id, result)
     return jsonResponse(200, { received: true })
   } catch (error) {
-    console.error(`Webhook handler failed for ${stripeEvent.type}`, error)
-    await failStripeEvent(stripeEvent.id, error)
+    const code = error instanceof CreditError ? error.message : 'stripe_webhook_handler_failed'
+    console.error('[stripe-webhook]', code)
+    await failStripeEvent(stripeEvent.id, new Error(code))
     return jsonResponse(500, { error: 'Webhook handler failed' })
   }
 }
+
+exports.handler = (event) => handleStripeWebhook(event)
+exports.handleStripeWebhook = handleStripeWebhook

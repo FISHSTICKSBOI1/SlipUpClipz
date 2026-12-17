@@ -1,6 +1,8 @@
 import { ipcMain, type BrowserWindow } from 'electron'
 import { MAX_REFERENCE_TEXT_CHARS, MAX_WAV_BYTES } from '../shared/aiReference.js'
 import { requiresProLicense } from '../shared/appTypes.js'
+import { STORE_LOCAL_AI_MESSAGE } from '../shared/storeEdition.js'
+import { isMicrosoftStorePackage } from '../shared/updateChannel.js'
 import { AI_GENERATION_STOPPED, PORT_IN_USE_MESSAGE, removeOwnedSessionTemps, type AiWorkerController, type WorkerSession } from './aiWorkerControl.js'
 import { getAiOutputDirectory, getAiWorker } from './aiWorker.js'
 import { isProLicense } from './license.js'
@@ -79,7 +81,7 @@ function worker(): AiWorkerController {
   return getAiWorker()
 }
 
-const activeGenerations = new Map<string, AbortController>()
+const activeGenerations = new Map<string, { abort: AbortController; activeWorker?: AiWorkerController }>()
 
 async function postAi(
   session: WorkerSession,
@@ -124,23 +126,36 @@ function ensureAiEntitlement(): void {
   }
 }
 
+function storePackage(): boolean {
+  return isMicrosoftStorePackage(process.windowsStore, process.execPath)
+}
+
+function refuseStoreAi(): { ready: false; message: string } {
+  return { ready: false, message: STORE_LOCAL_AI_MESSAGE }
+}
+
 export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): void {
   ipcMain.handle('ai:health', async (event) => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) return refuseStoreAi()
     return worker().health()
   })
 
   ipcMain.handle('ai:restart', async (event) => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) return { ok: false as const, code: 'failed' as const, message: STORE_LOCAL_AI_MESSAGE }
     ensureAiEntitlement()
     return worker().restartOwnedEngine()
   })
 
   ipcMain.handle('ai:cancel', async (event, input: { requestId?: string; sessionId?: string }) => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) return { stopped: false, message: STORE_LOCAL_AI_MESSAGE }
     const requestId = generationRequestId(input?.requestId)
-    activeGenerations.get(requestId)?.abort()
-    const outcome = await worker().cancelOwnedGeneration()
+    const generation = activeGenerations.get(requestId)
+    if (!generation) return { stopped: true }
+    generation.abort.abort()
+    const outcome = await generation.activeWorker?.cancelOwnedGeneration()
     if (outcome !== 'foreign') {
       const sessionId = generationSessionId(input?.sessionId)
       if (sessionId) removeOwnedSessionTemps(getAiOutputDirectory(), sessionId)
@@ -152,6 +167,7 @@ export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): v
 
   ipcMain.handle('ai:transcribe', async (event, input: TranscribeInput): Promise<TranscribeResult> => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) throw new Error(STORE_LOCAL_AI_MESSAGE)
     ensureAiEntitlement()
     const audioWav = assertWavPayload(input?.audioWav)
     const form = wavFormData(audioWav)
@@ -176,6 +192,7 @@ export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): v
 
   ipcMain.handle('ai:generate', async (event, input: GenerateInput): Promise<Uint8Array> => {
     ensureSource(event, getMainWindow)
+    if (storePackage()) throw new Error(STORE_LOCAL_AI_MESSAGE)
     ensureAiEntitlement()
     const audioWav = assertWavPayload(input?.audioWav)
     const text = input.text?.trim()
@@ -193,10 +210,13 @@ export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): v
 
     const requestId = generationRequestId(input?.requestId)
     const abort = new AbortController()
-    if (requestId) activeGenerations.set(requestId, abort)
+    const generation: { abort: AbortController; activeWorker?: AiWorkerController } = { abort }
+    if (requestId && activeGenerations.has(requestId)) throw new Error('This generation is already running.')
+    const currentWorker = worker()
+    if (requestId) activeGenerations.set(requestId, generation)
     let response: Response
     try {
-      response = await worker().run(
+      response = await currentWorker.run(
         input?.consent === true,
         (session) => {
           if (abort.signal.aborted) throw new Error(AI_GENERATION_STOPPED)
@@ -204,6 +224,8 @@ export function registerAiVoiceIpc(getMainWindow: () => BrowserWindow | null): v
           return postAi(session, '/generate-from-clip', form, 180000, abort.signal)
         },
         {
+          signal: abort.signal,
+          onActive: () => { generation.activeWorker = currentWorker },
           onLoading: () => publishGenerationStage(getMainWindow, requestId, 'loading'),
         },
       )

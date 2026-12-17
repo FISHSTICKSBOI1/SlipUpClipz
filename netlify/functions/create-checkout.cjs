@@ -1,6 +1,9 @@
 const { getSiteUrl, getStripe, jsonResponse } = require('../lib/commerce.cjs')
 const { parseJsonBody } = require('../lib/survey.cjs')
 const {
+  CREDIT_KIND, CreditError, createCreditCheckout, getVerifiedAccount,
+} = require('../lib/entitlements/cloud-credits.cjs')
+const {
   offerPriceProblem,
   assertOfferSession,
   requestedPromotionCode,
@@ -11,6 +14,27 @@ const {
 async function createCheckoutSession(event, deps = {}) {
   if (event.httpMethod !== 'POST') {
     return jsonResponse(405, { error: 'Method not allowed' })
+  }
+
+  let body
+  try { body = parseJsonBody(event) } catch { /* Preserve the subscription path's error ordering. */ }
+  if (body?.kind === CREDIT_KIND) {
+    try {
+      const creditDeps = {
+        stripe: deps.stripe,
+        getStripe,
+        stripeKey: process.env.STRIPE_SECRET_KEY,
+        siteUrl: getSiteUrl(),
+        ...deps.credits,
+      }
+      const accountId = await getVerifiedAccount(event, creditDeps)
+      const session = await createCreditCheckout({ accountId, sku: body.sku }, creditDeps)
+      return jsonResponse(200, { url: session.url })
+    } catch (error) {
+      if (error instanceof CreditError) return jsonResponse(error.statusCode, { error: error.message })
+      if (error?.status === 401) return jsonResponse(401, { error: 'entitlements_unauthenticated' })
+      return jsonResponse(503, { error: 'entitlements_checkout_unavailable' })
+    }
   }
 
   const priceId = process.env.STRIPE_PRICE_ID
@@ -24,7 +48,7 @@ async function createCheckoutSession(event, deps = {}) {
   }
 
   try {
-    const body = parseJsonBody(event)
+    body ??= parseJsonBody(event)
     const promotionCode = requestedPromotionCode(body)
     const stripe = deps.stripe || getStripe()
     let promotionCodeId = null

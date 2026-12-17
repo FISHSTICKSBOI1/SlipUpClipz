@@ -1,0 +1,14 @@
+{
+  "file": "reference.espeak-ng.wav",
+  "transcript": "The little paper boat sailed across the quiet pond.",
+  "generator": "eSpeak NG 1.52.0",
+  "voice": "en-us",
+  "speed_words_per_minute": 150,
+  "source": "https://github.com/espeak-ng/espeak-ng/releases/tag/1.52.0",
+  "windows_release_sha256": "7f673c709ea5dd579d3b5ebb98688cc575328a6ab7438d2bc405b88cedaeafb9",
+  "sample_rate": 24000,
+  "channels": 1,
+  "encoding": "PCM16",
+  "frames": 84789,
+  "sha256": "af348bcbf8bb7918564b44632418cbc83b7095c036ef57ad88a7767cd7676938"
+}

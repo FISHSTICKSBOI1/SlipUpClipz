@@ -3,6 +3,10 @@
   publish = "dist-website"
   functions = "netlify/functions"
 
+# Scope production Cloud AI secrets to the Production context only.
+# Use separate credentials for any non-production context explicitly enabled
+# with CLOUD_AI_ALLOW_NONPROD=true and CLOUD_AI_ENABLED=true.
+
 [dev]
   command = "npm run website:dev"
   targetPort = 5174

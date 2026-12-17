@@ -1,4 +1,4 @@
-"""Session-owned AI preview WAV helpers. Safe to import without loading Qwen."""
+"""Standard-library helpers for the Local AI worker."""
 
 from __future__ import annotations
 
@@ -193,3 +193,36 @@ def recover_orphan_session_temps(output_dir: Path, now: float | None = None) -> 
         if unlink_owned_temp(path, output_dir):
             removed.append(path.name)
     return removed
+
+NO_CUDA_DEVICE_MESSAGE = (
+    "No CUDA device is available. AI Voice Clip Cloning requires an NVIDIA GPU "
+    "and a current NVIDIA driver."
+)
+UNSUPPORTED_GPU_MESSAGE = "Unsupported GPU: This GPU does not support the operations the voice model needs."
+GPU_OUT_OF_MEMORY_MESSAGE = (
+    "CUDA out of memory. Close other GPU programs and try again."
+)
+CUDA_FAILURE_MESSAGE = "CUDA error. Check the AI log for details."
+
+
+def classify_cuda_error(
+    error: Exception, *, oom_type: type[Exception] | None = None
+) -> str | None:
+    """Return a hardware diagnostic for recognized CUDA exceptions."""
+    detail = str(error).lower()
+    if (oom_type is not None and isinstance(error, oom_type)) or re.search(
+        r"cuda (?:error: )?out of memory\b", detail
+    ):
+        return GPU_OUT_OF_MEMORY_MESSAGE
+    if re.search(r"no (?:cuda|nvidia) (?:device|driver|gpu)|no gpu|not compiled with cuda", detail):
+        return NO_CUDA_DEVICE_MESSAGE
+    if re.search(
+        r"compute capability|no kernel image|"
+        r"(?:bf16|bfloat16).*(?:not supported|unsupported)|"
+        r"(?:not supported|unsupported).*(?:bf16|bfloat16)",
+        detail,
+    ):
+        return UNSUPPORTED_GPU_MESSAGE
+    if "cuda" in detail:
+        return CUDA_FAILURE_MESSAGE
+    return None

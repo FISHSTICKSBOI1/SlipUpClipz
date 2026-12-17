@@ -10,12 +10,14 @@ import {
 import { isElectronApp } from '../../lib/electronBridge'
 import { TOUR_TARGET } from '../../lib/onboardingTour'
 import { SettingsSectionHeader } from './SettingsSectionHeader'
+import { STORE_LOCAL_AI_MESSAGE } from '@shared/storeEdition'
 import {
   VOICE_CLONING_ARCHIVE_BYTES,
   VOICE_CLONING_MIN_FREE_BYTES,
   voiceCloningStorageNote,
   voiceCloningStorageNoteVisible,
 } from '@shared/voiceInstallStorage'
+import { isMicrosoftStoreApp } from '../../lib/storeEdition'
 
 type AiComponentStatus = 'missing' | 'installing' | 'installed' | 'failed'
 
@@ -121,6 +123,7 @@ export function AiRuntimeSection() {
     }
   }
 
+  const storeEdition = isMicrosoftStoreApp() || state.distribution === 'microsoft-store'
   const installing = state.status === 'installing'
   const requiredBytes = state.requiredFreeBytes > 0 ? state.requiredFreeBytes : VOICE_CLONING_MIN_FREE_BYTES
   const archiveBytes = state.downloadBytes > 0 ? state.downloadBytes : VOICE_CLONING_ARCHIVE_BYTES
@@ -137,9 +140,17 @@ export function AiRuntimeSection() {
     <section className="panel overflow-hidden" data-tour={TOUR_TARGET.aiVoice}>
       <SettingsSectionHeader
         title="AI Voice Clip Cloning"
-        description="Create new voice clips with AI and save them to your soundboard."
+        description={
+          storeEdition
+            ? 'Not included in this Microsoft Store version.'
+            : 'Create new voice clips with AI and save them to your soundboard.'
+        }
       />
       <div className="space-y-3 px-5 py-4 sm:px-6">
+        {storeEdition ? (
+          <p className="text-sm text-gray-300">{STORE_LOCAL_AI_MESSAGE}</p>
+        ) : (
+          <>
         <p className={`text-sm font-medium ${ready ? 'text-emerald-300' : 'text-white'}`}>
           {electron ? statusLabel(state) : 'Not installed'}
         </p>
@@ -162,8 +173,6 @@ export function AiRuntimeSection() {
         ) : null}
         {state.requiresPro ? null : state.setupUnavailable ? (
           <p className="text-sm text-gray-300">Voice Cloning setup is temporarily unavailable.</p>
-        ) : state.distribution === 'microsoft-store' && state.status !== 'installed' ? (
-          <p className="text-sm text-gray-300">Voice Cloning is not included in this installation.</p>
         ) : null}
         {state.stage && statusLabel(state) !== state.stage ? (
           <p className="text-xs text-gray-400">{state.stage}</p>
@@ -217,6 +226,8 @@ export function AiRuntimeSection() {
             </button>
           </details>
         ) : null}
+          </>
+        )}
       </div>
     </section>
   )

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { FREE_SOUNDBOARD_PAD_LIMIT, PREMIUM_FEATURES, PRO_SOUNDBOARD_PAD_LIMIT } from '@shared/appTypes'
 import { VOICE_CLONING_MIN_FREE_BYTES, voiceCloningStorageRequirement } from '@shared/voiceInstallStorage'
 import { useAppSettings } from '../../context/AppSettingsContext'
+import { isMicrosoftStoreApp } from '../../lib/storeEdition'
 import { useLicense } from '../../context/LicenseContext'
 import { EXTERNAL_LINKS, openExternalLink } from '../../lib/externalLinks'
 import { playToggleSound } from '../../lib/uiSounds'
@@ -11,6 +12,7 @@ import { ManageSubscriptionLink } from './ManageSubscriptionCard'
 export function LicenseSection({ className = '' }: { className?: string }) {
   const { license, access, developmentBuild, activate, deactivate } = useLicense()
   const { settings, updateSettings } = useAppSettings()
+  const storeEdition = isMicrosoftStoreApp()
   const [keyInput, setKeyInput] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [transferEmail, setTransferEmail] = useState('')
@@ -87,7 +89,11 @@ export function LicenseSection({ className = '' }: { className?: string }) {
     <section id="license" className={`panel overflow-hidden ${className}`.trim()}>
       <SettingsSectionHeader
         title="License"
-        description="Pro adds AI Voice Cloning and the full 50-pad soundboard."
+        description={
+          storeEdition
+            ? 'Pro adds Pro Cut and the full 50-pad soundboard.'
+            : 'Pro adds AI Voice Cloning and the full 50-pad soundboard.'
+        }
         action={
           <span
             className={`rounded-full px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wide ${
@@ -142,9 +148,15 @@ export function LicenseSection({ className = '' }: { className?: string }) {
                 </p>
               )}
             </div>
-            <p className="text-xs leading-relaxed text-ink-muted">
-              {voiceCloningStorageRequirement(VOICE_CLONING_MIN_FREE_BYTES)}
-            </p>
+            {storeEdition ? (
+              <p className="text-xs leading-relaxed text-ink-muted">
+                Local AI Voice Cloning is available in the website edition. This Microsoft Store version does not include it.
+              </p>
+            ) : (
+              <p className="text-xs leading-relaxed text-ink-muted">
+                {voiceCloningStorageRequirement(VOICE_CLONING_MIN_FREE_BYTES)}
+              </p>
+            )}
             <ManageSubscriptionLink />
             <div className="space-y-1">
               <button
@@ -193,9 +205,11 @@ export function LicenseSection({ className = '' }: { className?: string }) {
                 routing, and Windows startup
               </li>
               <li>
-                Pro: {PRO_SOUNDBOARD_PAD_LIMIT} soundboard pads and {PREMIUM_FEATURES.aiVoice}
+                {storeEdition
+                  ? `Pro: ${PRO_SOUNDBOARD_PAD_LIMIT} soundboard pads and Pro Cut. Local AI Voice Cloning is in the website edition.`
+                  : `Pro: ${PRO_SOUNDBOARD_PAD_LIMIT} soundboard pads and ${PREMIUM_FEATURES.aiVoice}`}
               </li>
-              <li>{voiceCloningStorageRequirement(VOICE_CLONING_MIN_FREE_BYTES)}</li>
+              {storeEdition ? null : <li>{voiceCloningStorageRequirement(VOICE_CLONING_MIN_FREE_BYTES)}</li>}
             </ul>
 
             <form onSubmit={(event) => void handleActivate(event)} className="space-y-3">

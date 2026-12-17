@@ -32,13 +32,17 @@ function stripLegacySampleClips(clips: Clip[]): Clip[] {
 export function loadClips(): Clip[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) {
+    if (raw === null) {
       clipLibraryUnreadable = false
       return ENABLE_DEV_SAMPLE_CLIPS ? sampleClips : []
     }
 
     const parsed = JSON.parse(raw) as Clip[]
-    if (!Array.isArray(parsed)) {
+    if (!Array.isArray(parsed) || parsed.some((clip) =>
+      !clip || typeof clip.id !== 'string' || typeof clip.name !== 'string' ||
+      (clip.hotkey != null && typeof clip.hotkey !== 'string') ||
+      (clip.originalFileName != null && typeof clip.originalFileName !== 'string')
+    )) {
       clipLibraryUnreadable = true
       return []
     }

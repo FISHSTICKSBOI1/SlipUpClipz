@@ -48,3 +48,10 @@ describe('soundboard and clips layout', () => {
     assert.equal(source('src/components/AppLayout.tsx').includes('<RightPanel />'), true)
   })
 })
+
+it('shows the full sidebar version only when Electron supplies it', () => {
+  const sidebar = source('src/components/Sidebar.tsx')
+  assert.match(sidebar, /\{appVersion && \(\s*<span className=\{\x60badge-accent whitespace-nowrap[^>]+>\s*v\{appVersion\}/)
+  assert.match(sidebar, /compact \? 'flex-col gap-1' : 'justify-between gap-2 px-1'/)
+  assert.doesNotMatch(sidebar, /v(?:…|\.\.\.)/)
+})

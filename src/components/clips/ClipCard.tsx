@@ -21,6 +21,7 @@ type ClipCardProps = {
   onExport: () => void
   onTrim: () => void
   onAIClone: () => void
+  showAiClone?: boolean
 }
 
 export function ClipCard({
@@ -33,6 +34,7 @@ export function ClipCard({
   onExport,
   onTrim,
   onAIClone,
+  showAiClone = true,
 }: ClipCardProps) {
   const [isRenaming, setIsRenaming] = useState(false)
   const [draftName, setDraftName] = useState(clip.name)
@@ -118,7 +120,7 @@ export function ClipCard({
       </div>
 
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:justify-end">
-        {canPlay && !clip.isDraft && !clip.aiGenerated && (
+        {showAiClone && canPlay && !clip.isDraft && !clip.aiGenerated && (
           <ActionButton label="AI Clone" icon={SparklesIcon} onClick={onAIClone} />
         )}
         {canPlay && (

@@ -1,2 +1,3 @@
 /download/latest  /.netlify/functions/download-latest  302!
+/cloud-ai/*  /.netlify/functions/cloud-ai  200
 /*  /404.html  404

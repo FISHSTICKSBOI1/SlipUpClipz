@@ -4,6 +4,10 @@ import type {
   HotkeyBinding,
   LicenseSnapshot,
 } from '../shared/appTypes.js'
+import { isMicrosoftStorePackage } from '../shared/updateChannel.js'
+import { CLOUD_AI_DOCUMENT, CLOUD_AI_WINDOW_FLAG, productionCloudAiBridge } from './cloudAiBridge.ts'
+
+declare const location: { href: string }
 
 export type SettingsPatch = Partial<AppSettings>
 
@@ -53,9 +57,16 @@ type UpdateState = {
   distribution?: 'github' | 'microsoft-store'
 }
 
-contextBridge.exposeInMainWorld('electronAPI', {
+if (process.argv.includes(CLOUD_AI_WINDOW_FLAG)) {
+  if (process.isMainFrame && location.href === CLOUD_AI_DOCUMENT) {
+    contextBridge.exposeInMainWorld('cloudAI', productionCloudAiBridge((channel, ...args) => ipcRenderer.invoke(channel, ...args)))
+  }
+} else contextBridge.exposeInMainWorld('electronAPI', {
   isElectron: true,
   platform: process.platform,
+  distribution: isMicrosoftStorePackage(process.windowsStore, process.execPath)
+    ? 'microsoft-store'
+    : 'website',
 
   ai: {
     health: (): Promise<{ ready: boolean; message?: string }> => ipcRenderer.invoke('ai:health'),

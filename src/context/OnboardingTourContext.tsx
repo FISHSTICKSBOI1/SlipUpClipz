@@ -17,6 +17,7 @@ import {
   type TourStep,
   type TourStepId,
 } from '../lib/onboardingTour'
+import { isMicrosoftStoreApp } from '../lib/storeEdition'
 
 type OnboardingTourContextValue = {
   isActive: boolean
@@ -73,7 +74,7 @@ export function OnboardingTourProvider({ children }: { children: ReactNode }) {
   )
 
   const startTour = useCallback(() => {
-    const nextSteps = tourStepsFor(isPro)
+    const nextSteps = tourStepsFor(isPro && !isMicrosoftStoreApp())
     stepsRef.current = nextSteps
     setSteps(nextSteps)
     setIsActive(true)

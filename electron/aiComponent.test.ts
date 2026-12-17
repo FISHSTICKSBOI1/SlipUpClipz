@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
@@ -21,7 +21,7 @@ import {
   inspectInstalledRuntime,
   type AiComponentPin,
 } from './aiComponent.js'
-import { installVerifiedArchive } from './aiComponentInstall.js'
+import { InstallFlight, installVerifiedArchive } from './aiComponentInstall.js'
 import { resolveAiRuntime } from './aiWorkerControl.js'
 import {
   PREPARING_DOWNLOAD_STAGE,
@@ -467,4 +467,69 @@ describe('AI component install policy', () => {
     assert.equal(voiceInstallButton({ status: 'failed', runtime: 'missing', canDownload: true }), 'retry')
     assert.equal(voiceInstallButton({ status: 'installing', runtime: 'missing', canDownload: true }), 'none')
   })
+})
+
+it('recovers a previous runtime on inspection and selects the recovered component', () => {
+  const componentDir = path.join(root, 'recover-on-startup')
+  const options = { packaged: true, componentRoot: componentDir }
+  assert.equal(resolveAiRuntime(root, options).source, 'missing')
+  const previous = `${componentDir}.previous`
+  mkdirSync(path.join(previous, 'python'), { recursive: true })
+  mkdirSync(path.join(previous, 'models', 'whisper-tiny.en'), { recursive: true })
+  mkdirSync(path.join(previous, 'models', 'huggingface', 'hub'), { recursive: true })
+  mkdirSync(path.join(previous, 'NOTICES'), { recursive: true })
+  writeFileSync(path.join(previous, 'python', 'python.exe'), '')
+  writeFileSync(path.join(previous, 'NOTICES', 'THIRD-PARTY-NOTICES.txt'), '')
+  writeFileSync(path.join(previous, 'installed.json'), JSON.stringify(pin))
+  writeFileSync(path.join(previous, 'COMPLETE'), 'ok')
+  mkdirSync(`${componentDir}.incoming`)
+  assert.equal(inspectInstalledRuntime(componentDir, pin).state, 'ready')
+  assert.equal(existsSync(previous), false)
+  assert.equal(resolveAiRuntime(root, options).source, 'component')
+})
+
+it('recovers before installation validation and keeps the runtime on checksum failure', async () => {
+  const componentDir = path.join(root, 'recover-on-install')
+  const previous = `${componentDir}.previous`
+  mkdirSync(previous)
+  writeFileSync(path.join(previous, 'COMPLETE'), 'ok')
+  const archivePath = path.join(root, 'wrong-checksum.tar')
+  writeFileSync(archivePath, '1234')
+  const result = await installVerifiedArchive({
+    archivePath, componentDir, pin, windowsStore: false, freeBytes: pin.minFreeBytes,
+    activate: async () => assert.fail('A corrupt archive must not activate'),
+  })
+  assert.equal(result.ok, false)
+  if (!result.ok) assert.match(result.error, /checksum/i)
+  assert.equal(existsSync(previous), false)
+  assert.equal(existsSync(path.join(componentDir, 'COMPLETE')), true)
+})
+
+it('owns the install slot until cancellation cleanup settles', async () => {
+  const installs = new InstallFlight()
+  let resolve = () => {}
+  const promise = new Promise<void>((done) => { resolve = done })
+  const first = installs.run(async (signal) => {
+    await promise
+    assert.equal(signal.aborted, true)
+  })
+  assert.equal(installs.run(async () => assert.fail('overlapping install')), undefined)
+  installs.cancel()
+  assert.equal(installs.run(async () => assert.fail('cleanup still running')), undefined)
+  resolve()
+  await first
+  assert.equal(await installs.run(async () => 'next'), 'next')
+})
+
+it('deducts partial bytes from download storage without reducing extraction space', () => {
+  const free = { 'C:': 98, 'D:': 2 }
+  const options = {
+    archiveBytes: 4, minFreeBytes: 100, downloadedBytes: 2,
+    tempDir: 'C:/temp', componentDir: 'C:/runtime',
+    freeBytes: (dir: string) => free[dir.slice(0, 2) as keyof typeof free],
+  }
+  assert.equal(voiceCloningStorageDecision(options).startDownload, true)
+  assert.equal(voiceCloningStorageDecision({ ...options, downloadedBytes: 0 }).startDownload, false)
+  assert.equal(voiceCloningStorageDecision({ ...options, tempDir: 'D:/temp' }).startDownload, true)
+  assert.equal(voiceCloningStorageDecision({ ...options, componentDir: 'D:/runtime' }).startDownload, false)
 })
