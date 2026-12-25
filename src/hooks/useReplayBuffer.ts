@@ -61,6 +61,7 @@ async function readDefaultOutputGroupId(): Promise<string | undefined> {
 
 type CaptureBlock = { channels: Float32Array[]; startFrame: number }
 const WORKLET_LOAD_ERROR = 'Could not load the replay audio recorder. Restart the app and try again.'
+const MAX_OPENING_OUTPUT_RETRIES = 4
 
 export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
   const [bufferLengthSec, setBufferLengthSec] = useState(DEFAULT_BUFFER_SECONDS)
@@ -89,8 +90,8 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
   const actualDeviceIdRef = useRef<string | null>(null)
   const captureConfigRef = useRef(captureConfig)
   const usingSystemLoopbackRef = useRef(false)
-  const scheduleAutoRestartRef = useRef<(reason: string) => void>(() => {})
-  const startListeningRef = useRef<() => Promise<boolean>>(async () => false)
+  const scheduleAutoRestartRef = useRef<(reason: string, openingOutputRetries?: number) => void>(() => {})
+  const startListeningRef = useRef<(openingOutputRetries?: number) => Promise<boolean>>(async () => false)
   const teardownRef = useRef<() => void>(() => {})
 
   captureConfigRef.current = captureConfig
@@ -140,7 +141,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     setBufferedMs(bufferedMilliseconds(ring, replayWindowSeconds(bufferLengthSecRef.current)))
   }, [])
 
-  const scheduleAutoRestart = useCallback((reason: string) => {
+  const scheduleAutoRestart = useCallback((reason: string, openingOutputRetries = 0) => {
     if (restartTimerRef.current !== null || isStartingRef.current) return
     if (!shouldRestartCapture({
       isTestingMic: isTestingRef.current,
@@ -157,10 +158,13 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
 
     restartTimerRef.current = window.setTimeout(() => {
       restartTimerRef.current = null
-      void startListeningRef.current().then((started) => {
-        if (started) {
-          setError('Audio capture restarted.')
-          window.setTimeout(() => setError(null), 4000)
+      const start = startListeningRef.current(openingOutputRetries)
+      const token = startTokenRef.current
+      void start.then((started) => {
+        if (started && token === startTokenRef.current && restartTimerRef.current === null) {
+          const message = 'Audio capture restarted.'
+          setError(message)
+          window.setTimeout(() => setError((current) => current === message ? null : current), 4000)
         }
       })
     }, 1500)
@@ -220,9 +224,13 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     void Promise.resolve(context.resume()).catch(() => {})
   }, [])
 
-  const startListening = useCallback(async (): Promise<boolean> => {
+  const startCapture = useCallback(async (openingOutputRetries = 0): Promise<boolean> => {
     if (isTestingRef.current) return false
 
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current)
+      restartTimerRef.current = null
+    }
     const token = ++startTokenRef.current
     const config = captureConfigRef.current
     const isMicrophoneSource = config.source === 'microphone'
@@ -233,6 +241,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     setIsRequestingMic(true)
     teardownRef.current()
     const stillCurrent = () => token === startTokenRef.current && mountedRef.current
+    let restartAfterOpening = false
 
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -266,8 +275,27 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       }
       if (!stillCurrent()) return false
 
-      const defaultOutputGroupId = config.source === 'system' ? await readDefaultOutputGroupId() : undefined
-      if (!stillCurrent()) return false
+      let readClosingOutput: (() => Promise<void>) | undefined
+      if (config.source === 'system') {
+        const retryLimitReached = openingOutputRetries >= MAX_OPENING_OUTPUT_RETRIES
+        let defaultOutputGroupId: string | undefined
+        const checkDefaultOutput = async (closing = false) => {
+          const opening = isStartingRef.current
+          const groupId = await readDefaultOutputGroupId()
+          await baseline
+          if (!groupId || !stillCurrent() || graphRef.current !== graph) return
+          // Use the closing reading for future device events once the retry limit is reached.
+          if (!defaultOutputGroupId || (closing && retryLimitReached)) defaultOutputGroupId = groupId
+          if (groupId === defaultOutputGroupId || (opening && retryLimitReached)) return
+          if (isStartingRef.current) restartAfterOpening = true
+          else scheduleAutoRestartRef.current('default-output-changed', opening ? openingOutputRetries + 1 : 0)
+        }
+        graph.unsubscribeDeviceChanges = subscribeToAudioDeviceChanges(() => { void checkDefaultOutput() })
+        const baseline = readDefaultOutputGroupId().then((groupId) => { defaultOutputGroupId = groupId })
+        readClosingOutput = () => checkDefaultOutput(true)
+        await baseline
+        if (!stillCurrent()) return false
+      }
 
       let stream: MediaStream
       let label: string
@@ -289,12 +317,20 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       const track = stream.getAudioTracks()[0]
       if (!stillCurrent()) {
         stream.getTracks().forEach((entry) => entry.stop())
+        if (config.source === 'system' && !usingSystemLoopbackRef.current) void releaseSystemAudioCapture()
         return false
       }
+      streamRef.current = stream
+      if (readClosingOutput) {
+        // Also sample the default at the end of opening, even without a device event.
+        await readClosingOutput()
+        if (!stillCurrent()) return false
+      }
       if (!track || track.readyState !== 'live') {
-        stream.getTracks().forEach((entry) => entry.stop())
+        releaseStream()
         throw new DOMException('Audio track is not live.', 'NotReadableError')
       }
+      if (restartAfterOpening) return false
 
       const actualId = track.getSettings().deviceId ?? null
       if (isMicrophoneSource && !config.audioInputDeviceId && actualDeviceIdRef.current && actualId && actualDeviceIdRef.current !== actualId) {
@@ -310,7 +346,6 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
         scheduleAutoRestartRef.current('track-ended')
       })
 
-      streamRef.current = stream
       ringRef.current = null
       attachPcmCapture(graph, stream, isMicrophoneSource, stillCurrent)
       if (isMicrophoneSource && !config.audioInputDeviceId && actualId) {
@@ -326,18 +361,6 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
         requestedDeviceId: config.audioInputDeviceId,
         replayAudioSource: config.source,
       })
-      if (config.source === 'system') {
-        const checkDefaultOutput = async () => {
-          const currentGroupId = await readDefaultOutputGroupId()
-          if (!stillCurrent() || graphRef.current !== graph || streamRef.current !== stream) return
-          if (defaultOutputGroupId && currentGroupId && currentGroupId !== defaultOutputGroupId) {
-            scheduleAutoRestartRef.current('default-output-changed')
-          }
-        }
-        graph.unsubscribeDeviceChanges = subscribeToAudioDeviceChanges(checkDefaultOutput)
-        // Also check for a change between the first read and opening loopback.
-        void checkDefaultOutput()
-      }
       return true
     } catch (caught) {
       if (!stillCurrent()) return false
@@ -355,11 +378,15 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       if (token === startTokenRef.current) {
         setIsRequestingMic(false)
         isStartingRef.current = false
+        if (restartAfterOpening && streamRef.current && stillCurrent()) {
+          scheduleAutoRestartRef.current('default-output-changed', openingOutputRetries + 1)
+        }
       }
     }
-  }, [attachPcmCapture, publishLevels, stopGraph, stopLevelTimer])
+  }, [attachPcmCapture, publishLevels, releaseStream, stopGraph, stopLevelTimer])
 
-  startListeningRef.current = startListening
+  startListeningRef.current = startCapture
+  const startListening = useCallback(() => startCapture(), [startCapture])
 
   const testMicrophone = useCallback(async (): Promise<boolean> => {
     if (isTestingRef.current) return false
