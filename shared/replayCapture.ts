@@ -125,6 +125,18 @@ export function appendPcmBlock(ring: PcmRing, block: ArrayLike<number>[]): void 
   ring.totalFramesWritten += frames
 }
 
+export function appendPcmSilence(ring: PcmRing, missingFrames: number): void {
+  const frames = Math.min(missingFrames, ring.capacity)
+  const first = Math.min(frames, ring.capacity - ring.writeIndex)
+  for (const channel of ring.channels) {
+    channel.fill(0, ring.writeIndex, ring.writeIndex + first)
+    channel.fill(0, 0, frames - first)
+  }
+  ring.writeIndex = (ring.writeIndex + frames) % ring.capacity
+  ring.stored = Math.min(ring.capacity, ring.stored + frames)
+  ring.totalFramesWritten += frames
+}
+
 /** Copy without removing samples, so a mic test cannot erase the replay window. */
 export function copyRecentFrames(ring: PcmRing, durationSeconds: number): Float32Array[] {
   const requested = Math.max(1, Math.round(ring.sampleRate * durationSeconds))

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mock, test, type TestContext } from 'node:test'
+import { encodePcmWav, SILENT_MIC_TEST_MESSAGE } from '../../shared/replayCapture'
 import type { ReplayCaptureConfig } from './useReplayBuffer'
 
 type Effect = () => void | (() => void)
@@ -70,17 +71,24 @@ function fixture(t: TestContext, load = async () => {}) {
   const nodes: ReplayNode[] = []
   const addModule = t.mock.fn(async (_url: string) => load())
   const closeContext = t.mock.fn(async () => {})
+  const resumeContext = t.mock.fn(async () => {})
+  const playback = t.mock.fn()
   const graphNode = { connect() {}, disconnect() {} }
+  let deviceId = 'test-input'
 
-  function openTrack() {
+  function openTrack(selectedDevice: string) {
     return Object.assign(new EventTarget(), {
       label: 'Test input', readyState: 'live', enabled: true,
-      getSettings: () => ({ deviceId: 'test-input' }), stop: t.mock.fn(),
+      getSettings: () => ({ deviceId: selectedDevice }), stop: t.mock.fn(),
     })
   }
 
   class ReplayNode {
-    port = { onmessage: null as ((event: MessageEvent<Block>) => void) | null, close: t.mock.fn() }
+    port = {
+      onmessage: null as ((event: MessageEvent<Block>) => void) | null,
+      postMessage: t.mock.fn((_message: string) => {}),
+      close: t.mock.fn(),
+    }
     name: string
     options: AudioWorkletNodeOptions
     constructor(_context: AudioContext, name: string, options: AudioWorkletNodeOptions) {
@@ -92,14 +100,13 @@ function fixture(t: TestContext, load = async () => {}) {
     disconnect() {}
   }
 
+  const getUserMedia = t.mock.fn(async () => {
+    const track = openTrack(deviceId)
+    tracks.push(track)
+    return { getAudioTracks: () => [track], getTracks: () => [track] }
+  })
   const globals = {
-    navigator: { mediaDevices: {
-      async getUserMedia() {
-        const track = openTrack()
-        tracks.push(track)
-        return { getAudioTracks: () => [track], getTracks: () => [track] }
-      },
-    } },
+    navigator: { mediaDevices: { getUserMedia } },
     window: {
       location: { href: 'file:///C:/SlipUpClipz/resources/app.asar/dist/index.html' },
       setTimeout(action: () => void) { timers.add(action); return action },
@@ -112,10 +119,14 @@ function fixture(t: TestContext, load = async () => {}) {
       audioWorklet = { addModule }
       createMediaStreamSource() { return graphNode }
       createGain() { return { ...graphNode, gain: { value: 1 } } }
-      async resume() {}
+      resume = resumeContext
       close = closeContext
     },
     AudioWorkletNode: ReplayNode,
+    Audio: class {
+      onended: (() => void) | null = null
+      async play() { playback(); queueMicrotask(() => this.onended?.()) }
+    },
   }
   for (const [key, value] of Object.entries(globals)) {
     const original = Object.getOwnPropertyDescriptor(globalThis, key)
@@ -123,10 +134,13 @@ function fixture(t: TestContext, load = async () => {}) {
     t.after(() => original ? Object.defineProperty(globalThis, key, original) : Reflect.deleteProperty(globalThis, key))
   }
 
-  const render = (source: ReplayCaptureConfig['source'] = 'microphone') => hooks.render(() => useReplayBuffer({
-    source, audioInputDeviceId: 'test-input', virtualAudioInputDeviceId: 'test-input',
+  const render = (source: ReplayCaptureConfig['source'] = 'microphone', audioInputDeviceId: string | null = 'test-input') => hooks.render(() => useReplayBuffer({
+    source, audioInputDeviceId, virtualAudioInputDeviceId: 'test-input',
   }))
-  return { render, unmount: hooks.unmount, timers, tracks, nodes, addModule, closeContext }
+  return {
+    render, unmount: hooks.unmount, timers, tracks, nodes, addModule, closeContext, resumeContext, getUserMedia, playback,
+    setDevice: (id: string) => { deviceId = id },
+  }
 }
 
 test('Stop closes a pending worklet and only the newer Start can listen', async t => {
@@ -135,24 +149,26 @@ test('Stop closes a pending worklet and only the newer Start can listen', async 
   const initial = replay.render()
   await flush()
   assert.equal(replay.render().isRequestingMic, true)
+  assert.equal(replay.getUserMedia.mock.callCount(), 0)
   assert.deepEqual(replay.addModule.mock.calls[0].arguments, [
     'file:///C:/SlipUpClipz/resources/app.asar/dist/worklets/replay-capture-processor.js',
   ])
 
   initial.stopListening()
   assert.equal(replay.render().isRequestingMic, false)
-  assert.equal(replay.tracks[0].stop.mock.callCount(), 1)
   assert.equal(replay.closeContext.mock.callCount(), 1)
   const newer = initial.startListening()
   await flush()
   pending[0]()
   await flush()
   assert.equal(replay.nodes.length, 0)
+  assert.equal(replay.getUserMedia.mock.callCount(), 0)
   assert.equal(replay.render().isListening, false)
   assert.equal(replay.render().isRequestingMic, true)
 
   pending[1]()
   assert.equal(await newer, true)
+  assert.equal(replay.getUserMedia.mock.callCount(), 1)
   assert.equal(replay.render().isListening, true)
   assert.equal(replay.nodes[0].name, 'replay-capture-processor')
   assert.deepEqual(replay.nodes[0].options, {
@@ -176,10 +192,10 @@ test('changing source and unmounting discard both pending worklets', async t => 
 
   assert.equal(replay.nodes.length, 0)
   assert.equal(replay.closeContext.mock.callCount(), 2)
-  assert.deepEqual(replay.tracks.map(track => track.stop.mock.callCount()), [1, 1])
+  assert.equal(replay.getUserMedia.mock.callCount(), 0)
 })
 
-test('a rejected worklet load reports a recorder error and releases capture', async t => {
+test('a rejected worklet load reports a recorder error without opening a device', async t => {
   const replay = fixture(t, async () => { throw new Error('Module request failed') })
   replay.render()
   await flush()
@@ -188,7 +204,7 @@ test('a rejected worklet load reports a recorder error and releases capture', as
   assert.equal(state.isRequestingMic, false)
   assert.equal(state.isListening, false)
   assert.equal(replay.closeContext.mock.callCount(), 1)
-  assert.equal(replay.tracks[0].stop.mock.callCount(), 1)
+  assert.equal(replay.getUserMedia.mock.callCount(), 0)
 })
 
 test('an unanswered worklet load times out at ten seconds and a late load stays stopped', async t => {
@@ -203,10 +219,11 @@ test('an unanswered worklet load times out at ten seconds and a late load stays 
   await flush()
   assert.match(replay.render().error ?? '', /Could not load the replay audio recorder/)
   assert.equal(replay.closeContext.mock.callCount(), 1)
-  assert.equal(replay.tracks[0].stop.mock.callCount(), 1)
+  assert.equal(replay.getUserMedia.mock.callCount(), 0)
 
   finish()
   await flush()
+  assert.equal(replay.getUserMedia.mock.callCount(), 0)
   assert.equal(replay.nodes.length, 0)
   assert.equal(replay.render().isListening, false)
 })
@@ -229,6 +246,7 @@ test('late port and track events cannot affect replacement capture and Stop canc
   const right = new Float32Array(4096).fill(-0.5)
   const block = new MessageEvent('message', { data: { channels: [left, right], startFrame: 0 } })
   late(block)
+  assert.equal(port.postMessage.mock.callCount(), 0)
   assert.equal(await state.clipBuffer(), null)
   replay.nodes[1].port.onmessage!(block)
   assert.equal((await state.clipBuffer())?.durationMs, 85)
@@ -238,4 +256,83 @@ test('late port and track events cannot affect replacement capture and Stop canc
   assert.equal(replay.timers.size, 1)
   state.stopListening()
   assert.equal(replay.timers.size, 0)
+})
+
+test('the first device request sees a default change during module load', async t => {
+  let finish!: () => void
+  const replay = fixture(t, () => new Promise<void>(resolve => { finish = resolve }))
+  replay.render('microphone', null)
+  await flush()
+  replay.setDevice('new-default')
+  assert.equal(replay.getUserMedia.mock.callCount(), 0)
+  finish()
+  await flush()
+  assert.equal(replay.render('microphone', null).isListening, true)
+  assert.equal(replay.tracks[0].getSettings().deviceId, 'new-default')
+})
+
+test('a failed device request closes the context created for its worklet', async t => {
+  const replay = fixture(t)
+  replay.getUserMedia.mock.mockImplementation(async () => { throw new Error('Device unavailable') })
+  replay.render('virtual')
+  await flush()
+  const state = replay.render('virtual')
+  assert.equal(state.error, 'Device unavailable')
+  assert.equal(state.isListening, false)
+  assert.equal(replay.addModule.mock.callCount(), 1)
+  assert.equal(replay.closeContext.mock.callCount(), 1)
+})
+
+test('a track ending in the first microtask after attachment queues a restart', async t => {
+  const replay = fixture(t)
+  replay.resumeContext.mock.mockImplementationOnce(async () => {
+    queueMicrotask(() => replay.tracks[0].dispatchEvent(new Event('ended')))
+  })
+  replay.render()
+  await flush()
+  assert.equal(replay.timers.size, 1)
+  assert.equal(replay.render().isListening, false)
+})
+
+test('replay acknowledges early blocks and preserves a 48,000-frame gap in the WAV', async t => {
+  const replay = fixture(t)
+  const state = replay.render('virtual')
+  await flush()
+  const { port } = replay.nodes[0]
+  const first = new Float32Array(128).fill(0.25)
+  const last = new Float32Array(128).fill(-0.25)
+  for (const [startFrame, samples] of [[1_000, first], [1_127, last], [49_128, last]] as const) {
+    port.onmessage!(new MessageEvent('message', { data: { channels: [samples], startFrame } }))
+  }
+  assert.deepEqual(port.postMessage.mock.calls.map(call => call.arguments), [['ack'], ['ack'], ['ack']])
+  const clip = await state.clipBuffer()
+  assert(clip)
+  const expected = new Float32Array(first.length + 48_000 + last.length)
+  expected.set(first)
+  expected.set(last, first.length + 48_000)
+  assert.equal(clip.durationMs, 1_005)
+  assert.deepEqual(new Uint8Array(await clip.blob.arrayBuffer()), encodePcmWav([expected], 48_000))
+})
+
+test('only successful microphone tests below 0.02 show the quiet warning', async t => {
+  const replay = fixture(t)
+  const state = replay.render()
+  await flush()
+  const normal = 'Microphone test passed. You should have heard your recording.'
+  for (const [index, [peak, message]] of ([
+    [0.01, 'Microphone test passed, but your microphone is very quiet. Raise its input level in Windows Sound settings.'],
+    [0.02, normal],
+    [0.1, normal],
+    [0, SILENT_MIC_TEST_MESSAGE],
+  ] as const).entries()) {
+    const result = state.testMicrophone()
+    const channels = [new Float32Array(4096).fill(peak)]
+    replay.nodes[0].port.onmessage!(new MessageEvent('message', { data: { channels, startFrame: index * 4096 } }))
+    const [finish] = replay.timers
+    assert(replay.timers.delete(finish))
+    finish()
+    assert.equal(await result, peak > 0)
+    assert.equal(replay.render().micTestMessage, message)
+  }
+  assert.equal(replay.playback.mock.callCount(), 3)
 })

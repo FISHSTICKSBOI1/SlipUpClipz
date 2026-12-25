@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { bindHearMyselfToDevice } from '../lib/soundboardAudio'
 import {
   appendPcmBlock,
+  appendPcmSilence,
   bufferedMilliseconds,
   canCaptureClip,
   classifyMicTest,
@@ -155,23 +156,10 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
 
   scheduleAutoRestartRef.current = scheduleAutoRestart
 
-  const attachPcmCapture = useCallback(async (
-    stream: MediaStream, track: MediaStreamTrack, isMicrophoneSource: boolean, stillCurrent: () => boolean,
+  const attachPcmCapture = useCallback((
+    graph: CaptureGraph, stream: MediaStream, isMicrophoneSource: boolean, stillCurrent: () => boolean,
   ) => {
-    const context = new AudioContext()
-    const graph: CaptureGraph = { context }
-    graphRef.current = graph
-    try {
-      const url = new URL('worklets/replay-capture-processor.js', window.location.href)
-      await withinAudioLimit(context.audioWorklet.addModule(url.href))
-    } catch (error) {
-      if (!stillCurrent() || graphRef.current !== graph) return false
-      logClipPipelineError('buffer:workletLoadFailed', error)
-      throw new Error(WORKLET_LOAD_ERROR, { cause: error })
-    }
-    if (!stillCurrent() || graphRef.current !== graph) return false
-    if (track.readyState !== 'live') throw new DOMException('Audio track is not live.', 'NotReadableError')
-
+    const { context } = graph
     const source = context.createMediaStreamSource(stream)
     const mute = context.createGain()
     mute.gain.value = 0
@@ -189,15 +177,20 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       try { mute.disconnect() } catch { /* already disconnected */ }
     }
 
-    processor.port.onmessage = ({ data: { channels } }: MessageEvent<CaptureBlock>) => {
+    let nextFrame: number | undefined
+    processor.port.onmessage = ({ data: { channels, startFrame } }: MessageEvent<CaptureBlock>) => {
       if (graphRef.current !== graph || !stillCurrent()) return
+      processor.port.postMessage('ack')
+      if (nextFrame !== undefined && startFrame < nextFrame) return
       const channelCount = channels.length
       let ring = ringRef.current
       if (!ring || ring.channelCount !== channelCount || ring.sampleRate !== context.sampleRate) {
         ring = createPcmRing(context.sampleRate, channelCount)
         ringRef.current = ring
       }
+      if (nextFrame !== undefined && startFrame > nextFrame) appendPcmSilence(ring, startFrame - nextFrame)
       appendPcmBlock(ring, channels)
+      nextFrame = startFrame + channels[0].length
       const peak = peakOfSamples(channels[0])
       setMicLevelPercent(Math.round(Math.min(1, peak * 8) * 100))
     }
@@ -207,7 +200,6 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     mute.connect(context.destination)
     capturingRef.current = true
     void Promise.resolve(context.resume()).catch(() => {})
-    return true
   }, [])
 
   const startListening = useCallback(async (): Promise<boolean> => {
@@ -239,6 +231,21 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
         }
       }
 
+      if (!stillCurrent()) return false
+
+      const context = new AudioContext()
+      const graph: CaptureGraph = { context }
+      graphRef.current = graph
+      try {
+        const url = new URL('worklets/replay-capture-processor.js', window.location.href)
+        await withinAudioLimit(context.audioWorklet.addModule(url.href))
+      } catch (error) {
+        if (!stillCurrent()) return false
+        logClipPipelineError('buffer:workletLoadFailed', error)
+        stopGraph()
+        setError(WORKLET_LOAD_ERROR)
+        return false
+      }
       if (!stillCurrent()) return false
 
       let stream: MediaStream
@@ -284,7 +291,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
 
       streamRef.current = stream
       ringRef.current = null
-      if (!await attachPcmCapture(stream, track, isMicrophoneSource, stillCurrent) || !stillCurrent()) return false
+      attachPcmCapture(graph, stream, isMicrophoneSource, stillCurrent)
       if (isMicrophoneSource && !config.audioInputDeviceId && actualId) {
         void bindHearMyselfToDevice(actualId)
       }
@@ -301,6 +308,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       return true
     } catch (caught) {
       if (!stillCurrent()) return false
+      stopGraph()
       if (usingSystemLoopbackRef.current) {
         usingSystemLoopbackRef.current = false
         await releaseSystemAudioCapture()
@@ -316,7 +324,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
         isStartingRef.current = false
       }
     }
-  }, [attachPcmCapture, publishLevels, stopLevelTimer])
+  }, [attachPcmCapture, publishLevels, stopGraph, stopLevelTimer])
 
   startListeningRef.current = startListening
 
@@ -352,9 +360,10 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       const samples = channels[0] ?? new Float32Array()
       const wav = samples.length > 0 && ring ? encodePcmWav(channels, ring.sampleRate) : new Uint8Array()
       const validation = samples.length > 0 ? validateWavRecording(wav) : null
+      const peak = peakOfSamples(samples)
       const classification = classifyMicTest({
         frameCount: samples.length,
-        peak: peakOfSamples(samples),
+        peak,
         decodeError: validation && !validation.ok ? validation.error : null,
       })
 
@@ -374,7 +383,9 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       const blob = wavBlob(wav)
       await playBlobAudio(blob, micTestPlaybackBudget(validation?.ok ? validation.durationMs : MIC_TEST_SECONDS * 1000))
       if (mountedRef.current) {
-        setMicTestMessage('Microphone test passed. You should have heard your recording.')
+        setMicTestMessage(peak < Math.fround(0.02)
+          ? 'Microphone test passed, but your microphone is very quiet. Raise its input level in Windows Sound settings.'
+          : 'Microphone test passed. You should have heard your recording.')
       }
       return true
     } catch (caught) {
