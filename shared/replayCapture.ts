@@ -263,17 +263,15 @@ export function normalizeAudioInputDeviceId(value: unknown): string | null {
 export type MicrophoneConstraints = {
   echoCancellation: false
   noiseSuppression: false
-  autoGainControl: boolean
+  autoGainControl: false
   deviceId?: { exact: string }
 }
 
 export function microphoneTrackConstraints(
   deviceId: string | null,
-  processing: 'replay' | 'monitor',
+  _processing: 'replay' | 'monitor',
 ): MicrophoneConstraints {
-  const processingConstraints: MicrophoneConstraints = processing === 'replay'
-    ? { echoCancellation: false, noiseSuppression: false, autoGainControl: true }
-    : { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+  const processingConstraints: MicrophoneConstraints = { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
   const selected = normalizeAudioInputDeviceId(deviceId)
   if (!selected) return processingConstraints
   return { ...processingConstraints, deviceId: { exact: selected } }

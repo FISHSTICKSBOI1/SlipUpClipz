@@ -122,13 +122,13 @@ describe('microphone selection', () => {
     assert.equal(normalizeAudioInputDeviceId(' mic-external '), 'mic-external')
   })
 
-  it('asks both capture paths for the same exact device', () => {
+  it('asks both capture paths for the same exact device with processing disabled', () => {
     const replay = microphoneTrackConstraints('mic-external', 'replay')
     const monitor = microphoneTrackConstraints('mic-external', 'monitor')
-    assert.deepEqual(replay.deviceId, { exact: 'mic-external' })
-    assert.deepEqual(monitor.deviceId, { exact: 'mic-external' })
-    assert.equal(replay.autoGainControl, true)
-    assert.equal(monitor.autoGainControl, false)
+    assert.deepEqual(replay, {
+      deviceId: { exact: 'mic-external' }, echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+    })
+    assert.deepEqual(monitor, replay)
     assert.equal('deviceId' in microphoneTrackConstraints(null, 'replay'), false)
   })
 

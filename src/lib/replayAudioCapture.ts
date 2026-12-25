@@ -112,7 +112,7 @@ export async function acquireSystemAudioStream(): Promise<{
   try {
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: true,
-      audio: true,
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
     })
 
     stripVideoTracks(stream)

@@ -17,6 +17,7 @@ import {
   type PcmRing,
 } from '@shared/replayCapture'
 import { playBlobAudio } from '../lib/microphoneMonitor'
+import { withinAudioLimit } from '../lib/audioDevices'
 import {
   acquireMicrophoneStream,
   acquireReplayCaptureStream,
@@ -43,10 +44,11 @@ function wavBlob(wav: Uint8Array): Blob {
 
 type CaptureGraph = {
   context: AudioContext
-  source: MediaStreamAudioSourceNode
-  processor: ScriptProcessorNode
-  mute: GainNode
+  disconnect?: () => void
 }
+
+type CaptureBlock = { channels: Float32Array[]; startFrame: number }
+const WORKLET_LOAD_ERROR = 'Could not load the replay audio recorder. Restart the app and try again.'
 
 export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
   const [bufferLengthSec, setBufferLengthSec] = useState(DEFAULT_BUFFER_SECONDS)
@@ -87,11 +89,8 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     graphRef.current = null
     capturingRef.current = false
     if (!graph) return
-    graph.processor.onaudioprocess = null
-    try { graph.source.disconnect() } catch { /* already disconnected */ }
-    try { graph.processor.disconnect() } catch { /* already disconnected */ }
-    try { graph.mute.disconnect() } catch { /* already disconnected */ }
-    void graph.context.close()
+    graph.disconnect?.()
+    void Promise.resolve(graph.context.close()).catch(() => {})
   }, [])
 
   const releaseStream = useCallback(() => {
@@ -156,39 +155,59 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
 
   scheduleAutoRestartRef.current = scheduleAutoRestart
 
-  const attachPcmCapture = useCallback((stream: MediaStream) => {
+  const attachPcmCapture = useCallback(async (
+    stream: MediaStream, track: MediaStreamTrack, isMicrophoneSource: boolean, stillCurrent: () => boolean,
+  ) => {
     const context = new AudioContext()
+    const graph: CaptureGraph = { context }
+    graphRef.current = graph
+    try {
+      const url = new URL('worklets/replay-capture-processor.js', window.location.href)
+      await withinAudioLimit(context.audioWorklet.addModule(url.href))
+    } catch (error) {
+      if (!stillCurrent() || graphRef.current !== graph) return false
+      logClipPipelineError('buffer:workletLoadFailed', error)
+      throw new Error(WORKLET_LOAD_ERROR, { cause: error })
+    }
+    if (!stillCurrent() || graphRef.current !== graph) return false
+    if (track.readyState !== 'live') throw new DOMException('Audio track is not live.', 'NotReadableError')
+
     const source = context.createMediaStreamSource(stream)
-    const trackChannels = stream.getAudioTracks()[0]?.getSettings().channelCount ?? 1
-    const channelCount = Math.max(1, Math.min(2, trackChannels || 1))
-    const processor = context.createScriptProcessor(4096, channelCount, channelCount)
     const mute = context.createGain()
     mute.gain.value = 0
-    source.connect(processor)
-    processor.connect(mute)
-    mute.connect(context.destination)
+    const processor = new AudioWorkletNode(context, 'replay-capture-processor', {
+      channelCount: isMicrophoneSource ? 1 : 2,
+      channelCountMode: isMicrophoneSource ? 'explicit' : 'clamped-max',
+      channelInterpretation: isMicrophoneSource ? 'speakers' : 'discrete',
+      outputChannelCount: [1],
+    })
+    graph.disconnect = () => {
+      processor.port.onmessage = null
+      processor.port.close()
+      try { source.disconnect() } catch { /* already disconnected */ }
+      try { processor.disconnect() } catch { /* already disconnected */ }
+      try { mute.disconnect() } catch { /* already disconnected */ }
+    }
 
-    processor.onaudioprocess = (event) => {
-      if (!capturingRef.current) return
-      const input = event.inputBuffer
-      const channelCount = Math.max(1, input.numberOfChannels)
+    processor.port.onmessage = ({ data: { channels } }: MessageEvent<CaptureBlock>) => {
+      if (graphRef.current !== graph || !stillCurrent()) return
+      const channelCount = channels.length
       let ring = ringRef.current
       if (!ring || ring.channelCount !== channelCount || ring.sampleRate !== context.sampleRate) {
         ring = createPcmRing(context.sampleRate, channelCount)
         ringRef.current = ring
       }
-      const block: Float32Array[] = []
-      for (let channel = 0; channel < channelCount; channel += 1) {
-        block.push(input.getChannelData(channel))
-      }
-      appendPcmBlock(ring, block)
-      const peak = peakOfSamples(block[0] ?? [])
+      appendPcmBlock(ring, channels)
+      const peak = peakOfSamples(channels[0])
       setMicLevelPercent(Math.round(Math.min(1, peak * 8) * 100))
     }
 
-    graphRef.current = { context, source, processor, mute }
+    source.connect(processor)
+    processor.connect(mute)
+    mute.connect(context.destination)
     capturingRef.current = true
-    void context.resume()
+    void Promise.resolve(context.resume()).catch(() => {})
+    return true
   }, [])
 
   const startListening = useCallback(async (): Promise<boolean> => {
@@ -258,13 +277,14 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       if (isMicrophoneSource) actualDeviceIdRef.current = actualId
 
       track.addEventListener('ended', () => {
+        if (streamRef.current !== stream) return
         logClipPipeline('buffer:trackEnded', {})
         scheduleAutoRestartRef.current('track-ended')
       })
 
       streamRef.current = stream
       ringRef.current = null
-      attachPcmCapture(stream)
+      if (!await attachPcmCapture(stream, track, isMicrophoneSource, stillCurrent) || !stillCurrent()) return false
       if (isMicrophoneSource && !config.audioInputDeviceId && actualId) {
         void bindHearMyselfToDevice(actualId)
       }
@@ -284,6 +304,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       if (usingSystemLoopbackRef.current) {
         usingSystemLoopbackRef.current = false
         await releaseSystemAudioCapture()
+        if (!stillCurrent()) return false
       }
       logClipPipelineError('buffer:captureFailed', caught, { replayAudioSource: config.source })
       setError(getMicrophoneErrorMessage(caught))
@@ -416,6 +437,17 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     }
   }, [])
 
+  const stopListening = useCallback(() => {
+    startTokenRef.current += 1
+    isStartingRef.current = false
+    if (restartTimerRef.current !== null) {
+      window.clearTimeout(restartTimerRef.current)
+      restartTimerRef.current = null
+    }
+    setIsRequestingMic(false)
+    teardownRef.current()
+  }, [])
+
   useEffect(() => {
     mountedRef.current = true
     void startListeningRef.current()
@@ -472,7 +504,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     clipBuffer,
     resetError,
     startListening,
-    stopListening: teardownRecording,
+    stopListening,
     replayAudioSource: captureConfig.source,
   }
 }

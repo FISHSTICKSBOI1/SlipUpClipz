@@ -67,6 +67,27 @@ async function microphonePermission(): Promise<'granted' | 'denied' | 'prompt' |
   }
 }
 
+const AUDIO_LIMIT_MS = 10_000
+
+export class AudioDeviceTimeoutError extends Error {
+  constructor() {
+    super('Windows did not answer the audio device request in time. Reconnect the device and try again.')
+  }
+}
+
+export function withinAudioLimit<T>(work: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new AudioDeviceTimeoutError()), AUDIO_LIMIT_MS)
+    work.then((value) => {
+      clearTimeout(timer)
+      resolve(value)
+    }, (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+  })
+}
+
 let permissionRequest: Promise<void> | null = null
 
 async function ensureDevicePermission(): Promise<void> {
