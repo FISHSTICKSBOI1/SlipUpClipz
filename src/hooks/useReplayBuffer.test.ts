@@ -76,6 +76,7 @@ function fixture(t: TestContext, load = async () => {}) {
   const playback = t.mock.fn()
   const graphNode = { connect() {}, disconnect() {} }
   let deviceId = 'test-input'
+  let outputGroupId = 'headphones'
 
   function openTrack(selectedDevice: string) {
     return Object.assign(new EventTarget(), {
@@ -107,10 +108,27 @@ function fixture(t: TestContext, load = async () => {}) {
     tracks.push(track)
     return { getAudioTracks: () => [track], getTracks: () => [track] }
   })
+  const finishDisplayOpen = t.mock.fn(async () => {})
+  const getDisplayMedia = t.mock.fn(async () => {
+    const track = openTrack(outputGroupId)
+    tracks.push(track)
+    await finishDisplayOpen()
+    return { getAudioTracks: () => [track], getTracks: () => [track], getVideoTracks: () => [] }
+  })
+  const enumerateDevices = t.mock.fn(async () => [
+    { kind: 'audioinput', deviceId: 'default', groupId: deviceId, label: 'Default input' },
+    { kind: 'audiooutput', deviceId: 'default', groupId: outputGroupId, label: 'Default' },
+  ])
+  const mediaDevices = Object.assign(new EventTarget(), { getUserMedia, getDisplayMedia, enumerateDevices })
   const globals = {
-    navigator: { mediaDevices: { getUserMedia } },
+    navigator: { mediaDevices },
     window: {
       location: { href: 'file:///C:/SlipUpClipz/resources/app.asar/dist/index.html' },
+      electronAPI: { isElectron: true, systemAudio: {
+        getCapabilities: async () => ({ loopbackSupported: true, platform: 'win32' }),
+        enableLoopback: async () => {},
+        disableLoopback: async () => {},
+      } },
       setTimeout(action: () => void, delay: number) { timers.set(action, delay); return action },
       clearTimeout(action: () => void) { timers.delete(action) },
       setInterval(action: () => void, delay: number) { intervals.set(action, delay); return action },
@@ -141,6 +159,16 @@ function fixture(t: TestContext, load = async () => {}) {
   }))
   return {
     render, unmount: hooks.unmount, timers, tracks, nodes, addModule, closeContext, resumeContext, getUserMedia, playback,
+    getDisplayMedia, enumerateDevices, finishDisplayOpen,
+    deviceChange: () => mediaDevices.dispatchEvent(new Event('devicechange')),
+    setOutput: (groupId: string) => { outputGroupId = groupId },
+    async runRestart() {
+      const [[restart, delay]] = timers
+      assert.equal(delay, 1500)
+      timers.delete(restart)
+      restart()
+      await flush()
+    },
     tickWatchdog() {
       const watchdog = [...intervals].find(([, delay]) => delay === 3000)
       assert(watchdog)
@@ -423,4 +451,178 @@ test('stalled frames and processor errors do not interrupt a microphone test', a
   await testing
   replay.tickWatchdog()
   assert.deepEqual([...replay.timers.values()], [1500])
+})
+
+test('only the devicechange reporting a new default output restarts system capture', async t => {
+  const replay = fixture(t)
+  replay.render('system')
+  await flush()
+
+  replay.deviceChange()
+  await flush()
+  assert.equal(replay.timers.size, 0)
+  assert.equal(replay.render('system').isListening, true)
+
+  replay.setOutput('speakers')
+  replay.deviceChange()
+  await flush()
+  assert.deepEqual([...replay.timers.values()], [1500])
+  assert.equal(replay.tracks[0].stop.mock.callCount(), 1)
+
+  await replay.runRestart()
+  replay.deviceChange()
+  await flush()
+  assert.equal(replay.getDisplayMedia.mock.callCount(), 2)
+  assert.equal(replay.tracks[1].getSettings().deviceId, 'speakers')
+  assert.equal(replay.render('system').isListening, true)
+  assert.deepEqual([...replay.timers.values()], [4000])
+})
+
+test('unrelated device changes leave system capture running', async t => {
+  const replay = fixture(t)
+  replay.render('system')
+  await flush()
+  replay.setDevice('other-input')
+  replay.deviceChange()
+  await flush()
+  assert.equal(replay.render('system').isListening, true)
+  assert.equal(replay.timers.size, 0)
+})
+
+test('an empty or missing default output group leaves system capture running', async t => {
+  const replay = fixture(t)
+  replay.render('system')
+  await flush()
+  replay.setOutput('')
+  replay.deviceChange()
+  replay.enumerateDevices.mock.mockImplementationOnce(async () => [])
+  replay.deviceChange()
+  await flush()
+  assert.equal(replay.render('system').isListening, true)
+  assert.equal(replay.timers.size, 0)
+})
+
+test('a default output change while opening loopback is caught without a later event', async t => {
+  const replay = fixture(t)
+  let finish!: () => void
+  replay.finishDisplayOpen.mock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve }))
+  replay.render('system')
+  await flush()
+  assert.equal(replay.tracks[0].getSettings().deviceId, 'headphones')
+  replay.setOutput('speakers')
+  replay.deviceChange()
+  finish()
+  await flush()
+  assert.deepEqual([...replay.timers.values()], [1500])
+})
+
+test('unplug and replug during the restart delay opens one capture on the current default', async t => {
+  const replay = fixture(t)
+  replay.render('system')
+  await flush()
+  replay.setOutput('speakers')
+  replay.deviceChange()
+  await flush()
+  assert.deepEqual([...replay.timers.values()], [1500])
+
+  const checks = replay.enumerateDevices.mock.callCount()
+  replay.setOutput('headphones')
+  replay.deviceChange()
+  await flush()
+  assert.equal(replay.enumerateDevices.mock.callCount(), checks)
+  await replay.runRestart()
+  replay.deviceChange()
+  await flush()
+  assert.equal(replay.getDisplayMedia.mock.callCount(), 2)
+  assert.equal(replay.tracks[1].getSettings().deviceId, 'headphones')
+  assert.equal(replay.tracks[1].stop.mock.callCount(), 0)
+  assert.equal(replay.render('system').isListening, true)
+  assert.deepEqual([...replay.timers.values()], [4000])
+})
+
+test('Stop during a default output check removes the listener and discards the answer', async t => {
+  const replay = fixture(t)
+  const state = replay.render('system')
+  await flush()
+  replay.setOutput('speakers')
+  const devices = await replay.enumerateDevices()
+  let finish!: (value: typeof devices) => void
+  replay.enumerateDevices.mock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  replay.deviceChange()
+  state.stopListening()
+  finish(devices)
+  await flush()
+
+  const checks = replay.enumerateDevices.mock.callCount()
+  replay.deviceChange()
+  assert.equal(replay.enumerateDevices.mock.callCount(), checks)
+  assert.equal(replay.render('system').isListening, false)
+  assert.equal(replay.timers.size, 0)
+  assert.equal(replay.getDisplayMedia.mock.callCount(), 1)
+})
+
+test('a late default output answer cannot restart a replacement system stream', async t => {
+  const replay = fixture(t)
+  const state = replay.render('system')
+  await flush()
+  const devices = await replay.enumerateDevices()
+  let finish!: (value: typeof devices) => void
+  replay.enumerateDevices.mock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  replay.deviceChange()
+
+  replay.setOutput('speakers')
+  assert.equal(await state.startListening(), true)
+  finish(devices)
+  await flush()
+  assert.equal(replay.render('system').isListening, true)
+  assert.equal(replay.tracks[1].stop.mock.callCount(), 0)
+  assert.equal(replay.timers.size, 0)
+})
+
+test('an unanswered default output check times out without restarting', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const replay = fixture(t)
+  replay.render('system')
+  await flush()
+  replay.setOutput('speakers')
+  const devices = await replay.enumerateDevices()
+  let finish!: (value: typeof devices) => void
+  replay.enumerateDevices.mock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  replay.deviceChange()
+
+  t.mock.timers.tick(10_000)
+  await flush()
+  finish(devices)
+  await flush()
+  assert.equal(replay.render('system').isListening, true)
+  assert.equal(replay.timers.size, 0)
+})
+
+test('microphone capture ignores default output changes', async t => {
+  const replay = fixture(t)
+  replay.render()
+  await flush()
+  replay.setOutput('speakers')
+  replay.deviceChange()
+  await flush()
+  assert.equal(replay.render().isListening, true)
+  assert.equal(replay.enumerateDevices.mock.callCount(), 0)
+  assert.equal(replay.timers.size, 0)
+})
+
+test('a default output change does not interrupt a microphone test', async t => {
+  const replay = fixture(t)
+  const state = replay.render('system')
+  await flush()
+  const testing = state.testMicrophone()
+  replay.setOutput('speakers')
+  replay.deviceChange()
+  await flush()
+  assert.equal(replay.render('system').isListening, true)
+  const [[finish, delay]] = replay.timers
+  assert.equal(delay, 5000)
+  replay.timers.delete(finish)
+  finish()
+  await testing
+  assert.equal(replay.timers.size, 0)
 })

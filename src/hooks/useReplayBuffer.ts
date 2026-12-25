@@ -18,7 +18,7 @@ import {
   type PcmRing,
 } from '@shared/replayCapture'
 import { playBlobAudio } from '../lib/microphoneMonitor'
-import { withinAudioLimit } from '../lib/audioDevices'
+import { subscribeToAudioDeviceChanges, withinAudioLimit } from '../lib/audioDevices'
 import {
   acquireMicrophoneStream,
   acquireReplayCaptureStream,
@@ -46,6 +46,17 @@ function wavBlob(wav: Uint8Array): Blob {
 type CaptureGraph = {
   context: AudioContext
   disconnect?: () => void
+  unsubscribeDeviceChanges?: () => void
+}
+
+async function readDefaultOutputGroupId(): Promise<string | undefined> {
+  try {
+    const devices = await withinAudioLimit(navigator.mediaDevices.enumerateDevices())
+    return devices.find((device) => device.kind === 'audiooutput' && device.deviceId === 'default')?.groupId
+  } catch {
+    // Capture can still run if Windows does not expose the default output.
+    return undefined
+  }
 }
 
 type CaptureBlock = { channels: Float32Array[]; startFrame: number }
@@ -90,6 +101,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     graphRef.current = null
     capturingRef.current = false
     if (!graph) return
+    graph.unsubscribeDeviceChanges?.()
     graph.disconnect?.()
     void Promise.resolve(graph.context.close()).catch(() => {})
   }, [])
@@ -254,6 +266,9 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       }
       if (!stillCurrent()) return false
 
+      const defaultOutputGroupId = config.source === 'system' ? await readDefaultOutputGroupId() : undefined
+      if (!stillCurrent()) return false
+
       let stream: MediaStream
       let label: string
       if (config.source === 'system') {
@@ -311,6 +326,18 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
         requestedDeviceId: config.audioInputDeviceId,
         replayAudioSource: config.source,
       })
+      if (config.source === 'system') {
+        const checkDefaultOutput = async () => {
+          const currentGroupId = await readDefaultOutputGroupId()
+          if (!stillCurrent() || graphRef.current !== graph || streamRef.current !== stream) return
+          if (defaultOutputGroupId && currentGroupId && currentGroupId !== defaultOutputGroupId) {
+            scheduleAutoRestartRef.current('default-output-changed')
+          }
+        }
+        graph.unsubscribeDeviceChanges = subscribeToAudioDeviceChanges(checkDefaultOutput)
+        // Also check for a change between the first read and opening loopback.
+        void checkDefaultOutput()
+      }
       return true
     } catch (caught) {
       if (!stillCurrent()) return false
