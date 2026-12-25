@@ -66,7 +66,8 @@ const flush = () => new Promise<void>(resolve => setImmediate(resolve))
 function fixture(t: TestContext, load = async () => {}) {
   const hooks = runner = hookRunner()
   t.after(hooks.unmount)
-  const timers = new Set<() => void>()
+  const timers = new Map<() => void, number>()
+  const intervals = new Map<() => void, number>()
   const tracks: ReturnType<typeof openTrack>[] = []
   const nodes: ReplayNode[] = []
   const addModule = t.mock.fn(async (_url: string) => load())
@@ -84,6 +85,7 @@ function fixture(t: TestContext, load = async () => {}) {
   }
 
   class ReplayNode {
+    onprocessorerror: ((event: Event) => void) | null = null
     port = {
       onmessage: null as ((event: MessageEvent<Block>) => void) | null,
       postMessage: t.mock.fn((_message: string) => {}),
@@ -109,10 +111,10 @@ function fixture(t: TestContext, load = async () => {}) {
     navigator: { mediaDevices: { getUserMedia } },
     window: {
       location: { href: 'file:///C:/SlipUpClipz/resources/app.asar/dist/index.html' },
-      setTimeout(action: () => void) { timers.add(action); return action },
+      setTimeout(action: () => void, delay: number) { timers.set(action, delay); return action },
       clearTimeout(action: () => void) { timers.delete(action) },
-      setInterval() { return 1 },
-      clearInterval() {},
+      setInterval(action: () => void, delay: number) { intervals.set(action, delay); return action },
+      clearInterval(action: () => void) { intervals.delete(action) },
     },
     AudioContext: class {
       sampleRate = 48_000
@@ -139,6 +141,11 @@ function fixture(t: TestContext, load = async () => {}) {
   }))
   return {
     render, unmount: hooks.unmount, timers, tracks, nodes, addModule, closeContext, resumeContext, getUserMedia, playback,
+    tickWatchdog() {
+      const watchdog = [...intervals].find(([, delay]) => delay === 3000)
+      assert(watchdog)
+      watchdog[0]()
+    },
     setDevice: (id: string) => { deviceId = id },
   }
 }
@@ -328,11 +335,92 @@ test('only successful microphone tests below 0.02 show the quiet warning', async
     const result = state.testMicrophone()
     const channels = [new Float32Array(4096).fill(peak)]
     replay.nodes[0].port.onmessage!(new MessageEvent('message', { data: { channels, startFrame: index * 4096 } }))
-    const [finish] = replay.timers
+    const [finish] = replay.timers.keys()
     assert(replay.timers.delete(finish))
     finish()
     assert.equal(await result, peak > 0)
     assert.equal(replay.render().micTestMessage, message)
   }
   assert.equal(replay.playback.mock.callCount(), 3)
+})
+
+test('the watchdog distinguishes silent blocks from a stall and clears stale audio before retrying', async t => {
+  const replay = fixture(t)
+  replay.render('virtual')
+  await flush()
+  const state = replay.render('virtual')
+  const { port } = replay.nodes[0]
+  for (const startFrame of [0, 4096]) {
+    port.onmessage!(new MessageEvent('message', { data: { channels: [new Float32Array(4096)], startFrame } }))
+    replay.tickWatchdog()
+    replay.tickWatchdog()
+    assert.equal(replay.timers.size, 0)
+  }
+  assert(await state.clipBuffer())
+  replay.tickWatchdog()
+  assert.equal(replay.render('virtual').isListening, false)
+  assert.equal(await state.clipBuffer(), null)
+  assert.equal(replay.getUserMedia.mock.callCount(), 1)
+
+  replay.getUserMedia.mock.mockImplementation(async () => { throw new Error('Device unavailable') })
+  const [[restart, delay]] = replay.timers
+  assert.equal(delay, 1500)
+  replay.timers.delete(restart)
+  restart()
+  await flush()
+  assert.equal(replay.getUserMedia.mock.callCount(), 2)
+  assert.equal(replay.render('virtual').error, 'Device unavailable')
+  assert.equal(replay.timers.size, 0)
+})
+
+test('a current processor error tears down capture and queues one restart that Stop cancels', async t => {
+  const replay = fixture(t)
+  const state = replay.render()
+  await flush()
+  const node = replay.nodes[0]
+  assert(node.onprocessorerror)
+  const fail = node.onprocessorerror
+  fail(new Event('processorerror'))
+  fail(new Event('processorerror'))
+  assert.equal(node.onprocessorerror, null)
+  assert.equal(replay.render().isListening, false)
+  assert.equal(replay.closeContext.mock.callCount(), 1)
+  assert.deepEqual([...replay.timers.values()], [1500])
+
+  state.stopListening()
+  fail(new Event('processorerror'))
+  assert.equal(replay.timers.size, 0)
+  assert.equal(replay.getUserMedia.mock.callCount(), 1)
+})
+
+test('a late processor error cannot restart a replacement graph', async t => {
+  const replay = fixture(t)
+  const state = replay.render()
+  await flush()
+  const fail = replay.nodes[0].onprocessorerror
+  assert(fail)
+  assert.equal(await state.startListening(), true)
+  fail(new Event('processorerror'))
+  assert.equal(replay.render().isListening, true)
+  assert.equal(replay.tracks[1].stop.mock.callCount(), 0)
+  assert.equal(replay.timers.size, 0)
+})
+
+test('stalled frames and processor errors do not interrupt a microphone test', async t => {
+  const replay = fixture(t)
+  replay.render()
+  await flush()
+  const state = replay.render()
+  const testing = state.testMicrophone()
+  const [finish] = replay.timers.keys()
+  for (let tick = 0; tick < 3; tick += 1) replay.tickWatchdog()
+  replay.nodes[0].onprocessorerror!(new Event('processorerror'))
+  assert.equal(replay.render().isListening, true)
+  assert.deepEqual([...replay.timers.values()], [5000])
+
+  replay.timers.delete(finish)
+  finish()
+  await testing
+  replay.tickWatchdog()
+  assert.deepEqual([...replay.timers.values()], [1500])
 })

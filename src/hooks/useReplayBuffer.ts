@@ -170,11 +170,17 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       outputChannelCount: [1],
     })
     graph.disconnect = () => {
+      processor.onprocessorerror = null
       processor.port.onmessage = null
       processor.port.close()
       try { source.disconnect() } catch { /* already disconnected */ }
       try { processor.disconnect() } catch { /* already disconnected */ }
       try { mute.disconnect() } catch { /* already disconnected */ }
+    }
+
+    processor.onprocessorerror = () => {
+      if (graphRef.current !== graph || !stillCurrent()) return
+      scheduleAutoRestartRef.current('processor-error')
     }
 
     let nextFrame: number | undefined
@@ -477,13 +483,22 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
 
   useEffect(() => {
     if (!isListening) return
+    let lastFrames = -1
+    let ticksWithoutAudio = 0
     const interval = window.setInterval(() => {
-      const track = streamRef.current?.getAudioTracks()[0]
+      const stream = streamRef.current
+      if (!stream) return
+      const track = stream.getAudioTracks()[0]
       const trackLive = track?.readyState === 'live'
+      // Blocks keep coming during silence. When none arrive, Windows stopped the audio engine
+      // and the buffer would keep offering old audio. Two ticks, so waking from sleep is not a stall.
+      const frames = ringRef.current?.totalFramesWritten ?? 0
+      ticksWithoutAudio = frames === lastFrames ? ticksWithoutAudio + 1 : 0
+      lastFrames = frames
       if (!shouldRestartCapture({
         isTestingMic: isTestingRef.current,
         trackLive: Boolean(trackLive),
-        capturing: capturingRef.current && graphRef.current?.context.state !== 'closed',
+        capturing: capturingRef.current && graphRef.current?.context.state !== 'closed' && ticksWithoutAudio < 2,
       })) {
         return
       }
