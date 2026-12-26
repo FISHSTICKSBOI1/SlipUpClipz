@@ -491,19 +491,29 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       window.clearTimeout(timer)
       timer = undefined
     }
-    const arm = (delay: number) => {
+    const arm = (delay: number, retrying = false) => {
       timer = window.setTimeout(() => {
-        if (isStartingRef.current || isTestingRef.current) return arm(delay)
+        timer = undefined
+        if (isStartingRef.current || isTestingRef.current) return arm(delay, retrying)
         lastStart = performance.now()
         lastDelay = delay
-        void startListeningRef.current()
+        const start = startListeningRef.current()
+        const token = startTokenRef.current
+        void start.then((started) => {
+          if (started || retrying || token !== startTokenRef.current) return
+          if (recordingWantedRef.current && timer === undefined) arm(Math.min(delay * 2, 30_000), true)
+        })
       }, delay)
     }
-    return subscribeToAudioDeviceChanges(() => {
+    const unsubscribe = subscribeToAudioDeviceChanges(() => {
       if (!recordingWantedRef.current) return
       cancelDeviceRestartRef.current()
       arm(performance.now() - lastStart < 10_000 ? Math.min(lastDelay * 2, 30_000) : 1500)
     })
+    return () => {
+      cancelDeviceRestartRef.current()
+      unsubscribe()
+    }
   }, [captureConfig.source])
 
   useEffect(() => {
@@ -512,7 +522,6 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     return () => {
       mountedRef.current = false
       recordingWantedRef.current = false
-      cancelDeviceRestartRef.current()
       isTestingRef.current = false
       startTokenRef.current += 1
       isStartingRef.current = false

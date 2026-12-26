@@ -620,6 +620,72 @@ test('a driver that fires on every open makes 14 starts in five minutes', async 
   replay.assertCurrentOutput()
 })
 
+test('changing the saved microphone keeps the quiet reconnect on the current output', async t => {
+  const replay = fixture(t)
+  replay.render('system')
+  await flush()
+  replay.deviceChange()
+  await replay.advance(500)
+  replay.render('system', 'new-input')
+  await flush()
+  await replay.advance(500)
+  replay.setOutput('speakers')
+  await replay.advance(34_000)
+  assert.equal(replay.render('system', 'new-input').isListening, true)
+  assert.deepEqual(replay.tracks.filter(track => track.readyState === 'live').map(track => track.boundOutput), ['speakers'])
+})
+
+test('a transient device reconnect failure retries once on the current output', async t => {
+  const replay = fixture(t)
+  replay.render('system')
+  await flush()
+  replay.getDisplayMedia.mock.mockImplementationOnce(async () => { throw new Error('Device unavailable') })
+  replay.deviceChange()
+  await replay.advance(1500)
+  assert.equal(replay.getDisplayMedia.mock.callCount(), 2)
+  assert.equal(replay.render('system').isListening, false)
+
+  replay.setOutput('speakers')
+  await replay.advance(2999)
+  assert.equal(replay.getDisplayMedia.mock.callCount(), 2)
+  await replay.advance(1)
+  replay.assertCurrentOutput()
+  assert.equal(replay.getDisplayMedia.mock.callCount(), 3)
+  assert.equal(replay.timers.size, 0)
+})
+
+test('a permanent device reconnect failure makes exactly two attempts per device change', async t => {
+  const replay = fixture(t)
+  replay.render('system')
+  await flush()
+  replay.getDisplayMedia.mock.mockImplementation(async () => { throw new Error('Device unavailable') })
+
+  for (const attempts of [3, 5]) {
+    replay.deviceChange()
+    await replay.advance(60_000)
+    assert.equal(replay.getDisplayMedia.mock.callCount(), attempts)
+    assert.equal(replay.render('system').isListening, false)
+    assert.match(replay.render('system').error ?? '', /System audio loopback is unavailable/)
+    assert.equal(replay.timers.size, 0)
+  }
+})
+
+test('Stop cancels the retry after a failed device reconnect', async t => {
+  const replay = fixture(t)
+  const state = replay.render('system')
+  await flush()
+  replay.getDisplayMedia.mock.mockImplementationOnce(async () => { throw new Error('Device unavailable') })
+  replay.deviceChange()
+  await replay.advance(1500)
+  assert.deepEqual([...replay.timers.values()], [3000])
+
+  state.stopListening()
+  assert.equal(replay.timers.size, 0)
+  await replay.advance(30_000)
+  assert.equal(replay.getDisplayMedia.mock.callCount(), 2)
+  assert.equal(replay.render('system').isListening, false)
+})
+
 test('a failed system start stays wanted and recovers on replug', async t => {
   const replay = fixture(t)
   replay.getDisplayMedia.mock.mockImplementationOnce(async () => { throw new Error('Device unavailable') })
