@@ -491,9 +491,10 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       window.clearTimeout(timer)
       timer = undefined
     }
-    const arm = (delay: number, retrying = false) => {
+    const arm = (delay: number, retrying: number | false = false) => {
       timer = window.setTimeout(() => {
         timer = undefined
+        if (retrying && retrying !== startTokenRef.current) return
         if (isStartingRef.current || isTestingRef.current) return arm(delay, retrying)
         lastStart = performance.now()
         lastDelay = delay
@@ -501,7 +502,7 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
         const token = startTokenRef.current
         void start.then((started) => {
           if (started || retrying || token !== startTokenRef.current) return
-          if (recordingWantedRef.current && timer === undefined) arm(Math.min(delay * 2, 30_000), true)
+          if (recordingWantedRef.current && timer === undefined) arm(Math.min(delay * 2, 30_000), token)
         })
       }, delay)
     }

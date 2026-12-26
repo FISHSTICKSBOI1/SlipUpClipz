@@ -654,6 +654,47 @@ test('a transient device reconnect failure retries once on the current output', 
   assert.equal(replay.timers.size, 0)
 })
 
+for (const stillOpening of [false, true]) {
+  const startState = stillOpening ? 'still opening' : 'already listening'
+  test(`a stale device reconnect retry preserves a manual Start that is ${startState} when the retry is due`, async t => {
+    const replay = fixture(t)
+    const state = replay.render('system')
+    await flush()
+    replay.getDisplayMedia.mock.mockImplementationOnce(async () => { throw new Error('Device unavailable') })
+    replay.setOutput('speakers')
+    replay.deviceChange()
+    await replay.advance(1500)
+    assert.equal(replay.render('system').isListening, false)
+    assert.deepEqual([...replay.timers.values()], [3000])
+
+    await replay.advance(1000)
+    let finishOpen!: () => void
+    if (stillOpening) {
+      replay.finishDisplayOpen.mock.mockImplementationOnce(() => new Promise<void>(resolve => { finishOpen = resolve }))
+    }
+    const starting = state.startListening()
+    if (stillOpening) {
+      await flush()
+      await replay.advance(2000)
+      assert.equal(replay.render('system').isRequestingMic, true)
+      finishOpen()
+    }
+    assert.equal(await starting, true)
+    replay.assertCurrentOutput()
+    const manualTrack = replay.tracks[1]
+    const samples = new Float32Array(81_920).fill(0.25)
+    replay.nodes[1].port.onmessage!(new MessageEvent('message', { data: { channels: [samples], startFrame: 0 } }))
+
+    await replay.advance(stillOpening ? 3000 : 2000)
+    assert.equal(manualTrack.readyState, 'live')
+    assert.equal(replay.getDisplayMedia.mock.callCount(), 3)
+    assert.equal(replay.timers.size, 0)
+    const clip = await state.clipBuffer()
+    assert(clip)
+    assert.deepEqual(new Uint8Array(await clip.blob.arrayBuffer()), encodePcmWav([samples], 48_000))
+  })
+}
+
 test('a permanent device reconnect failure makes exactly two attempts per device change', async t => {
   const replay = fixture(t)
   replay.render('system')
