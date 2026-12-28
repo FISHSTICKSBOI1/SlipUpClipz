@@ -50,7 +50,7 @@ type CaptureGraph = {
 
 type CaptureBlock = { channels: Float32Array[]; startFrame: number }
 const WORKLET_LOAD_ERROR = 'Could not load the replay audio recorder. Restart the app and try again.'
-// Any non-zero value works. At 1e-6 Windows added a one-step hiss to silent recordings.
+// Must not be zero. At 1e-6 Windows added a one-step hiss to silent recordings.
 const CAPTURE_KEEP_AWAKE_OFFSET = 1e-9
 
 export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
