@@ -1,6 +1,6 @@
-import clipSavedSoundUrl from '../assets/sounds/clip-saved.mp3'
-import toggleOnSoundUrl from '../assets/sounds/toggle-on.mp3'
-import toggleOffSoundUrl from '../assets/sounds/toggle-off.mp3'
+import clipSavedSoundUrl from '../assets/sounds/clip-saved.wav'
+import toggleOnSoundUrl from '../assets/sounds/toggle-on.wav'
+import toggleOffSoundUrl from '../assets/sounds/toggle-off.wav'
 
 /**
  * Local desktop UI feedback sounds.
