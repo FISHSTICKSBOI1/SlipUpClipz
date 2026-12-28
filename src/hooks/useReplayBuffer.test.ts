@@ -76,7 +76,8 @@ function fixture(t: TestContext, load = async () => {}) {
   const closeContext = t.mock.fn(async () => {})
   const resumeContext = t.mock.fn(async () => {})
   const playback = t.mock.fn()
-  const graphNode = { connect() {}, disconnect() {} }
+  const liveKeepAwake = new Set<KeepAwakeNode>()
+  const startKeepAwake = t.mock.fn(() => {})
   let deviceId = 'test-input'
   let defaultOutput = 'headphones'
   let now = 0
@@ -90,22 +91,54 @@ function fixture(t: TestContext, load = async () => {}) {
     return track
   }
 
-  class ReplayNode {
+  class GraphNode {
+    destinations: object[] = []
+    connect(destination: object) { this.destinations.push(destination) }
+    disconnect = t.mock.fn(() => { this.destinations.length = 0 })
+  }
+
+  class KeepAwakeNode extends GraphNode {
+    offset = { value: 1 }
+    start = t.mock.fn(() => {
+      startKeepAwake()
+      liveKeepAwake.add(this)
+    })
+    stop = t.mock.fn(() => {
+      if (!liveKeepAwake.delete(this)) throw new Error('Constant source is not running')
+    })
+  }
+
+  const createConstantSource = t.mock.fn(() => new KeepAwakeNode())
+  class TestAudioContext {
+    sampleRate = 48_000
+    audioWorklet = { addModule }
+    destination = new GraphNode()
+    source = new GraphNode()
+    mute = Object.assign(new GraphNode(), { gain: { value: 1 } })
+    createMediaStreamSource() { return this.source }
+    createGain() { return this.mute }
+    createConstantSource = createConstantSource
+    resume = resumeContext
+    close = closeContext
+  }
+
+  class ReplayNode extends GraphNode {
     onprocessorerror: ((event: Event) => void) | null = null
     port = {
       onmessage: null as ((event: MessageEvent<Block>) => void) | null,
       postMessage: t.mock.fn((_message: string) => {}),
       close: t.mock.fn(),
     }
+    context: TestAudioContext
     name: string
     options: AudioWorkletNodeOptions
-    constructor(_context: AudioContext, name: string, options: AudioWorkletNodeOptions) {
+    constructor(context: TestAudioContext, name: string, options: AudioWorkletNodeOptions) {
+      super()
+      this.context = context
       this.name = name
       this.options = options
       nodes.push(this)
     }
-    connect() {}
-    disconnect() {}
   }
 
   const getUserMedia = t.mock.fn(async () => {
@@ -143,14 +176,7 @@ function fixture(t: TestContext, load = async () => {}) {
       setInterval(action: () => void, delay: number) { intervals.set(action, delay); return action },
       clearInterval(action: () => void) { intervals.delete(action) },
     },
-    AudioContext: class {
-      sampleRate = 48_000
-      audioWorklet = { addModule }
-      createMediaStreamSource() { return graphNode }
-      createGain() { return { ...graphNode, gain: { value: 1 } } }
-      resume = resumeContext
-      close = closeContext
-    },
+    AudioContext: TestAudioContext,
     AudioWorkletNode: ReplayNode,
     Audio: class {
       onended: (() => void) | null = null
@@ -169,6 +195,7 @@ function fixture(t: TestContext, load = async () => {}) {
   return {
     render, unmount: hooks.unmount, timers, tracks, nodes, addModule, closeContext, resumeContext, getUserMedia, playback,
     getDisplayMedia, enumerateDevices, finishDisplayOpen, subscribe, unsubscribe,
+    createConstantSource, startKeepAwake, liveKeepAwake,
     deviceChange: () => deviceEvents.dispatchEvent(new Event('devicechange')),
     setOutput: (output: string) => { defaultOutput = output },
     assertCurrentOutput() {
@@ -201,6 +228,73 @@ function fixture(t: TestContext, load = async () => {}) {
   }
 }
 
+for (const source of ['microphone', 'system'] as const) {
+  test(`${source} capture keeps its context awake until restart or stop`, async t => {
+    const replay = fixture(t)
+    const state = replay.render(source)
+    await flush()
+
+    for (let index = 0; index < 4; index++) {
+      assert.equal(replay.render(source).isListening, true)
+      assert.equal(replay.createConstantSource.mock.callCount(), index + 1)
+      const keepAwake = replay.createConstantSource.mock.calls[index].result
+      assert(keepAwake)
+      const processor = replay.nodes[index]
+      const { destination, source: input, mute } = processor.context
+      assert.equal(keepAwake.offset.value, 1e-6)
+      assert.equal(keepAwake.destinations.length, 1)
+      assert.equal(keepAwake.destinations[0], destination)
+      assert.equal(keepAwake.start.mock.callCount(), 1)
+      assert.deepEqual([...replay.liveKeepAwake], [keepAwake])
+      assert.deepEqual(input.destinations, [processor])
+      assert.deepEqual(processor.destinations, [mute])
+      assert.deepEqual(mute.destinations, [destination])
+      assert.equal(mute.gain.value, 0)
+
+      if (index < 3) {
+        replay.tracks[index].dispatchEvent(new Event('ended'))
+      } else {
+        state.stopListening()
+        state.stopListening()
+      }
+      assert.equal(replay.liveKeepAwake.size, 0)
+      assert.equal(keepAwake.stop.mock.callCount(), 1)
+      assert.equal(keepAwake.disconnect.mock.callCount(), 1)
+      assert.deepEqual(keepAwake.destinations, [])
+      if (index < 3) await replay.advance(1500)
+    }
+    assert.equal(replay.render(source).isListening, false)
+  })
+}
+
+for (const failure of ['create', 'start'] as const) {
+  test(`capture records PCM when the keep-awake source fails to ${failure}`, async t => {
+    const replay = fixture(t)
+    const operation = failure === 'create' ? replay.createConstantSource : replay.startKeepAwake
+    operation.mock.mockImplementationOnce(() => { throw new Error('Keep-awake unavailable') })
+    const state = replay.render()
+    await flush()
+
+    assert.equal(operation.mock.callCount(), 1)
+    assert.equal(replay.render().isListening, true)
+    assert.equal(replay.liveKeepAwake.size, 0)
+    const samples = new Float32Array(4096).fill(0.25)
+    replay.nodes[0].port.onmessage!(new MessageEvent('message', { data: { channels: [samples], startFrame: 0 } }))
+    const clip = await state.clipBuffer()
+    assert(clip)
+    assert.deepEqual(new Uint8Array(await clip.blob.arrayBuffer()), encodePcmWav([samples], 48_000))
+
+    if (failure === 'start') {
+      const keepAwake = replay.createConstantSource.mock.calls[0].result
+      assert(keepAwake)
+      assert.equal(keepAwake.stop.mock.callCount(), 1)
+      assert.equal(keepAwake.disconnect.mock.callCount(), 1)
+      assert.deepEqual(keepAwake.destinations, [])
+    }
+    state.stopListening()
+  })
+}
+
 test('Stop closes a pending worklet and only the newer Start can listen', async t => {
   const pending: (() => void)[] = []
   const replay = fixture(t, () => new Promise<void>(resolve => pending.push(resolve)))
@@ -220,6 +314,7 @@ test('Stop closes a pending worklet and only the newer Start can listen', async 
   pending[0]()
   await flush()
   assert.equal(replay.nodes.length, 0)
+  assert.equal(replay.createConstantSource.mock.callCount(), 0)
   assert.equal(replay.getUserMedia.mock.callCount(), 0)
   assert.equal(replay.render().isListening, false)
   assert.equal(replay.render().isRequestingMic, true)

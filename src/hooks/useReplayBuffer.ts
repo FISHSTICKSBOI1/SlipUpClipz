@@ -50,6 +50,7 @@ type CaptureGraph = {
 
 type CaptureBlock = { channels: Float32Array[]; startFrame: number }
 const WORKLET_LOAD_ERROR = 'Could not load the replay audio recorder. Restart the app and try again.'
+const CAPTURE_KEEP_AWAKE_OFFSET = 1e-6
 
 export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
   const [bufferLengthSec, setBufferLengthSec] = useState(DEFAULT_BUFFER_SECONDS)
@@ -178,7 +179,16 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
       channelInterpretation: isMicrophoneSource ? 'speakers' : 'discrete',
       outputChannelCount: [1],
     })
+    let keepAwake: ConstantSourceNode | undefined
+    const disconnectKeepAwake = () => {
+      const node = keepAwake
+      keepAwake = undefined
+      if (!node) return
+      try { node.stop() } catch { /* may not have started */ }
+      try { node.disconnect() } catch { /* may not have connected */ }
+    }
     graph.disconnect = () => {
+      disconnectKeepAwake()
       processor.onprocessorerror = null
       processor.port.onmessage = null
       processor.port.close()
@@ -213,6 +223,16 @@ export function useReplayBuffer(captureConfig: ReplayCaptureConfig) {
     source.connect(processor)
     processor.connect(mute)
     mute.connect(context.destination)
+    // Silent output switches Chromium to a timer that can drop packets.
+    // A constant has no pitch, and this offset is below half a 16-bit step.
+    try {
+      keepAwake = context.createConstantSource()
+      keepAwake.offset.value = CAPTURE_KEEP_AWAKE_OFFSET
+      keepAwake.connect(context.destination)
+      keepAwake.start()
+    } catch {
+      disconnectKeepAwake()
+    }
     capturingRef.current = true
     void Promise.resolve(context.resume()).catch(() => {})
   }, [])
