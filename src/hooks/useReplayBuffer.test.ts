@@ -241,7 +241,7 @@ for (const source of ['microphone', 'system'] as const) {
       assert(keepAwake)
       const processor = replay.nodes[index]
       const { destination, source: input, mute } = processor.context
-      assert.equal(keepAwake.offset.value, 1e-6)
+      assert.equal(keepAwake.offset.value, 1e-9)
       assert.equal(keepAwake.destinations.length, 1)
       assert.equal(keepAwake.destinations[0], destination)
       assert.equal(keepAwake.start.mock.callCount(), 1)
