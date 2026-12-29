@@ -9,6 +9,20 @@ export type ChangelogEntry = {
 /** Add newest releases at the top. Upcoming drafts stay above the latest published release. */
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: '0.1.8',
+    date: '2026-12-29',
+    status: 'released',
+    title: 'Replay audio fixes',
+    highlights: [
+      'Fixed crackling and missing sound in saved clips that could start while the replay buffer was recording.',
+      'Saved clips keep the original sound instead of a processed copy. Microphone clips can be quieter than before, and system audio is saved in stereo.',
+      'System audio recording continues after you plug in or unplug headphones, or change the output device.',
+      'New sounds for "clip saved" and for switches.',
+      'Clips, sound pads, settings, and Pro licenses are kept. Clips that were already damaged cannot be repaired.',
+      'This is an update to the Windows installer. Microsoft Store installs update separately.',
+    ],
+  },
+  {
     version: '0.1.6',
     date: '2026-11-07',
     status: 'released',

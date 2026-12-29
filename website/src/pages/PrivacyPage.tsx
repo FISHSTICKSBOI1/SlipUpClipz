@@ -62,8 +62,8 @@ export function PrivacyPage() {
           identifier is used. The server returns your license status and the end of the current
           period, and the app saves the key and status on your PC. The app checks at launch and
           periodically while running, about every 12 hours in 0.1.5 and every 15 minutes in 0.1.6
-          and 0.1.7. A validated license can work offline within its licensed period for up to
-          seven days in 0.1.5 or 24 hours in 0.1.6 and 0.1.7 after its last successful check.
+          through 0.1.8. A validated license can work offline within its licensed period for up to
+          seven days in 0.1.5 or 24 hours in 0.1.6 through 0.1.8 after its last successful check.
           Reopening the app does not restart that window. Older copies that do not send a device
           ID may still validate during a transition period.
         </p>

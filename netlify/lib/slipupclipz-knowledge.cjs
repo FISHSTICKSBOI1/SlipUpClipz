@@ -35,7 +35,7 @@ const PRO_FEATURES = [
   'Everything in Free',
   '50 soundboard pads',
   'Pro Cut',
-  'Local AI Voice Clip Cloning on the v0.1.6 Windows installer',
+  'Local AI Voice Clip Cloning on the v0.1.8 Windows installer',
   'Voice cloning from a 0.8–7 second reference when the speaker has given permission',
   'Generate one clip, preview it, save it, and use Generate Again to repeat that request',
   'The voice engine is a separate Pro download from Settings and needs a compatible NVIDIA GPU',

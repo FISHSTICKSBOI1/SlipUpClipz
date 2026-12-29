@@ -5,7 +5,7 @@ export const FAQ_ITEMS: FaqItem[] = [
   {
     question: 'Where can I download SlipUpClipz?',
     answer:
-      'You can install SlipUpClipz from the Microsoft Store or download the Windows installer from SlipUpClipz.com. Both include the clipping and soundboard app, and a website Pro license can be activated in either one. AI Voice Cloning is in the v0.1.6 Windows installer. The current Microsoft Store release does not include it.',
+      'You can install SlipUpClipz from the Microsoft Store or download the Windows installer from SlipUpClipz.com. Both include the clipping and soundboard app, and a website Pro license can be activated in either one. AI Voice Cloning is in the v0.1.8 Windows installer. The current Microsoft Store release does not include it.',
   },
   {
     question: 'What does SlipUpClipz record?',

@@ -88,7 +88,7 @@ describe('support knowledge plans', () => {
     assert.match(text, /\$4\.99 per year/)
     assert.match(text, /Do not tell the visitor the promotion code/)
     assert.doesNotMatch(text, /SURVEY20/)
-    assert.match(text, /v0\.1\.6/)
+    assert.match(text, /v0\.1\.8/)
     assert.doesNotMatch(text, /Qwen/)
     assert.doesNotMatch(text, /three variations/i)
     assert.doesNotMatch(text, /3 soundboard pads/)
