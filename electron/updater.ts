@@ -60,6 +60,18 @@ function setState(partial: Partial<UpdateState>): void {
   broadcastState()
 }
 
+function updateFailureMessage(error: unknown, fallback: string): string {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    error.code === 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND'
+  ) {
+    return 'Newer versions need one manual install. Download it from slipupclipz.com and run it over this one.'
+  }
+  return fallback
+}
+
 function showUpdateReadyPrompt(version: string): void {
   if (promptShownForVersion === version) return
   promptShownForVersion = version
@@ -160,7 +172,7 @@ async function runUpdateCheck(manual: boolean): Promise<UpdateState> {
     console.error('[autoUpdater] checkForUpdates failed:', message)
     setState({
       status: 'failed',
-      error: message,
+      error: updateFailureMessage(error, message),
       progressPercent: null,
     })
     return state
@@ -264,7 +276,7 @@ function wireAutoUpdaterEvents(): void {
     console.error('[autoUpdater]', message)
     setState({
       status: 'failed',
-      error: message,
+      error: updateFailureMessage(error, message),
       progressPercent: null,
     })
   })
