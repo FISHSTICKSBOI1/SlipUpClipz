@@ -118,6 +118,22 @@ export function DownloadPage() {
                   </a>
                 </dd>
               </div>
+              <div className="sm:col-span-2">
+                <dt className="text-slate-500">Open-source components</dt>
+                <dd className="mt-1 text-slate-200">
+                  The installer includes FFmpeg and StdUtils under the LGPL. Their source code is
+                  on the{' '}
+                  <a
+                    href={`https://github.com/FISHSTICKSBOI1/SlipUpClipz/releases/tag/v${SITE.currentVersion}`}
+                    className="text-glow-magenta hover:underline"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    v{SITE.currentVersion} release page
+                  </a>
+                  .
+                </dd>
+              </div>
             </dl>
 
             <div className="mt-8 flex flex-wrap gap-3">

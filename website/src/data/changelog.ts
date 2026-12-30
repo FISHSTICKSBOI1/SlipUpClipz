@@ -10,7 +10,7 @@ export type ChangelogEntry = {
 export const CHANGELOG: ChangelogEntry[] = [
   {
     version: '0.1.8',
-    date: '2026-12-29',
+    date: '2026-12-30',
     status: 'released',
     title: 'Replay audio fixes',
     highlights: [

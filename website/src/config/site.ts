@@ -15,7 +15,7 @@ export const SITE = {
     'https://apps.microsoft.com/detail/9N89SSLR9769?hl=en-us&gl=US&ocid=pdpshare',
   /** Windows installer prepared for the v0.1.8 website release. */
   currentVersion: '0.1.8',
-  installerSizeLabel: '~83.5 MB',
+  installerSizeLabel: '~85.4 MB',
   checkoutEndpoint: '/.netlify/functions/create-checkout',
   pricingQuoteEndpoint: '/.netlify/functions/pricing-quote',
   surveyEndpoint: '/.netlify/functions/submit-survey',
