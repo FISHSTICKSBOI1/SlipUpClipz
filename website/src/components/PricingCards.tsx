@@ -5,6 +5,7 @@ import { ProCheckoutButton } from './ProCheckoutButton'
 import { SITE } from '../config/site'
 import { FREE_PLAN_FEATURES, PRO_PLAN_FEATURES } from '../data/features'
 import { formatUsd, usePricingQuote } from '../lib/pricingQuote'
+import { VoicePauseNotice } from './VoicePauseNotice'
 
 export function PricingCards() {
   const quote = usePricingQuote()
@@ -65,6 +66,7 @@ export function PricingCards() {
             language, the speaker must give permission, and a compatible NVIDIA GPU is required. The
             current Microsoft Store release does not include it.
           </p>
+          <VoicePauseNotice pricing />
           <div className="mt-8">
             <ProCheckoutButton label={`Buy Pro — ${regular}/year`} />
           </div>

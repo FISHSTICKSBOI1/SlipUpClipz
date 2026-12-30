@@ -1,4 +1,5 @@
 import type { FaqItem } from '../components/FaqAccordion'
+import { VOICE_PAUSE } from './voicePause'
 
 export const FAQ_ITEMS: FaqItem[] = [
   {
@@ -55,6 +56,10 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: 'What is included in Free and Pro?',
     answer:
       'Free includes instant replay clipping, microphone and game recording, trimming, the clip library, 7 soundboard pads, global hotkeys, VB-Audio Virtual Cable routing, Start with Windows, voice effects, and Hear Myself. Pro includes everything in Free, plus 50 soundboard pads, Pro Cut, and local AI Voice Clip Cloning on the Windows installer.',
+  },
+  {
+    question: 'Why can’t I install or repair Voice Cloning?',
+    answer: `${VOICE_PAUSE.body} ${VOICE_PAUSE.pricing}`,
   },
   {
     question: 'How does AI Voice Clip Cloning work?',

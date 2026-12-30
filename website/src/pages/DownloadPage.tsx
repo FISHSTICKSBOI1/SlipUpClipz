@@ -3,6 +3,7 @@ import { Button } from '../components/Button'
 import { MicrosoftStoreButton } from '../components/MicrosoftStoreButton'
 import { SectionHeading } from '../components/SectionHeading'
 import { Seo } from '../components/Seo'
+import { VoicePauseNotice } from '../components/VoicePauseNotice'
 import { SITE } from '../config/site'
 
 export function DownloadPage() {
@@ -35,6 +36,7 @@ export function DownloadPage() {
             Both options include the clipping and soundboard app. AI Voice Cloning is in the Windows
             installer. The current Microsoft Store release does not include it.
           </p>
+          <VoicePauseNotice />
           <div className="mt-6 grid gap-5 md:grid-cols-2">
             <div className="panel flex flex-col p-6 sm:p-7">
               <p className="text-xs font-semibold uppercase tracking-[0.14em] text-glow-magenta">

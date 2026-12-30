@@ -39,6 +39,7 @@ const PRO_FEATURES = [
   'Voice cloning from a 0.8–7 second reference when the speaker has given permission',
   'Generate one clip, preview it, save it, and use Generate Again to repeat that request',
   'The voice engine is a separate Pro download from Settings and needs a compatible NVIDIA GPU',
+  'New installs and repairs of the voice engine are temporarily paused while an updated version is prepared, including for new Pro purchases. Already installed engines keep working and should not be removed. There is no return date; do not guess one',
   'The current Microsoft Store release does not include AI Voice Cloning',
   'Do not claim cloning works on every GPU, matches the speaker perfectly, or has no performance cost',
   'English is the only language tested well enough to advertise',

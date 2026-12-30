@@ -1,3 +1,4 @@
+import { VOICE_PAUSE } from './voicePause'
 export type HelpSection = {
   id: string
   title: string
@@ -260,6 +261,7 @@ export const HELP_GUIDES: HelpArticle[] = [
         title: 'Check the installer and GPU',
         steps: [
           'Use the direct Windows installer and activate Pro. The current Store release leaves out AI Voice Clip Cloning. The local engine requires a compatible NVIDIA GPU.',
+          `${VOICE_PAUSE.title}. ${VOICE_PAUSE.body}`,
           'In Settings → AI Voice Clip Cloning, choose Install Voice Cloning. The engine downloads separately and needs space for both the archive and extraction. Wait for Voice Cloning is installed and ready before opening AI Clone.',
         ],
       },

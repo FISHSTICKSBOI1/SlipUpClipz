@@ -1,6 +1,7 @@
 import { AI_VOICE_SECTION_ID } from '../lib/scrollToSection'
 import { AiScreenshotGallery } from './AiScreenshotGallery'
 import { VoiceComparison } from './VoiceComparison'
+import { VoicePauseNotice } from './VoicePauseNotice'
 
 export function AiVoicePanel({ heading = 'section' }: { heading?: 'section' | 'feature' }) {
   const titleClass =
@@ -21,6 +22,7 @@ export function AiVoicePanel({ heading = 'section' }: { heading?: 'section' | 'f
         to your library. This is included with Pro on the Windows installer after you install the
         local voice engine. The current Microsoft Store release does not include it.
       </p>
+      <VoicePauseNotice />
       <div className="mt-8 grid items-start gap-6 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,0.9fr)] lg:gap-8">
         <AiScreenshotGallery />
         <VoiceComparison />
