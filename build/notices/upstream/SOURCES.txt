@@ -1,0 +1,23 @@
+https://raw.githubusercontent.com/electron-userland/electron-builder-binaries/master/packages/nsis/assets/nsis-plugin-licenses.sh -> nsis-plugin-licenses.sh
+https://raw.githubusercontent.com/jpassing/elevate/master/LICENSE.md -> elevate-LICENSE.md
+https://raw.githubusercontent.com/jpassing/elevate/master/README.md -> elevate-README.md
+https://raw.githubusercontent.com/lordmulder/stdutils/1.14/LGPL.txt -> StdUtils-1.14-LGPL.txt
+https://raw.githubusercontent.com/lordmulder/stdutils/1.14/LGPL_CLARIFICATION.txt -> StdUtils-1.14-LGPL_CLARIFICATION.txt
+FAIL https://raw.githubusercontent.com/lordmulder/stdutils/1.14/README.txt
+https://raw.githubusercontent.com/tj/callsite/master/LICENSE -> callsite-LICENSE
+https://raw.githubusercontent.com/mathiasbynens/String.fromCodePoint/main/LICENSE-MIT.txt -> fromCodePoint-LICENSE-MIT.txt
+https://raw.githubusercontent.com/develar/lazy-val/b69ad4119f1b19bdab13c61ee2fcc88d46b89071/package.json -> lazy-val-package.json
+https://raw.githubusercontent.com/electron/electron/v36.9.5/LICENSE -> electron-LICENSE
+UAC.zip, WinShell.zip, Nsis7z_19.00.7z from nsis.sourceforge.io/mediawiki/images (8/8f, 5/54, 6/69); StdUtils.2018-10-27.zip from github.com/lordmulder/stdutils/releases/download/1.14. Each contains the exact x86-unicode DLL from the pre-change reference (SHA-256 prefixes: UAC 2f7f8fc0, StdUtils b72e9013, nsis7z b393f05e, WinShell 9be85b98). The current website installer includes UAC and StdUtils. StdUtils source tar and DLL share the upstream release ZIP; its source tar records commit 4e1117321001e54dcd2c52f72d3c359d5215e426. No independent rebuild or per-file binary-to-source comparison.
+Electron 36.9.5 (81ae4453e59420023de00ddbde54a44e655425ba) -> Chromium 136.0.7103.177 (08e6efcadd4a6915c1e8f032ffb189bf22689fdb) -> chromium.googlesource.com/chromium/third_party/ffmpeg.git@fbce2a76c00cd2e5aeffe3c2e71d44c284ec52d6. The DLL (SHA-256 9da80727db8bb2760ece1aa5dc2a2ce9920e1794bed6de0ae63ec21924349a8a) matches the official Electron release. The PDB report and source pins are in the private FFmpeg source ZIP.
+d3dcompiler_47.dll 10.0.22621.2428: valid Microsoft Corporation signature.
+elevate.exe 1.0.0.2894, SHA-256 9b1fbf0c..., from electron-builder's nsis-3.0.4.1 bundle; version resource names Johannes Passing; github.com/jpassing/elevate LICENSE.md is MIT with the holder left as a placeholder.
+lazy-val: package.json says MIT, author Vladimir Krivosheev; repository has no licence file at the published commit or on master.
+
+Current website installer inventory changes (entries above describe the reference build):
+REMOVED lazy-val 1.0.5 from the ASAR and from the compiled main.js (vite.config.ts alias). The builder copies the SlipUpClipz implementation from build/updater-lazy to the updater's existing module path. The npm lock and build-time dependency remain.
+REMOVED nsis7z.dll. NSIS 3.0.4.1 built-in LZMA and File /r extract the app payload. The build does not use nsisunz.
+REMOVED elevate.exe. The installer raises its own UAC prompt. The version evidence above is kept for the record.
+REMOVED WinShell.dll. NSIS System calls Windows Shell COM, with declarations from Win/COM.nsh and Win/Propkey.nsh and the documented IApplicationDestinations and ICustomDestinationList interfaces.
+REMOVED d3dcompiler_47.dll from website NSIS only. SHA-256 of the expected Electron copy: 289767b49dc8525bce262ea06fee4ef9fced2e131a55b25654ce871c1f0498b2.
+Embedded snippets: https://raw.githubusercontent.com/normalize/mz/master/LICENSE -> mz-LICENSE.txt; https://raw.githubusercontent.com/jacob-ebey/turbo-stream/v2.4.0/LICENSE -> turbo-stream-LICENSE.txt (upstream names the devalue contributors); esbuild-LICENSE.md and rollup-LICENSE.md (core licence part) from the installed 0.25.12 and 4.62.2 packages.

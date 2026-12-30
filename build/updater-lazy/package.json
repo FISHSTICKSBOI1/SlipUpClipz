@@ -1,0 +1,7 @@
+{
+  "name": "lazy-val",
+  "version": "0.0.0-slipupclipz",
+  "private": true,
+  "license": "UNLICENSED",
+  "main": "index.cjs"
+}
